@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>KEYBR // 2077 — Cyberpunk 3D Rust/WASM Touch Typing Engine</title>
+  <style>
+    :root {
+      --bg: #060812;
+      --panel: #0a0e1c;
+      --border: rgba(0, 240, 255, 0.28);
+      --yellow: #fcee0a;
+      --cyan: #00f0ff;
+      --text: #dce8ff;
+      --muted: #6c84a8;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+
+    #shell {
+      display: flex;
+      flex-direction: column;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    /* Keybr.com matching 970x90 top leaderboard ad banner slot */
+    #ad-slot-top-wrap {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      width: 100%;
+      min-height: 96px;
+      padding: 3px 8px;
+      background: linear-gradient(180deg, #090d1a 0%, #060812 100%);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    #ad-slot-top-wrap.hidden {
+      display: none;
+    }
+
+    .ad-slot-box {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      gap: 4px;
+      background: rgba(12, 18, 34, 0.9);
+      border: 1px dashed rgba(252, 238, 10, 0.42);
+      border-radius: 4px;
+      color: var(--muted);
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-align: center;
+      overflow: hidden;
+    }
+
+    #ad-slot-top {
+      width: min(970px, 100%);
+      height: 90px;
+    }
+
+    #workspace-row {
+      display: flex;
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+    }
+
+    /* Keybr.com matching 160x600 left skyscraper ad slot */
+    #ad-slot-left-wrap {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      width: 172px;
+      padding: 6px;
+      background: #070a16;
+      border-right: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    #ad-slot-left-wrap.hidden {
+      display: none;
+    }
+
+    @media (max-width: 1120px) {
+      #ad-slot-left-wrap {
+        display: none;
+      }
+    }
+
+    #ad-slot-left {
+      width: 160px;
+      height: min(600px, calc(100vh - 120px));
+      padding: 12px;
+    }
+
+    .ad-tag {
+      color: var(--yellow);
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    .ad-slot-id {
+      color: var(--cyan);
+      font-size: 10px;
+      opacity: 0.78;
+    }
+
+    #canvas-host {
+      position: relative;
+      flex: 1 1 auto;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg);
+    }
+
+    #keybr_canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+      touch-action: none;
+    }
+
+    #boot-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      background: radial-gradient(circle at 50% 45%, #121a35 0%, #060812 72%);
+      color: var(--cyan);
+      z-index: 20;
+      transition: opacity 0.25s ease;
+    }
+
+    #boot-overlay.done {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #boot-title {
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--yellow);
+      letter-spacing: 0.14em;
+    }
+
+    #boot-status {
+      font-size: 12px;
+      color: var(--text);
+      opacity: 0.85;
+    }
+  </style>
+</head>
+<body>
+  <div id="shell">
+    <!-- Top 970x90 Leaderboard Slot (matching keybr.com BANNER_970X90_1) -->
+    <aside id="ad-slot-top-wrap" aria-label="Advertisement Top">
+      <div id="ad-slot-top" class="ad-slot-box" data-slot="keybr_728x90_970x90_ATF">
+        <span class="ad-tag">AD SLOT · 970×90 LEADERBOARD</span>
+        <span class="ad-slot-id">keybr_728x90_970x90_ATF</span>
+      </div>
+    </aside>
+
+    <div id="workspace-row">
+      <!-- Left 160x600 Skyscraper Slot (matching keybr.com BANNER_160X600_1) -->
+      <aside id="ad-slot-left-wrap" aria-label="Advertisement Sidebar">
+        <div id="ad-slot-left" class="ad-slot-box" data-slot="keybr_160x600_Left">
+          <span class="ad-tag">AD SLOT<br/>160×600</span>
+          <span class="ad-slot-id">keybr_160x600_Left</span>
+          <span>Toggle or wire provider in Account &amp; Ads</span>
+        </div>
+      </aside>
+
+      <!-- Zero-latency WebGL2 Rust/WASM Cyberdeck Canvas -->
+      <main id="canvas-host">
+        <div id="boot-overlay">
+          <div id="boot-title">KEYBR // 2077</div>
+          <div id="boot-status">Initializing WebAssembly engine &amp; WebGL2 shaders...</div>
+        </div>
+        <canvas id="keybr_canvas" tabindex="0"></canvas>
+      </main>
+    </div>
+  </div>
+
+  <script src="./ads.js"></script>
+  <script type="module">
+    import init, { WebHandle } from "./pkg/keybr_app.js";
+
+    const statusEl = document.getElementById("boot-status");
+    const overlayEl = document.getElementById("boot-overlay");
+    const canvas = document.getElementById("keybr_canvas");
+
+    async function boot() {
+      try {
+        await init();
+        const handle = new WebHandle();
+        await handle.start(canvas);
+        overlayEl.classList.add("done");
+        canvas.focus();
+
+        // Keep keyboard focus locked to canvas for instant lowest-latency typing
+        window.addEventListener("keydown", (ev) => {
+          if (document.activeElement !== canvas && !ev.ctrlKey && !ev.metaKey) {
+            canvas.focus();
+          }
+        });
+      } catch (err) {
+        console.error("keybr-rs WASM boot error:", err);
+        statusEl.textContent = "Failed to start WebAssembly app: " + err;
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>

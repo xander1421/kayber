@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/keybr-engine",
+    "crates/keybr-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+web-time = "1.1"
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts", "bytemuck", "serde"] }
+egui_glow = { version = "0.38.0", default-features = false }
+glow = "0.17.0"
+# Minimal native + WASM features: drops accesskit/zbus/atspi/wgpu bloat for minimum RAM & binary size.
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "clipboard", "default_fonts", "persistence", "wayland", "x11"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package."*"]
+opt-level = "s"

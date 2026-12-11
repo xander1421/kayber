@@ -1,0 +1,44 @@
+# Maintainer: xander1421 <alexpruteanu@hotmail.com>
+pkgname=keybr-rs-git
+pkgver=0.1.0.r1.g0000000
+pkgrel=1
+pkgdesc="Cleanroom Rust 3D Cyberpunk adaptive touch-typing trainer (keybr.com engine, native OpenGL + WASM)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/xander1421/keybr-rs"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'wayland')
+makedepends=('cargo' 'git')
+provides=('keybr-rs')
+conflicts=('keybr-rs')
+source=("keybr-rs::git+https://github.com/xander1421/keybr-rs.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/keybr-rs"
+  printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$srcdir/keybr-rs"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')" || cargo fetch
+}
+
+build() {
+  cd "$srcdir/keybr-rs"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen -p keybr-app --bin keybr-rs || cargo build --release -p keybr-app --bin keybr-rs
+}
+
+check() {
+  cd "$srcdir/keybr-rs"
+  cargo test --workspace --offline || cargo test --workspace
+}
+
+package() {
+  cd "$srcdir/keybr-rs"
+  install -Dm755 "target/release/keybr-rs" "$pkgdir/usr/bin/keybr-rs"
+  install -Dm644 "packaging/keybr-rs.desktop" "$pkgdir/usr/share/applications/keybr-rs.desktop"
+  install -Dm644 "packaging/keybr-rs.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/keybr-rs.svg"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

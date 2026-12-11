@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KEYBR // 2077
+GenericName=Adaptive Touch Typing Trainer
+Comment=Cleanroom Rust 3D Cyberpunk adaptive touch-typing trainer (native OpenGL, zero browser overhead)
+Exec=/usr/bin/keybr-rs
+Icon=keybr-rs
+Terminal=false
+Categories=Education;
+Keywords=typing;keyboard;keybr;touch-typing;wpm;cyberpunk;
+StartupWMClass=keybr-rs

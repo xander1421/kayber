@@ -1,0 +1,531 @@
+//! Custom GPU-vector holographic charts for Profile, Typing Test, and Layouts pages.
+
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use keybr_engine::lesson::{LearningRate, LessonKeys};
+use keybr_engine::math::EmaFilter;
+use keybr_engine::result::{DailyBucket, TypingResult};
+
+use crate::theme::{CyberPalette, with_alpha};
+
+/// Multi-lesson progress chart: WPM points + EMA trendline + accuracy overlay.
+pub fn paint_progress_chart(
+    ui: &mut egui::Ui,
+    results: &[TypingResult],
+    target_wpm: f64,
+    palette: CyberPalette,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(260.0), height),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, with_alpha(palette.bg_void, 175));
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, palette.panel_border), egui::StrokeKind::Inside);
+
+    if results.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Complete lessons in Practice or Typing Test to plot speed & accuracy telemetry.",
+            FontId::proportional(13.0),
+            palette.text_secondary,
+        );
+        return;
+    }
+
+    let pad_l = 44.0;
+    let pad_r = 16.0;
+    let pad_t = 18.0;
+    let pad_b = 26.0;
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
+        Pos2::new(rect.right() - pad_r, rect.bottom() - pad_b),
+    );
+
+    let max_wpm = results
+        .iter()
+        .map(|r| r.wpm())
+        .fold(target_wpm.max(40.0), f64::max)
+        * 1.15;
+    let n = results.len();
+
+    // Horizontal grid lines
+    for i in 0..=4 {
+        let frac = (i as f32) / 4.0;
+        let y = plot.bottom() - frac * plot.height();
+        let val = max_wpm * (frac as f64);
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(0.8, with_alpha(palette.panel_border, 70)),
+        );
+        painter.text(
+            Pos2::new(plot.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{val:.0}"),
+            FontId::monospace(10.0),
+            palette.text_muted,
+        );
+    }
+
+    // Target speed horizontal laser line
+    let target_y = plot.bottom() - ((target_wpm / max_wpm).clamp(0.0, 1.0) as f32) * plot.height();
+    painter.line_segment(
+        [Pos2::new(plot.left(), target_y), Pos2::new(plot.right(), target_y)],
+        Stroke::new(1.2, with_alpha(palette.accent_primary, 165)),
+    );
+    painter.text(
+        Pos2::new(plot.right() - 4.0, target_y - 4.0),
+        Align2::RIGHT_BOTTOM,
+        format!("TARGET {target_wpm:.0} WPM"),
+        FontId::monospace(9.5),
+        palette.accent_primary,
+    );
+
+    // Compute coordinates for raw WPM, EMA smoothed WPM, and accuracy
+    let mut ema = EmaFilter::new(0.18);
+    let mut raw_pts = Vec::with_capacity(n);
+    let mut ema_pts = Vec::with_capacity(n);
+    let mut acc_pts = Vec::with_capacity(n);
+
+    for (i, r) in results.iter().enumerate() {
+        let x = if n == 1 {
+            plot.center().x
+        } else {
+            plot.left() + ((i as f32) / ((n - 1) as f32)) * plot.width()
+        };
+        let wpm = r.wpm();
+        let smooth = ema.push(wpm);
+        let y_raw = plot.bottom() - ((wpm / max_wpm).clamp(0.0, 1.0) as f32) * plot.height();
+        let y_ema = plot.bottom() - ((smooth / max_wpm).clamp(0.0, 1.0) as f32) * plot.height();
+        let y_acc = plot.bottom() - (r.accuracy.clamp(0.0, 1.0) as f32) * plot.height();
+        raw_pts.push(Pos2::new(x, y_raw));
+        ema_pts.push(Pos2::new(x, y_ema));
+        acc_pts.push(Pos2::new(x, y_acc));
+    }
+
+    // Accuracy line (subtle mint)
+    if acc_pts.len() >= 2 {
+        painter.add(Shape::line(
+            acc_pts,
+            Stroke::new(1.2, with_alpha(palette.success, 110)),
+        ));
+    }
+    // Raw WPM line + points
+    if raw_pts.len() >= 2 {
+        painter.add(Shape::line(
+            raw_pts.clone(),
+            Stroke::new(1.2, with_alpha(palette.accent_secondary, 115)),
+        ));
+    }
+    for &p in &raw_pts {
+        painter.circle_filled(p, 2.5, with_alpha(palette.accent_secondary, 190));
+    }
+    // Smoothed EMA neon WPM curve
+    if ema_pts.len() >= 2 {
+        painter.add(Shape::line(
+            ema_pts.clone(),
+            Stroke::new(4.5, with_alpha(palette.accent_secondary, 50)),
+        ));
+        painter.add(Shape::line(ema_pts, Stroke::new(2.2, palette.accent_secondary)));
+    }
+
+    // Legend top-left
+    painter.text(
+        Pos2::new(plot.left() + 6.0, rect.top() + 5.0),
+        Align2::LEFT_TOP,
+        "■ WPM (EMA)   ■ ACCURACY %   — TARGET",
+        FontId::monospace(10.0),
+        palette.text_secondary,
+    );
+}
+
+/// Per-key speed & confidence bar chart across the alphabet.
+pub fn paint_key_speed_bars(
+    ui: &mut egui::Ui,
+    lesson_keys: &LessonKeys,
+    target_wpm: f64,
+    selected_cp: Option<u32>,
+    palette: CyberPalette,
+    height: f32,
+) -> Option<u32> {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(260.0), height),
+        Sense::click(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, with_alpha(palette.bg_void, 175));
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, palette.panel_border), egui::StrokeKind::Inside);
+
+    let keys = &lesson_keys.keys;
+    if keys.is_empty() {
+        return None;
+    }
+
+    let pad_l = 36.0;
+    let pad_r = 12.0;
+    let pad_t = 18.0;
+    let pad_b = 26.0;
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
+        Pos2::new(rect.right() - pad_r, rect.bottom() - pad_b),
+    );
+
+    let max_wpm = keys
+        .iter()
+        .filter_map(|k| k.current_wpm())
+        .fold(target_wpm.max(40.0), f64::max)
+        * 1.18;
+
+    let target_y = plot.bottom() - ((target_wpm / max_wpm).clamp(0.0, 1.0) as f32) * plot.height();
+    painter.line_segment(
+        [Pos2::new(plot.left(), target_y), Pos2::new(plot.right(), target_y)],
+        Stroke::new(1.1, with_alpha(palette.accent_primary, 150)),
+    );
+
+    let slot_w = plot.width() / (keys.len() as f32);
+    let bar_w = (slot_w * 0.68).max(4.0);
+    let click_pos = if response.clicked() {
+        response.interact_pointer_pos()
+    } else {
+        None
+    };
+    let mut clicked_cp = None;
+
+    for (i, lk) in keys.iter().enumerate() {
+        let cx = plot.left() + (i as f32 + 0.5) * slot_w;
+        let wpm = lk.current_wpm().unwrap_or(0.0);
+        let h = ((wpm / max_wpm).clamp(0.0, 1.0) as f32) * plot.height();
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(cx - bar_w * 0.5, plot.bottom() - h.max(3.0)),
+            Pos2::new(cx + bar_w * 0.5, plot.bottom()),
+        );
+        let col = palette.confidence_color(lk.confidence, lk.is_included);
+        let is_selected = selected_cp == Some(lk.letter.code_point);
+
+        painter.rect_filled(bar_rect, 2.0, with_alpha(col, if lk.is_included { 215 } else { 85 }));
+        if is_selected || lk.is_focused {
+            painter.rect_stroke(
+                bar_rect.expand(1.5),
+                2.0,
+                Stroke::new(1.5, palette.accent_primary),
+                egui::StrokeKind::Outside,
+            );
+        }
+
+        let hit_zone = Rect::from_min_max(
+            Pos2::new(cx - slot_w * 0.5, plot.top()),
+            Pos2::new(cx + slot_w * 0.5, rect.bottom()),
+        );
+        if let Some(cp) = click_pos {
+            if hit_zone.contains(cp) {
+                clicked_cp = Some(lk.letter.code_point);
+            }
+        }
+
+        painter.text(
+            Pos2::new(cx, plot.bottom() + 12.0),
+            Align2::CENTER_CENTER,
+            lk.letter.ch.to_ascii_uppercase().to_string(),
+            FontId::monospace(11.0),
+            if is_selected || lk.is_focused {
+                palette.accent_primary
+            } else if lk.is_included {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            },
+        );
+    }
+
+    painter.text(
+        Pos2::new(plot.left() + 4.0, rect.top() + 4.0),
+        Align2::LEFT_TOP,
+        "PER-KEY SPEED (WPM) — CLICK ANY LETTER TO INSPECT LEARNING RATE",
+        FontId::monospace(10.0),
+        palette.text_secondary,
+    );
+
+    clicked_cp
+}
+
+/// Plot a single key's polynomial regression learning rate & forecast toward target speed.
+pub fn paint_learning_rate_chart(
+    ui: &mut egui::Ui,
+    ch: char,
+    lr: Option<&LearningRate>,
+    target_wpm: f64,
+    palette: CyberPalette,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(240.0), height),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, with_alpha(palette.bg_void, 175));
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, palette.panel_border), egui::StrokeKind::Inside);
+
+    let Some(lr) = lr else {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!(
+                "Key '{}' needs at least 3 lesson samples to fit polynomial learning curve.",
+                ch.to_ascii_uppercase()
+            ),
+            FontId::proportional(12.5),
+            palette.text_secondary,
+        );
+        return;
+    };
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 42.0, rect.top() + 26.0),
+        Pos2::new(rect.right() - 16.0, rect.bottom() - 22.0),
+    );
+
+    let x_min = *lr.xs.first().unwrap_or(&1.0);
+    let forecast_span = lr.remaining_lessons.unwrap_or(5).min(20) as f64;
+    let x_max = (*lr.xs.last().unwrap_or(&x_min) + forecast_span).max(x_min + 1.0);
+    let max_wpm = lr
+        .ys_cpm
+        .iter()
+        .map(|c| c / 5.0)
+        .fold(target_wpm * 1.15, f64::max)
+        * 1.1;
+
+    // Target line
+    let ty = plot.bottom() - ((target_wpm / max_wpm).clamp(0.0, 1.0) as f32) * plot.height();
+    painter.line_segment(
+        [Pos2::new(plot.left(), ty), Pos2::new(plot.right(), ty)],
+        Stroke::new(1.1, with_alpha(palette.accent_primary, 165)),
+    );
+
+    // Polynomial curve across observed + forecast range
+    let samples = 48;
+    let mut curve = Vec::with_capacity(samples + 1);
+    for i in 0..=samples {
+        let frac = (i as f64) / (samples as f64);
+        let x = x_min + frac * (x_max - x_min);
+        let y_wpm = (lr.model.eval(x) / 5.0).clamp(0.0, max_wpm);
+        let px = plot.left() + (frac as f32) * plot.width();
+        let py = plot.bottom() - ((y_wpm / max_wpm) as f32) * plot.height();
+        curve.push(Pos2::new(px, py));
+    }
+    painter.add(Shape::line(curve, Stroke::new(2.0, palette.accent_tertiary)));
+
+    // Observed points
+    for (&x, &cpm) in lr.xs.iter().zip(lr.ys_cpm.iter()) {
+        let fx = ((x - x_min) / (x_max - x_min)).clamp(0.0, 1.0) as f32;
+        let fy = ((cpm / 5.0) / max_wpm).clamp(0.0, 1.0) as f32;
+        painter.circle_filled(
+            Pos2::new(plot.left() + fx * plot.width(), plot.bottom() - fy * plot.height()),
+            3.2,
+            palette.accent_secondary,
+        );
+    }
+
+    let summary = match (lr.certainty_r2, lr.rate_cpm_per_lesson, lr.remaining_lessons) {
+        (Some(r2), Some(rate), Some(rem)) => format!(
+            "KEY '{}'  ·  R²={r2:.2}  ·  RATE={:+.2} WPM/lesson  ·  EST {} lessons to target",
+            ch.to_ascii_uppercase(),
+            rate / 5.0,
+            rem
+        ),
+        (Some(r2), Some(rate), None) => format!(
+            "KEY '{}'  ·  R²={r2:.2}  ·  RATE={:+.2} WPM/lesson",
+            ch.to_ascii_uppercase(),
+            rate / 5.0
+        ),
+        _ => format!(
+            "KEY '{}'  ·  FITTING POLYNOMIAL (more steady sessions raise R²)",
+            ch.to_ascii_uppercase()
+        ),
+    };
+    painter.text(
+        Pos2::new(plot.left(), rect.top() + 6.0),
+        Align2::LEFT_TOP,
+        summary,
+        FontId::monospace(10.5),
+        palette.accent_primary,
+    );
+}
+
+/// Keystroke inter-key latency histogram (ms buckets from 40ms to 600ms+).
+pub fn paint_latency_histogram(
+    ui: &mut egui::Ui,
+    results: &[TypingResult],
+    palette: CyberPalette,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(240.0), height),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, with_alpha(palette.bg_void, 175));
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, palette.panel_border), egui::StrokeKind::Inside);
+
+    const BUCKETS: usize = 16; // 40ms..520ms (30ms each)
+    let mut counts = [0u32; BUCKETS];
+    for r in results {
+        for s in &r.histogram.samples {
+            if s.time_to_type_ms > 0.0 {
+                let b = (((s.time_to_type_ms - 40.0) / 30.0).floor() as isize)
+                    .clamp(0, (BUCKETS - 1) as isize) as usize;
+                counts[b] += s.hit_count;
+            }
+        }
+    }
+    let max_c = counts.iter().copied().max().unwrap_or(0);
+    if max_c == 0 {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "No latency distribution recorded yet.",
+            FontId::proportional(12.5),
+            palette.text_secondary,
+        );
+        return;
+    }
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 24.0),
+        Pos2::new(rect.right() - 14.0, rect.bottom() - 22.0),
+    );
+    let bw = plot.width() / (BUCKETS as f32);
+    for (i, &c) in counts.iter().enumerate() {
+        let h = ((c as f32) / (max_c as f32)) * plot.height();
+        let x0 = plot.left() + (i as f32) * bw + 2.0;
+        let x1 = x0 + bw - 4.0;
+        let bar = Rect::from_min_max(
+            Pos2::new(x0, plot.bottom() - h.max(2.0)),
+            Pos2::new(x1, plot.bottom()),
+        );
+        let col = if i < 4 {
+            palette.success
+        } else if i < 9 {
+            palette.accent_secondary
+        } else {
+            palette.accent_tertiary
+        };
+        painter.rect_filled(bar, 2.0, with_alpha(col, 210));
+        if i % 3 == 0 {
+            painter.text(
+                Pos2::new((x0 + x1) * 0.5, plot.bottom() + 10.0),
+                Align2::CENTER_CENTER,
+                format!("{}ms", 40 + i * 30),
+                FontId::monospace(9.0),
+                palette.text_muted,
+            );
+        }
+    }
+    painter.text(
+        Pos2::new(plot.left(), rect.top() + 5.0),
+        Align2::LEFT_TOP,
+        "KEYSTROKE LATENCY DISTRIBUTION (LOWER MS = FASTER)",
+        FontId::monospace(10.0),
+        palette.text_secondary,
+    );
+}
+
+/// Compact 12-week daily practice activity calendar heatmap.
+pub fn paint_daily_calendar(
+    ui: &mut egui::Ui,
+    buckets: &[DailyBucket],
+    now_unix_ms: i64,
+    palette: CyberPalette,
+) {
+    let weeks = 14usize;
+    let cell = 13.0;
+    let gap = 3.0;
+    let total_w = (weeks as f32) * (cell + gap) + 12.0;
+    let total_h = 7.0 * (cell + gap) + 26.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.text(
+        Pos2::new(rect.left() + 4.0, rect.top() + 2.0),
+        Align2::LEFT_TOP,
+        "DAILY PRACTICE ACTIVITY (98 DAYS)",
+        FontId::monospace(10.0),
+        palette.text_secondary,
+    );
+
+    let today = now_unix_ms.div_euclid(86_400_000);
+    let start_day = today - ((weeks * 7 - 1) as i64);
+
+    for w in 0..weeks {
+        for d in 0..7 {
+            let day = start_day + ((w * 7 + d) as i64);
+            let lessons = buckets
+                .iter()
+                .find(|b| b.day_index == day)
+                .map(|b| b.lessons)
+                .unwrap_or(0);
+            let col = match lessons {
+                0 => with_alpha(palette.key_locked, 180),
+                1..=3 => with_alpha(palette.accent_secondary, 115),
+                4..=9 => with_alpha(palette.accent_secondary, 195),
+                _ => palette.success,
+            };
+            let pos = Pos2::new(
+                rect.left() + 4.0 + (w as f32) * (cell + gap),
+                rect.top() + 20.0 + (d as f32) * (cell + gap),
+            );
+            let r = Rect::from_min_size(pos, Vec2::splat(cell));
+            painter.rect_filled(r, 2.5, col);
+            if day == today {
+                painter.rect_stroke(
+                    r,
+                    2.5,
+                    Stroke::new(1.2, palette.accent_primary),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+    }
+}
+
+/// Horizontal glowing gauge bar used for Layout Comparisons & Daily Goal.
+pub fn paint_neon_bar(
+    ui: &mut egui::Ui,
+    label: &str,
+    value_text: &str,
+    fraction: f32,
+    color: Color32,
+    palette: CyberPalette,
+) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(130.0, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+            },
+        );
+        let bar_w = (ui.available_width() - 78.0).max(60.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 12.0), Sense::hover());
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 3.0, with_alpha(palette.key_locked, 200));
+        let fill_rect = Rect::from_min_size(
+            rect.min,
+            Vec2::new(rect.width() * fraction.clamp(0.0, 1.0), rect.height()),
+        );
+        p.rect_filled(fill_rect, 3.0, color);
+        p.rect_stroke(rect, 3.0, Stroke::new(0.8, palette.panel_border), egui::StrokeKind::Inside);
+
+        ui.label(
+            egui::RichText::new(value_text)
+                .monospace()
+                .size(11.5)
+                .color(palette.text_primary),
+        );
+    });
+}

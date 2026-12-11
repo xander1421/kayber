@@ -1,0 +1,24 @@
+pkgbase = keybr-rs-git
+	pkgdesc = Cleanroom Rust 3D Cyberpunk adaptive touch-typing trainer (keybr.com engine, native OpenGL + WASM)
+	pkgver = 0.1.0.r1.g0000000
+	pkgrel = 1
+	url = https://github.com/xander1421/keybr-rs
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	makedepends = git
+	depends = gcc-libs
+	depends = glibc
+	depends = libglvnd
+	depends = libx11
+	depends = libxcursor
+	depends = libxi
+	depends = libxkbcommon
+	depends = wayland
+	provides = keybr-rs
+	conflicts = keybr-rs
+	source = keybr-rs::git+https://github.com/xander1421/keybr-rs.git
+	sha256sums = SKIP
+
+pkgname = keybr-rs-git

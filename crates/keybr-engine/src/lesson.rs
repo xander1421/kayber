@@ -1,0 +1,756 @@
+//! Adaptive typing lesson engine:
+//! - Target speed & per-key confidence model
+//! - Progressive key unlocking (min 6 keys, alphabet size slider, recoverKeys, keyboardOrder)
+//! - Weakest-key focus selection
+//! - Polynomial learning-rate forecast (1..3 deg over latest session, R² >= 0.5, remaining lessons)
+//! - All 6 keybr lesson modes: Guided, WordList, Books, Custom, Code, Numbers (Benford's law)
+
+use serde::{Deserialize, Serialize};
+
+use crate::corpus::{code_snippets, english_word_lexicon, public_domain_books};
+use crate::keyboard::KeyboardLayout;
+use crate::math::{Polynomial, polynomial_regression, r_squared};
+use crate::phonetic::{Letter, LetterFilter, PhoneticModel};
+use crate::result::{
+    KeySample, KeyStats, KeyStatsMap, TextKind, speed_cpm_to_time_ms, time_to_speed_cpm,
+};
+use crate::rng::Rng;
+use crate::settings::LessonSettings;
+
+const MIN_UNLOCKED_KEYS: usize = 6;
+const SESSION_GAP_MS: i64 = 3_600_000; // 1 hour
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LessonType {
+    Guided,
+    WordList,
+    Books,
+    Custom,
+    Code,
+    Numbers,
+}
+
+impl LessonType {
+    pub const ALL: [Self; 6] = [
+        Self::Guided,
+        Self::WordList,
+        Self::Books,
+        Self::Custom,
+        Self::Code,
+        Self::Numbers,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Guided => "Guided",
+            Self::WordList => "Word List",
+            Self::Books => "Books",
+            Self::Custom => "Custom",
+            Self::Code => "Code",
+            Self::Numbers => "Numbers",
+        }
+    }
+
+    pub const fn text_kind(self) -> TextKind {
+        match self {
+            Self::Guided => TextKind::Generated,
+            Self::WordList | Self::Books | Self::Custom => TextKind::Natural,
+            Self::Code => TextKind::Code,
+            Self::Numbers => TextKind::Numbers,
+        }
+    }
+}
+
+/// Target typing speed in CPM (`wpm * 5.0`) used for confidence calculation.
+#[derive(Debug, Clone, Copy)]
+pub struct Target {
+    pub target_speed_cpm: f64,
+}
+
+impl Target {
+    pub fn from_wpm(wpm: f64) -> Self {
+        Self {
+            target_speed_cpm: (wpm.clamp(10.0, 200.0)) * 5.0,
+        }
+    }
+
+    pub fn target_wpm(&self) -> f64 {
+        self.target_speed_cpm / 5.0
+    }
+
+    /// Key confidence = `target_time_ms / actual_time_ms` (`= actual_speed / target_speed`).
+    pub fn confidence(&self, time_to_type_ms: Option<f64>) -> Option<f64> {
+        time_to_type_ms
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| speed_cpm_to_time_ms(self.target_speed_cpm) / t)
+    }
+}
+
+/// Status of a single letter in the adaptive lesson curriculum.
+#[derive(Debug, Clone)]
+pub struct LessonKey {
+    pub letter: Letter,
+    pub time_to_type_ms: Option<f64>,
+    pub best_time_to_type_ms: Option<f64>,
+    pub confidence: Option<f64>,
+    pub best_confidence: Option<f64>,
+    pub samples_count: usize,
+    pub total_hits: u32,
+    pub total_misses: u32,
+    pub is_included: bool,
+    pub is_focused: bool,
+    pub is_forced: bool,
+}
+
+impl LessonKey {
+    pub fn from_stats(ks: &KeyStats, target: Target) -> Self {
+        Self {
+            letter: ks.letter.clone(),
+            time_to_type_ms: ks.time_to_type_ms,
+            best_time_to_type_ms: ks.best_time_to_type_ms,
+            confidence: target.confidence(ks.time_to_type_ms),
+            best_confidence: target.confidence(ks.best_time_to_type_ms),
+            samples_count: ks.samples.len(),
+            total_hits: ks.total_hits,
+            total_misses: ks.total_misses,
+            is_included: false,
+            is_focused: false,
+            is_forced: false,
+        }
+    }
+
+    pub fn current_wpm(&self) -> Option<f64> {
+        self.time_to_type_ms.map(|ms| time_to_speed_cpm(ms) / 5.0)
+    }
+}
+
+/// Full ordered curriculum state for a lesson.
+#[derive(Debug, Clone)]
+pub struct LessonKeys {
+    pub keys: Vec<LessonKey>,
+}
+
+impl LessonKeys {
+    pub fn included(&self) -> Vec<&LessonKey> {
+        self.keys.iter().filter(|k| k.is_included).collect()
+    }
+
+    pub fn focused(&self) -> Option<&LessonKey> {
+        self.keys.iter().find(|k| k.is_focused)
+    }
+
+    pub fn find(&self, code_point: u32) -> Option<&LessonKey> {
+        self.keys.iter().find(|k| k.letter.code_point == code_point)
+    }
+
+    pub fn unlocked_count(&self) -> usize {
+        self.keys.iter().filter(|k| k.is_included).count()
+    }
+
+    pub fn mastered_count(&self) -> usize {
+        self.keys
+            .iter()
+            .filter(|k| k.confidence.unwrap_or(0.0) >= 1.0)
+            .count()
+    }
+}
+
+/// Polynomial learning-rate model predicting remaining lessons until a key hits target speed.
+#[derive(Debug, Clone)]
+pub struct LearningRate {
+    pub xs: Vec<f64>,
+    pub ys_cpm: Vec<f64>,
+    pub model: Polynomial,
+    pub certainty_r2: Option<f64>,
+    pub rate_cpm_per_lesson: Option<f64>,
+    pub remaining_lessons: Option<usize>,
+}
+
+impl LearningRate {
+    pub fn compute(samples: &[KeySample], target: Target) -> Option<Self> {
+        let start = samples.len().saturating_sub(30);
+        let recent = &samples[start..];
+        if recent.len() < 3 {
+            return None;
+        }
+        let session = find_latest_session(recent);
+        let active = if session.len() >= 3 { session } else { recent };
+        let xs: Vec<f64> = active.iter().map(|s| (s.lesson_index + 1) as f64).collect();
+        let ys_cpm: Vec<f64> = active
+            .iter()
+            .map(|s| time_to_speed_cpm(s.filtered_time_to_type_ms))
+            .collect();
+
+        let degree = if active.len() > 20 {
+            3
+        } else if active.len() > 10 {
+            2
+        } else {
+            1
+        };
+
+        let model = polynomial_regression(&xs, &ys_cpm, degree)?;
+        let r2_val = r_squared(&xs, &ys_cpm, &model);
+        let mut certainty_r2 = None;
+        let mut rate_cpm_per_lesson = None;
+        let mut remaining_lessons = None;
+
+        if r2_val.is_finite() && r2_val >= 0.5 {
+            let last_x = *xs.last()?;
+            certainty_r2 = Some(r2_val);
+            rate_cpm_per_lesson = Some(model.derivative().eval(last_x));
+            for step in 1..=50 {
+                if model.eval(last_x + (step as f64)) >= target.target_speed_cpm {
+                    remaining_lessons = Some(step);
+                    break;
+                }
+            }
+        }
+
+        Some(Self {
+            xs,
+            ys_cpm,
+            model,
+            certainty_r2,
+            rate_cpm_per_lesson,
+            remaining_lessons,
+        })
+    }
+}
+
+fn find_latest_session(samples: &[KeySample]) -> &[KeySample] {
+    let n = samples.len();
+    for i in (1..n).rev() {
+        let a = &samples[i - 1];
+        let b = &samples[i];
+        if b.timestamp_ms - a.timestamp_ms > SESSION_GAP_MS {
+            return &samples[i..];
+        }
+        if b.filtered_time_to_type_ms > a.filtered_time_to_type_ms && (n - i + 1) >= 5 {
+            return &samples[i..];
+        }
+    }
+    samples
+}
+
+/// Compute adaptive `LessonKeys` progression from historical key statistics and lesson settings.
+pub fn compute_lesson_keys(
+    model: &PhoneticModel,
+    layout: &KeyboardLayout,
+    key_stats: &KeyStatsMap,
+    settings: &LessonSettings,
+) -> LessonKeys {
+    let target = Target::from_wpm(settings.target_wpm);
+
+    if settings.lesson_type == LessonType::Numbers {
+        let digits: Vec<LessonKey> = ('0'..='9')
+            .map(|ch| {
+                let letter = Letter::new(ch, 0.1);
+                let mut lk = match key_stats.get(ch as u32) {
+                    Some(ks) => LessonKey::from_stats(ks, target),
+                    None => LessonKey {
+                        letter,
+                        time_to_type_ms: None,
+                        best_time_to_type_ms: None,
+                        confidence: None,
+                        best_confidence: None,
+                        samples_count: 0,
+                        total_hits: 0,
+                        total_misses: 0,
+                        is_included: true,
+                        is_focused: false,
+                        is_forced: false,
+                    },
+                };
+                lk.is_included = true;
+                lk
+            })
+            .collect();
+        return LessonKeys { keys: digits };
+    }
+
+    let mut ordered_letters = model.letters.clone();
+    if settings.keyboard_order {
+        ordered_letters.sort_by(|a, b| {
+            let wa = a.frequency * layout.key_order_weight(a.ch);
+            let wb = b.frequency * layout.key_order_weight(b.ch);
+            wb.partial_cmp(&wa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.code_point.cmp(&b.code_point))
+        });
+    }
+
+    let mut keys: Vec<LessonKey> = ordered_letters
+        .iter()
+        .map(|letter| match key_stats.get(letter.code_point) {
+            Some(ks) => LessonKey::from_stats(ks, target),
+            None => LessonKey {
+                letter: letter.clone(),
+                time_to_type_ms: None,
+                best_time_to_type_ms: None,
+                confidence: None,
+                best_confidence: None,
+                samples_count: 0,
+                total_hits: 0,
+                total_misses: 0,
+                is_included: false,
+                is_focused: false,
+                is_forced: false,
+            },
+        })
+        .collect();
+
+    if settings.lesson_type != LessonType::Guided {
+        for k in &mut keys {
+            k.is_included = true;
+        }
+        return LessonKeys { keys };
+    }
+
+    let min_size = MIN_UNLOCKED_KEYS.min(keys.len());
+    let max_size = min_size
+        + (((keys.len().saturating_sub(min_size)) as f64) * settings.alphabet_size.clamp(0.0, 1.0))
+            .round() as usize;
+
+    for i in 0..keys.len() {
+        let included_count = keys.iter().filter(|k| k.is_included).count();
+        if included_count < min_size {
+            keys[i].is_included = true;
+            continue;
+        }
+        if included_count < max_size {
+            keys[i].is_included = true;
+            keys[i].is_forced = true;
+            continue;
+        }
+        if keys[i].best_confidence.unwrap_or(0.0) >= 1.0 {
+            keys[i].is_included = true;
+            continue;
+        }
+        let all_prev_ready = if settings.recover_keys {
+            keys.iter()
+                .filter(|k| k.is_included)
+                .all(|k| k.confidence.unwrap_or(0.0) >= 1.0)
+        } else {
+            keys.iter()
+                .filter(|k| k.is_included)
+                .all(|k| k.best_confidence.unwrap_or(0.0) >= 1.0)
+        };
+        if all_prev_ready {
+            keys[i].is_included = true;
+        }
+    }
+
+    // Focus the weakest included key below confidence 1.0.
+    let mut weakest_idx: Option<(usize, f64)> = None;
+    for (i, k) in keys.iter().enumerate() {
+        if !k.is_included {
+            continue;
+        }
+        let conf = if settings.recover_keys {
+            k.confidence.unwrap_or(0.0)
+        } else {
+            k.best_confidence.unwrap_or(0.0)
+        };
+        if conf < 1.0 {
+            match weakest_idx {
+                None => weakest_idx = Some((i, conf)),
+                Some((_, best)) if conf < best => weakest_idx = Some((i, conf)),
+                _ => {}
+            }
+        }
+    }
+    if let Some((idx, _)) = weakest_idx {
+        keys[idx].is_focused = true;
+    }
+
+    LessonKeys { keys }
+}
+
+/// Generate the next typing lesson text for the active mode & curriculum state.
+pub fn generate_lesson_text(
+    model: &PhoneticModel,
+    lesson_keys: &LessonKeys,
+    settings: &LessonSettings,
+    book_word_cursor: &mut usize,
+    custom_word_cursor: &mut usize,
+    rng: &mut Rng,
+) -> String {
+    let target_chars = 100 + (settings.length_factor.clamp(0.0, 2.0) * 100.0).round() as usize;
+    match settings.lesson_type {
+        LessonType::Guided => {
+            let filter = LetterFilter::new(
+                lesson_keys.included().iter().map(|k| k.letter.code_point),
+                lesson_keys.focused().map(|k| k.letter.code_point),
+            );
+            let dict_candidates: Vec<&str> = if settings.natural_words {
+                english_word_lexicon()
+                    .iter()
+                    .copied()
+                    .filter(|w| w.len() > 2 && filter.matches_word(w))
+                    .take(1000)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let mut words: Vec<String> = Vec::new();
+            let mut chars_acc = 0usize;
+            let mut last = String::new();
+
+            while chars_acc < target_chars {
+                let mut raw_word = String::new();
+                for _ in 0..3 {
+                    let candidate = if settings.natural_words && dict_candidates.len() >= 15 {
+                        (*rng.choose(&dict_candidates).unwrap_or(&"the")).to_string()
+                    } else if settings.natural_words && !dict_candidates.is_empty() && rng.next_f64() < 0.6 {
+                        (*rng.choose(&dict_candidates).unwrap_or(&"the")).to_string()
+                    } else {
+                        model.next_word(&filter, rng)
+                    };
+                    if candidate != last {
+                        raw_word = candidate;
+                        break;
+                    }
+                    raw_word = candidate;
+                }
+                last = raw_word.clone();
+                let mangled = mangle_word(
+                    &raw_word,
+                    settings.capitals_ratio,
+                    settings.punctuation_ratio,
+                    rng,
+                    |r| model.next_word(&filter, r),
+                );
+                let repeat = settings.repeat_words.clamp(1, 5);
+                for _ in 0..repeat {
+                    chars_acc += mangled.len() + 1;
+                    words.push(mangled.clone());
+                    if chars_acc >= target_chars {
+                        break;
+                    }
+                }
+            }
+            words.join(" ")
+        }
+        LessonType::WordList => {
+            let lexicon = english_word_lexicon();
+            let top_n = settings.wordlist_size.clamp(50, lexicon.len());
+            let pool = &lexicon[..top_n];
+            let mut words = Vec::new();
+            let mut chars_acc = 0usize;
+            let mut last = "";
+            while chars_acc < target_chars {
+                let mut pick = *rng.choose(pool).unwrap_or(&"the");
+                for _ in 0..3 {
+                    if pick != last {
+                        break;
+                    }
+                    pick = *rng.choose(pool).unwrap_or(&"the");
+                }
+                last = pick;
+                let mangled = mangle_word(
+                    pick,
+                    settings.capitals_ratio,
+                    settings.punctuation_ratio,
+                    rng,
+                    |r| (*r.choose(pool).unwrap_or(&"time")).to_string(),
+                );
+                chars_acc += mangled.len() + 1;
+                words.push(mangled);
+            }
+            words.join(" ")
+        }
+        LessonType::Books => {
+            let books = public_domain_books();
+            let book = &books[settings.book_index % books.len()];
+            let all_words: Vec<&str> = book.text.split_whitespace().collect();
+            if all_words.is_empty() {
+                return "No book text available.".to_string();
+            }
+            let mut words = Vec::new();
+            let mut chars_acc = 0usize;
+            while chars_acc < target_chars {
+                if *book_word_cursor >= all_words.len() {
+                    *book_word_cursor = 0;
+                }
+                let w = all_words[*book_word_cursor];
+                *book_word_cursor += 1;
+                chars_acc += w.len() + 1;
+                words.push(w);
+            }
+            words.join(" ")
+        }
+        LessonType::Custom => {
+            let src = if settings.custom_text.trim().is_empty() {
+                "Paste your own text in Practice Settings to drill any vocabulary, notes, or technical terms."
+            } else {
+                settings.custom_text.as_str()
+            };
+            let mut pool: Vec<&str> = src.split_whitespace().collect();
+            if pool.is_empty() {
+                return "custom text".to_string();
+            }
+            if settings.custom_shuffle {
+                rng.shuffle(&mut pool);
+            }
+            let mut words = Vec::new();
+            let mut chars_acc = 0usize;
+            while chars_acc < target_chars {
+                if *custom_word_cursor >= pool.len() {
+                    *custom_word_cursor = 0;
+                }
+                let w = pool[*custom_word_cursor];
+                *custom_word_cursor += 1;
+                chars_acc += w.len() + 1;
+                words.push(w);
+                if words.len() >= pool.len() && !settings.custom_repeat {
+                    break;
+                }
+            }
+            words.join(" ")
+        }
+        LessonType::Code => {
+            let snippets = code_snippets(settings.code_language);
+            let mut chosen: Vec<&str> = Vec::new();
+            let mut chars_acc = 0usize;
+            while chars_acc < target_chars.min(180) {
+                let s = *rng.choose(snippets).unwrap_or(&snippets[0]);
+                chars_acc += s.len() + 1;
+                chosen.push(s);
+                if chosen.len() >= 2 {
+                    break;
+                }
+            }
+            chosen.join(" ")
+        }
+        LessonType::Numbers => generate_numbers_lesson(settings.benford_numbers, rng),
+    }
+}
+
+fn generate_numbers_lesson(benford: bool, rng: &mut Rng) -> String {
+    // Benford's law first-digit probabilities: log10(1 + 1/d)
+    const BENFORD_WEIGHTS: [(char, f64); 9] = [
+        ('1', 0.30103),
+        ('2', 0.17609),
+        ('3', 0.12494),
+        ('4', 0.09691),
+        ('5', 0.07918),
+        ('6', 0.06695),
+        ('7', 0.05799),
+        ('8', 0.05115),
+        ('9', 0.04576),
+    ];
+    const ALL_DIGITS: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+
+    let mut words = Vec::new();
+    let mut len_acc = 0usize;
+    while len_acc < 55 {
+        let digits_len = 3 + rng.next_usize(4);
+        let mut word = String::with_capacity(digits_len);
+        let mut last = '\0';
+        for i in 0..digits_len {
+            let mut picked;
+            loop {
+                picked = if i == 0 {
+                    if benford {
+                        rng.weighted_choose(&BENFORD_WEIGHTS, |&(_, w)| w)
+                            .map(|&(c, _)| c)
+                            .unwrap_or('1')
+                    } else {
+                        BENFORD_WEIGHTS[rng.next_usize(9)].0
+                    }
+                } else {
+                    ALL_DIGITS[rng.next_usize(10)]
+                };
+                if picked != last {
+                    break;
+                }
+            }
+            last = picked;
+            word.push(picked);
+        }
+        len_acc += word.len();
+        words.push(word);
+    }
+    words.join(" ")
+}
+
+fn mangle_word<F: FnMut(&mut Rng) -> String>(
+    word: &str,
+    capitals_ratio: f64,
+    punct_ratio: f64,
+    rng: &mut Rng,
+    mut next_word: F,
+) -> String {
+    let mut out = if capitals_ratio > 0.0 && rng.next_f64() <= capitals_ratio {
+        let mut chars = word.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => String::new(),
+        }
+    } else {
+        word.to_string()
+    };
+
+    if punct_ratio > 0.0 && rng.next_f64() <= punct_ratio {
+        const PUNCT: [(char, f64); 9] = [
+            ('.', 0.30),
+            (',', 0.28),
+            ('-', 0.12),
+            ('?', 0.08),
+            ('!', 0.06),
+            ('"', 0.05),
+            ('\'', 0.05),
+            (':', 0.03),
+            (';', 0.03),
+        ];
+        if let Some(&(p, _)) = rng.weighted_choose(&PUNCT, |&(_, w)| w) {
+            match p {
+                '"' => out = format!("\"{out}\""),
+                '\'' => out = format!("'{out}'"),
+                '-' => out = format!("{out}-{}", next_word(rng)),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
+/// Generate text for timed / word-count Typing Test mode.
+pub fn generate_typing_test_text(word_count: usize, punctuation: bool, numbers: bool, rng: &mut Rng) -> String {
+    let lexicon = english_word_lexicon();
+    let pool = &lexicon[..lexicon.len().min(600)];
+    let mut words = Vec::with_capacity(word_count);
+    let mut last = "";
+    for i in 0..word_count {
+        if numbers && i > 0 && rng.next_f64() < 0.12 {
+            words.push(format!("{}", 10 + rng.next_usize(9990)));
+            continue;
+        }
+        let mut w = *rng.choose(pool).unwrap_or(&"time");
+        for _ in 0..3 {
+            if w != last {
+                break;
+            }
+            w = *rng.choose(pool).unwrap_or(&"time");
+        }
+        last = w;
+        let cap = if punctuation && (i == 0 || rng.next_f64() < 0.14) { 1.0 } else { 0.0 };
+        let p = if punctuation { 0.18 } else { 0.0 };
+        words.push(mangle_word(w, cap, p, rng, |r| (*r.choose(pool).unwrap_or(&"code")).to_string()));
+    }
+    words.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::{CodeLanguage, english_word_lexicon};
+    use crate::keyboard::LayoutId;
+    use crate::result::{CharSample, Histogram, TypingResult};
+
+    fn test_model() -> PhoneticModel {
+        let lex = english_word_lexicon();
+        PhoneticModel::train_from_words(
+            "en",
+            "abcdefghijklmnopqrstuvwxyz",
+            lex.iter()
+                .enumerate()
+                .map(|(i, &w)| (w, 1.0 + 250.0 / ((i + 8) as f64))),
+        )
+    }
+
+    #[test]
+    fn guided_lesson_unlocks_next_key_once_initial_six_reach_target() {
+        let model = test_model();
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        let settings = LessonSettings {
+            target_wpm: 40.0, // 200 CPM => 300ms per key
+            ..LessonSettings::default()
+        };
+
+        // Initially 0 results => exactly 6 unlocked keys, first key focused.
+        let empty_stats = KeyStatsMap::build(&model.letters, &[]);
+        let initial = compute_lesson_keys(&model, &layout, &empty_stats, &settings);
+        assert_eq!(initial.unlocked_count(), 6);
+        assert!(initial.focused().is_some());
+
+        // Now feed a result where all 6 initial letters are typed at 250ms (48 WPM > 40 WPM).
+        let top6: Vec<CharSample> = model
+            .letters
+            .iter()
+            .take(6)
+            .map(|l| CharSample {
+                code_point: l.code_point,
+                hit_count: 15,
+                miss_count: 0,
+                time_to_type_ms: 250.0,
+            })
+            .collect();
+        let fast_result = TypingResult {
+            layout: LayoutId::QwertyUs,
+            text_kind: TextKind::Generated,
+            timestamp_ms: 1_700_000_000_000,
+            length: 90,
+            time_ms: 22_500,
+            errors: 0,
+            complexity: 6,
+            speed_cpm: 240.0,
+            accuracy: 1.0,
+            score: 400.0,
+            histogram: Histogram { samples: top6 },
+            confusions: vec![],
+        };
+        let trained_stats = KeyStatsMap::build(&model.letters, &[fast_result]);
+        let next = compute_lesson_keys(&model, &layout, &trained_stats, &settings);
+        assert_eq!(next.unlocked_count(), 7, "7th key should unlock");
+        assert_eq!(
+            next.focused().map(|k| k.letter.code_point),
+            Some(model.letters[6].code_point),
+            "newly unlocked 7th key should become focused"
+        );
+    }
+
+    #[test]
+    fn learning_rate_predicts_remaining_lessons() {
+        let samples: Vec<KeySample> = (0..14)
+            .map(|i| {
+                let ms = 500.0 - (i as f64) * 12.0;
+                KeySample {
+                    lesson_index: i,
+                    timestamp_ms: 1_700_000_000_000 + (i as i64) * 60_000,
+                    hit_count: 25,
+                    miss_count: 0,
+                    time_to_type_ms: ms,
+                    filtered_time_to_type_ms: ms,
+                }
+            })
+            .collect();
+        let lr = LearningRate::compute(&samples, Target::from_wpm(45.0)).expect("lr");
+        assert!(lr.certainty_r2.unwrap_or(0.0) > 0.95);
+        assert!(lr.rate_cpm_per_lesson.unwrap_or(0.0) > 0.0);
+        assert!(lr.remaining_lessons.is_some());
+    }
+
+    #[test]
+    fn code_and_numbers_modes_generate_real_content() {
+        let model = test_model();
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        let stats = KeyStatsMap::build(&model.letters, &[]);
+        let mut rng = Rng::from_seed(99);
+        let mut bc = 0;
+        let mut cc = 0;
+
+        let mut cfg = LessonSettings::default();
+        cfg.lesson_type = LessonType::Numbers;
+        let lk = compute_lesson_keys(&model, &layout, &stats, &cfg);
+        let num_text = generate_lesson_text(&model, &lk, &cfg, &mut bc, &mut cc, &mut rng);
+        assert!(num_text.chars().all(|c| c.is_ascii_digit() || c == ' '));
+
+        cfg.lesson_type = LessonType::Code;
+        cfg.code_language = CodeLanguage::Rust;
+        let code_text = generate_lesson_text(&model, &lk, &cfg, &mut bc, &mut cc, &mut rng);
+        assert!(code_text.len() > 40);
+    }
+}

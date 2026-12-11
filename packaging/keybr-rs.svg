@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1024"/>
+      <stop offset="100%" stop-color="#060812"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#223055"/>
+      <stop offset="100%" stop-color="#111830"/>
+    </linearGradient>
+    <linearGradient id="neon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fcee0a"/>
+      <stop offset="100%" stop-color="#00f0ff"/>
+    </linearGradient>
+  </defs>
+  <polygon points="18,8 110,8 120,18 120,110 110,120 18,120 8,110 8,18" fill="url(#bg)" stroke="#00f0ff" stroke-width="3"/>
+  <polygon points="22,26 106,26 112,96 102,106 26,106 16,96" fill="#0e162c" stroke="#00f0ff" stroke-opacity="0.6" stroke-width="2"/>
+  <polygon points="28,22 100,22 104,84 96,92 32,92 24,84" fill="url(#cap)" stroke="url(#neon)" stroke-width="3"/>
+  <path d="M46 37 L54 37 L54 55 L74 37 L84 37 L65 55 L85 77 L74 77 L58 60 L54 64 L54 77 L46 77 Z" fill="#fcee0a"/>
+  <rect x="48" y="83" width="32" height="3.5" rx="1.5" fill="#00f0ff"/>
+</svg>

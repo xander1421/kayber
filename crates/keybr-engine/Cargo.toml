@@ -1,0 +1,10 @@
+[package]
+name = "keybr-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cleanroom Rust adaptive touch-typing engine: phonetic Markov generator, weak-key mastery model, polynomial learning-rate forecast, keyboard ergonomics, and low-latency input state machine."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
