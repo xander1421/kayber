@@ -10,6 +10,7 @@ depends=('gcc-libs' 'glibc' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxkbcomm
 makedepends=('cargo' 'git')
 provides=('keybr-rs')
 conflicts=('keybr-rs')
+options=('!lto' '!debug')
 source=("keybr-rs::git+https://github.com/xander1421/keybr-rs.git")
 sha256sums=('SKIP')
 

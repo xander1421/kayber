@@ -18,6 +18,8 @@ pkgbase = keybr-rs-git
 	depends = wayland
 	provides = keybr-rs
 	conflicts = keybr-rs
+	options = !lto
+	options = !debug
 	source = keybr-rs::git+https://github.com/xander1421/keybr-rs.git
 	sha256sums = SKIP
 
