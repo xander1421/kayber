@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::corpus::{code_snippets, english_word_lexicon, public_domain_books};
+use crate::corpus::{
+    LanguageId, code_snippets, public_domain_books, typing_quotes, word_lexicon,
+};
 use crate::keyboard::KeyboardLayout;
 use crate::math::{Polynomial, polynomial_regression, r_squared};
 use crate::phonetic::{Letter, LetterFilter, PhoneticModel};
@@ -505,14 +507,15 @@ pub fn generate_lesson_text_adaptive(
             let target_ms = speed_cpm_to_time_ms(settings.target_wpm.clamp(15.0, 140.0) * 5.0);
             let bigram_boost = bigram_stats.map(|bs| bs.boost_weights(target_ms));
 
+            let lang_lexicon = word_lexicon(settings.language);
             let build_scored_dict = |flt: &LetterFilter| -> Vec<(&'static str, f64)> {
                 if !settings.natural_words {
                     return Vec::new();
                 }
-                english_word_lexicon()
+                lang_lexicon
                     .iter()
                     .copied()
-                    .filter(|w| w.len() >= 2 && flt.matches_word(w))
+                    .filter(|w| w.chars().count() >= 2 && flt.matches_word(w))
                     .take(600)
                     .map(|w| {
                         let mut score = 1.0f64;
@@ -524,9 +527,9 @@ pub fn generate_lesson_text_adaptive(
                             }
                         }
                         if let Some(ref boosts) = bigram_boost {
-                            let bytes = w.as_bytes();
-                            for pair in bytes.windows(2) {
-                                if let Some(&m) = boosts.get(&(pair[0] as u32, pair[1] as u32)) {
+                            let cps: Vec<u32> = w.chars().map(|c| c as u32).collect();
+                            for pair in cps.windows(2) {
+                                if let Some(&m) = boosts.get(&(pair[0], pair[1])) {
                                     score += (m - 1.0) * 1.4;
                                 }
                             }
@@ -628,19 +631,25 @@ pub fn generate_lesson_text_adaptive(
             words.join(" ")
         }
         LessonType::WordList => {
-            let lexicon = english_word_lexicon();
-            let top_n = settings.wordlist_size.clamp(50, lexicon.len());
-            let pool = &lexicon[..top_n];
+            let lexicon = word_lexicon(settings.language);
+            let allowed: Vec<&str> = lexicon
+                .iter()
+                .copied()
+                .filter(|w| w.chars().all(|c| model.table.chain.index_of(c as u32).is_some()))
+                .collect();
+            let top_n = settings.wordlist_size.clamp(50, allowed.len().max(1));
+            let pool = &allowed[..top_n.min(allowed.len())];
+            let fallback = pool.first().copied().unwrap_or("the");
             let mut words = Vec::new();
             let mut chars_acc = 0usize;
             let mut last = "";
             while chars_acc < target_chars {
-                let mut pick = *rng.choose(pool).unwrap_or(&"the");
+                let mut pick = *rng.choose(pool).unwrap_or(&fallback);
                 for _ in 0..3 {
                     if pick != last {
                         break;
                     }
-                    pick = *rng.choose(pool).unwrap_or(&"the");
+                    pick = *rng.choose(pool).unwrap_or(&fallback);
                 }
                 last = pick;
                 let mangled = mangle_word(
@@ -648,9 +657,9 @@ pub fn generate_lesson_text_adaptive(
                     settings.capitals_ratio,
                     settings.punctuation_ratio,
                     rng,
-                    |r| (*r.choose(pool).unwrap_or(&"time")).to_string(),
+                    |r| (*r.choose(pool).unwrap_or(&fallback)).to_string(),
                 );
-                chars_acc += mangled.len() + 1;
+                chars_acc += mangled.chars().count() + 1;
                 words.push(mangled);
             }
             words.join(" ")
@@ -811,30 +820,142 @@ fn mangle_word<F: FnMut(&mut Rng) -> String>(
     out
 }
 
-/// Generate text for timed / word-count Typing Test mode.
-pub fn generate_typing_test_text(word_count: usize, punctuation: bool, numbers: bool, rng: &mut Rng) -> String {
-    let lexicon = english_word_lexicon();
-    let pool = &lexicon[..lexicon.len().min(600)];
-    let mut words = Vec::with_capacity(word_count);
-    let mut last = "";
-    for i in 0..word_count {
-        if numbers && i > 0 && rng.next_f64() < 0.12 {
-            words.push(format!("{}", 10 + rng.next_usize(9990)));
-            continue;
+/// Text source selector for Typing Test mode (matching keybr.com's test text generators).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TypingTestSource {
+    #[default]
+    CommonWords,
+    Phonetic,
+    Quotes,
+    Book,
+}
+
+impl TypingTestSource {
+    pub const ALL: [Self; 4] = [Self::CommonWords, Self::Phonetic, Self::Quotes, Self::Book];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CommonWords => "Words",
+            Self::Phonetic => "Phonetic",
+            Self::Quotes => "Quotes",
+            Self::Book => "Books",
         }
-        let mut w = *rng.choose(pool).unwrap_or(&"time");
-        for _ in 0..3 {
-            if w != last {
-                break;
-            }
-            w = *rng.choose(pool).unwrap_or(&"time");
-        }
-        last = w;
-        let cap = if punctuation && (i == 0 || rng.next_f64() < 0.14) { 1.0 } else { 0.0 };
-        let p = if punctuation { 0.18 } else { 0.0 };
-        words.push(mangle_word(w, cap, p, rng, |r| (*r.choose(pool).unwrap_or(&"code")).to_string()));
     }
-    words.join(" ")
+}
+
+/// Generate text for timed / word-count Typing Test mode (default English common words).
+pub fn generate_typing_test_text(word_count: usize, punctuation: bool, numbers: bool, rng: &mut Rng) -> String {
+    generate_typing_test_text_from_source(
+        TypingTestSource::CommonWords,
+        LanguageId::English,
+        None,
+        word_count,
+        punctuation,
+        numbers,
+        rng,
+    )
+}
+
+/// Generate Typing Test text from selectable source (`Words`, `Phonetic`, `Quotes`, `Books`)
+/// in the active language and layout alphabet.
+pub fn generate_typing_test_text_from_source(
+    source: TypingTestSource,
+    language: LanguageId,
+    model: Option<&PhoneticModel>,
+    word_count: usize,
+    punctuation: bool,
+    numbers: bool,
+    rng: &mut Rng,
+) -> String {
+    match source {
+        TypingTestSource::Quotes => {
+            let quotes = typing_quotes();
+            let mut words = Vec::with_capacity(word_count);
+            while words.len() < word_count {
+                let q = *rng.choose(quotes).unwrap_or(&quotes[0]);
+                for w in q.split_whitespace() {
+                    words.push(w.to_string());
+                    if words.len() >= word_count {
+                        break;
+                    }
+                }
+            }
+            words.join(" ")
+        }
+        TypingTestSource::Book => {
+            let books = public_domain_books();
+            let book = &books[rng.next_usize(books.len())];
+            let all: Vec<&str> = book.text.split_whitespace().collect();
+            if all.is_empty() {
+                return "No book text available.".to_string();
+            }
+            let start = rng.next_usize(all.len());
+            let mut words = Vec::with_capacity(word_count);
+            for i in 0..word_count {
+                words.push(all[(start + i) % all.len()]);
+            }
+            words.join(" ")
+        }
+        TypingTestSource::Phonetic => {
+            if let Some(m) = model {
+                let flt = LetterFilter::new(m.letters.iter().map(|l| l.code_point), None);
+                let mut words = Vec::with_capacity(word_count);
+                for i in 0..word_count {
+                    if numbers && i > 0 && rng.next_f64() < 0.12 {
+                        words.push(format!("{}", 10 + rng.next_usize(9990)));
+                        continue;
+                    }
+                    let raw = m.next_word(&flt, rng);
+                    let cap = if punctuation && (i == 0 || rng.next_f64() < 0.14) { 1.0 } else { 0.0 };
+                    let p = if punctuation { 0.18 } else { 0.0 };
+                    words.push(mangle_word(&raw, cap, p, rng, |r| m.next_word(&flt, r)));
+                }
+                return words.join(" ");
+            }
+            generate_typing_test_text_from_source(
+                TypingTestSource::CommonWords,
+                language,
+                None,
+                word_count,
+                punctuation,
+                numbers,
+                rng,
+            )
+        }
+        TypingTestSource::CommonWords => {
+            let lexicon = word_lexicon(language);
+            let allowed: Vec<&str> = match model {
+                Some(m) => lexicon
+                    .iter()
+                    .copied()
+                    .filter(|w| w.chars().all(|c| m.table.chain.index_of(c as u32).is_some()))
+                    .take(600)
+                    .collect(),
+                None => lexicon.iter().copied().take(600).collect(),
+            };
+            let fallback = allowed.first().copied().unwrap_or("time");
+            let mut words = Vec::with_capacity(word_count);
+            let mut last = "";
+            for i in 0..word_count {
+                if numbers && i > 0 && rng.next_f64() < 0.12 {
+                    words.push(format!("{}", 10 + rng.next_usize(9990)));
+                    continue;
+                }
+                let mut w = *rng.choose(&allowed).unwrap_or(&fallback);
+                for _ in 0..3 {
+                    if w != last {
+                        break;
+                    }
+                    w = *rng.choose(&allowed).unwrap_or(&fallback);
+                }
+                last = w;
+                let cap = if punctuation && (i == 0 || rng.next_f64() < 0.14) { 1.0 } else { 0.0 };
+                let p = if punctuation { 0.18 } else { 0.0 };
+                words.push(mangle_word(w, cap, p, rng, |r| (*r.choose(&allowed).unwrap_or(&fallback)).to_string()));
+            }
+            words.join(" ")
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::corpus::CodeLanguage;
+use crate::corpus::{CodeLanguage, LanguageId};
 use crate::keyboard::LayoutId;
 use crate::lesson::LessonType;
 use crate::text_input::InputConfig;
@@ -15,16 +15,18 @@ pub enum ThemeId {
     Synthwave84,
     KeybrDark,
     KeybrLight,
+    Custom,
 }
 
 impl ThemeId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Cyberpunk2077,
         Self::ArasakaCrimson,
         Self::NetrunnerMatrix,
         Self::Synthwave84,
         Self::KeybrDark,
         Self::KeybrLight,
+        Self::Custom,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -35,6 +37,60 @@ impl ThemeId {
             Self::Synthwave84 => "Synthwave '84",
             Self::KeybrDark => "Studio Dark",
             Self::KeybrLight => "Studio Light",
+            Self::Custom => "Custom Theme",
+        }
+    }
+}
+
+/// User-editable UI surface & accent colors for `ThemeId::Custom` (matching keybr-theme-designer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomThemeColors {
+    pub bg_void_rgb: [u8; 3],
+    pub panel_bg_rgb: [u8; 3],
+    pub accent_primary_rgb: [u8; 3],
+    pub accent_secondary_rgb: [u8; 3],
+    pub text_primary_rgb: [u8; 3],
+}
+
+impl Default for CustomThemeColors {
+    fn default() -> Self {
+        Self {
+            bg_void_rgb: [12, 16, 22],
+            panel_bg_rgb: [20, 26, 36],
+            accent_primary_rgb: [255, 118, 42],
+            accent_secondary_rgb: [64, 214, 232],
+            text_primary_rgb: [236, 240, 246],
+        }
+    }
+}
+
+/// Selectable mechanical switch acoustic profiles (pure zero-alloc procedural DSP on native + WebAudio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SoundProfile {
+    #[default]
+    PbtThock,
+    ClickyBlue,
+    SilentLinear,
+    Typewriter,
+    CyberSynth,
+}
+
+impl SoundProfile {
+    pub const ALL: [Self; 5] = [
+        Self::PbtThock,
+        Self::ClickyBlue,
+        Self::SilentLinear,
+        Self::Typewriter,
+        Self::CyberSynth,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PbtThock => "PBT Thock",
+            Self::ClickyBlue => "Clicky Blue",
+            Self::SilentLinear => "Silent Linear",
+            Self::Typewriter => "Typewriter",
+            Self::CyberSynth => "Cyber Synth",
         }
     }
 }
@@ -90,6 +146,8 @@ impl CameraPreset {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LessonSettings {
     pub layout: LayoutId,
+    #[serde(default)]
+    pub language: LanguageId,
     pub lesson_type: LessonType,
     /// Target speed in WPM (`default = 35.0`, or auto-calibrated when `auto_target = true`).
     pub target_wpm: f64,
@@ -128,6 +186,7 @@ impl Default for LessonSettings {
     fn default() -> Self {
         Self {
             layout: LayoutId::QwertyUs,
+            language: LanguageId::English,
             lesson_type: LessonType::Guided,
             target_wpm: 35.0,
             auto_target: true,
@@ -406,6 +465,8 @@ pub struct CyberFxSettings {
     pub finger_guides: bool,
     pub show_heatmap_on_deck: bool,
     pub sound_enabled: bool,
+    #[serde(default)]
+    pub sound_profile: SoundProfile,
     pub camera_preset: CameraPreset,
     #[serde(default = "default_deck_model")]
     pub deck_model: DeckModelId,
@@ -441,6 +502,7 @@ impl Default for CyberFxSettings {
             finger_guides: true,
             show_heatmap_on_deck: false,
             sound_enabled: true,
+            sound_profile: SoundProfile::PbtThock,
             camera_preset: CameraPreset::CyberdeckIso,
             deck_model: DeckModelId::TotemSplit38,
             deck_colors: DeckColors::totem_teal_coral(),
@@ -456,6 +518,8 @@ impl Default for CyberFxSettings {
 pub struct AppSettings {
     pub player_name: String,
     pub theme: ThemeId,
+    #[serde(default)]
+    pub custom_theme: CustomThemeColors,
     pub speed_unit: SpeedUnit,
     pub lesson: LessonSettings,
     pub input: InputConfig,
@@ -469,6 +533,7 @@ impl Default for AppSettings {
         Self {
             player_name: "NETRUNNER".to_string(),
             theme: ThemeId::Cyberpunk2077,
+            custom_theme: CustomThemeColors::default(),
             speed_unit: SpeedUnit::Wpm,
             lesson: LessonSettings::default(),
             input: InputConfig::default(),

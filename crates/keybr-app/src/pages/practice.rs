@@ -8,10 +8,12 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
-use keybr_engine::corpus::{CodeLanguage, public_domain_books};
+use keybr_engine::corpus::{CodeLanguage, LanguageId, public_domain_books};
 use keybr_engine::keyboard::LayoutId;
 use keybr_engine::lesson::{LearningRate, LessonType, Target};
-use keybr_engine::settings::{CameraPreset, CyberFxSettings, DeckColors, DeckModelId, ThemeId};
+use keybr_engine::settings::{
+    CameraPreset, CyberFxSettings, DeckColors, DeckModelId, SoundProfile, ThemeId,
+};
 use keybr_engine::text_input::{CharState, DisplayChar, TextInput};
 
 use crate::app::KeybrApp;
@@ -938,6 +940,8 @@ fn color_zone_picker(ui: &mut egui::Ui, label: &str, rgb: &mut [u8; 3], palette:
 fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let mut dirty_lesson = false;
     let mut dirty_layout = false;
+    let mut switched_lang: Option<LanguageId> = None;
+    let mut preview_sound = false;
 
     card_frame(ui, palette.hud_frame(), |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -966,6 +970,42 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
                         {
                             dirty_layout = true;
                             dirty_lesson = true;
+                        }
+                    }
+                });
+
+            ui.label(RichText::new("LANG:").monospace().size(11.0).color(palette.accent_secondary));
+            egui::ComboBox::from_id_salt("practice_lang_combo")
+                .selected_text(app.profile.settings.lesson.language.label())
+                .show_ui(ui, |ui| {
+                    for lang in LanguageId::ALL {
+                        if ui
+                            .selectable_label(
+                                app.profile.settings.lesson.language == lang,
+                                lang.label(),
+                            )
+                            .clicked()
+                            && app.profile.settings.lesson.language != lang
+                        {
+                            switched_lang = Some(lang);
+                        }
+                    }
+                });
+
+            ui.label(RichText::new("SWITCH:").monospace().size(11.0).color(palette.text_secondary));
+            egui::ComboBox::from_id_salt("practice_sound_combo")
+                .selected_text(app.profile.settings.cyber_fx.sound_profile.label())
+                .show_ui(ui, |ui| {
+                    for sp in SoundProfile::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut app.profile.settings.cyber_fx.sound_profile,
+                                sp,
+                                sp.label(),
+                            )
+                            .changed()
+                        {
+                            preview_sound = true;
                         }
                     }
                 });
@@ -1027,7 +1067,7 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
                 if ui
                     .checkbox(
                         &mut app.profile.settings.lesson.natural_words,
-                        RichText::new("Real English words").monospace().size(11.0),
+                        RichText::new("Real words").monospace().size(11.0),
                     )
                     .changed()
                 {
@@ -1167,9 +1207,16 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
     if dirty_layout {
         app.switch_layout(app.profile.settings.lesson.layout);
     }
+    if let Some(lang) = switched_lang {
+        app.switch_language(lang);
+        dirty_lesson = false;
+    }
     if dirty_lesson {
         app.recompute_curriculum();
         app.regenerate_practice_lesson();
+    }
+    if preview_sound {
+        app.play_sound_preview();
     }
 }
 

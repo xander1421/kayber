@@ -3,6 +3,179 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Supported practice & typing-test languages (cleanroom curated lexicons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum LanguageId {
+    #[default]
+    English,
+    German,
+    French,
+    Spanish,
+}
+
+impl LanguageId {
+    pub const ALL: [Self; 4] = [Self::English, Self::German, Self::French, Self::Spanish];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::German => "de",
+            Self::French => "fr",
+            Self::Spanish => "es",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::German => "Deutsch",
+            Self::French => "Français",
+            Self::Spanish => "Español",
+        }
+    }
+
+    /// Optional layout-native diacritic letters included automatically when the active
+    /// physical keyboard layout maps them directly (preventing un-typable deadlocks on ANSI).
+    pub const fn optional_diacritics(self) -> &'static str {
+        match self {
+            Self::English => "",
+            Self::German => "äöüß",
+            Self::French => "éèçàù",
+            Self::Spanish => "ñ",
+        }
+    }
+}
+
+pub fn word_lexicon(lang: LanguageId) -> &'static [&'static str] {
+    match lang {
+        LanguageId::English => english_word_lexicon(),
+        LanguageId::German => german_word_lexicon(),
+        LanguageId::French => french_word_lexicon(),
+        LanguageId::Spanish => spanish_word_lexicon(),
+    }
+}
+
+/// High-frequency, phonetically balanced German lexicon covering all 26 ASCII letters + `äöüß`.
+pub fn german_word_lexicon() -> &'static [&'static str] {
+    &[
+        "der", "die", "und", "in", "den", "von", "zu", "das", "mit", "sich", "des", "auf", "ist",
+        "im", "dem", "nicht", "ein", "eine", "als", "auch", "es", "an", "werden", "aus", "er",
+        "hat", "dass", "sie", "nach", "wird", "bei", "einer", "um", "am", "sind", "noch", "wie",
+        "einem", "so", "zum", "war", "haben", "nur", "oder", "aber", "vor", "zur", "bis", "mehr",
+        "durch", "man", "sein", "wurde", "sei", "prozent", "hatte", "kann", "gegen", "vom",
+        "schon", "wenn", "habe", "seine", "mark", "ihre", "dann", "unter", "wir", "soll", "ich",
+        "eines", "jahr", "zwei", "jahren", "diese", "dieser", "wieder", "keine", "uhr", "seiner",
+        "worden", "will", "zwischen", "immer", "millionen", "was", "sagte", "gibt", "alle",
+        "tage", "zeit", "welt", "leben", "hand", "stadt", "land", "haus", "wort", "bild", "licht",
+        "kraft", "nacht", "wasser", "feuer", "stein", "stahl", "glas", "klang", "stimme", "raum",
+        "punkt", "kreis", "linie", "farbe", "form", "weg", "ziel", "plan", "system", "daten",
+        "netz", "strom", "welle", "signal", "code", "kern", "modul", "motor", "sensor", "takt",
+        "tempo", "druck", "fluss", "sprung", "blick", "ruhe", "fokus", "finger", "taste", "zeile",
+        "text", "buch", "seite", "brief", "frage", "antwort", "grund", "folge", "regel", "wert",
+        "zahl", "menge", "teil", "ganz", "klein", "lang", "kurz", "hoch", "tief", "weit", "nah",
+        "schnell", "leise", "laut", "klar", "hell", "dunkel", "stark", "leicht", "fest", "frei",
+        "neu", "alt", "jung", "gut", "besser", "beste", "erste", "letzte", "zweite", "dritte",
+        "arbeit", "mensch", "freund", "kind", "familie", "schule", "lernen", "wissen", "denken",
+        "finden", "sehen", "horen", "sprechen", "lesen", "schreiben", "tippen", "bauen", "machen",
+        "geben", "nehmen", "kommen", "gehen", "laufen", "fahren", "fliegen", "tragen", "halten",
+        "bleiben", "beginnen", "enden", "spielen", "zeigen", "nutzen", "setzen", "stellen",
+        "liegen", "stehen", "fallen", "steigen", "wachsen", "wirken", "helfen", "suchen", "merken",
+        "morgen", "abend", "sommer", "winter", "herbst", "sonne", "mond", "stern", "wolke",
+        "regen", "wind", "schnee", "berg", "wald", "meer", "see", "fluss", "insel", "garten",
+        "baum", "blatt", "blume", "vogel", "fisch", "pferd", "hund", "katze", "wolf", "fuchs",
+        "quarz", "quelle", "quer", "quote", "jagd", "jacke", "jetzt", "jeder", "jubel", "jugend",
+        "kalt", "kante", "karte", "kasse", "kette", "kiste", "klammer", "knopf", "kompass",
+        "konzept", "kopie", "kugel", "kurve", "vater", "ventil", "verbund", "verlauf", "versuch",
+        "viertel", "vogel", "voll", "vorbei", "vorteil", "wach", "wagen", "wahl", "wahr", "wand",
+        "warm", "warten", "wechsel", "weich", "weise", "welle", "werfen", "werk", "westen",
+        "wetter", "wichtig", "wille", "winkel", "wirbel", "woche", "wohl", "wohnung", "wunsch",
+        "wurzel", "xaver", "xenon", "yacht", "yoga", "zange", "zaun", "zeichen", "zeigen",
+        "zeiger", "zelt", "zentrum", "zettel", "ziehen", "zimmer", "zins", "zirkel", "zoll",
+        "zone", "zucker", "zufall", "zug", "zukunft", "zunge", "zuruck", "zustand", "zweck",
+        "zweig", "zwerg", "zyklus", "über", "für", "können", "müssen", "groß", "straße", "weiß",
+        "heiß", "maß", "fluß", "schön", "hören", "lösen", "öffnen", "wörter", "körper", "tür",
+        "stück", "glück", "früh", "grün", "führen", "prüfen", "üben", "ändern", "stärke", "wärme",
+        "nähe", "spät", "zählen", "wählen", "träumen", "lächeln", "männer", "hände", "bäume",
+    ]
+}
+
+/// High-frequency, phonetically balanced French lexicon covering `a-z` + `éèçàù`.
+pub fn french_word_lexicon() -> &'static [&'static str] {
+    &[
+        "le", "de", "un", "et", "en", "que", "pour", "dans", "ce", "il", "qui", "ne", "sur", "se",
+        "pas", "plus", "par", "avec", "tout", "faire", "son", "mettre", "autre", "on", "mais",
+        "nous", "comme", "ou", "si", "leur", "elle", "deux", "bien", "sans", "sous", "entre",
+        "temps", "jour", "nuit", "monde", "vie", "main", "ville", "pays", "maison", "mot", "nom",
+        "voix", "force", "feu", "eau", "terre", "vent", "ciel", "mer", "pierre", "verre", "acier",
+        "onde", "flux", "code", "zone", "lien", "port", "ligne", "point", "cercle", "forme",
+        "image", "texte", "livre", "page", "lettre", "phrase", "rythme", "vitesse", "clavier",
+        "touche", "doigt", "geste", "calme", "clair", "ombre", "bleu", "rouge", "vert", "noir",
+        "blanc", "gris", "or", "argent", "bronze", "cuivre", "bois", "sable", "neige", "pluie",
+        "nuage", "soleil", "lune", "arbre", "fleur", "herbe", "foret", "mont", "val", "route",
+        "chemin", "pont", "tour", "mur", "porte", "table", "chaise", "lampe", "horloge", "carte",
+        "plan", "guide", "signe", "trace", "piste", "cadre", "bloc", "cube", "angle", "axe",
+        "rayon", "noyau", "fibre", "puce", "capteur", "moteur", "signal", "source", "sortie",
+        "entree", "profil", "niveau", "score", "course", "match", "record", "progres", "effort",
+        "savoir", "voir", "dire", "aller", "venir", "prendre", "donner", "tenir", "suivre",
+        "vivre", "lire", "ecrire", "parler", "penser", "croire", "vouloir", "pouvoir", "devoir",
+        "trouver", "chercher", "garder", "lancer", "bouger", "glisser", "frapper", "taper",
+        "jouer", "gagner", "monter", "passer", "rester", "partir", "sortir", "entrer", "ouvrir",
+        "fermer", "changer", "former", "tracer", "mesurer", "compter", "tester", "valider",
+        "grand", "petit", "long", "court", "haut", "bas", "large", "fin", "fort", "doux", "vif",
+        "rapide", "lent", "juste", "vrai", "faux", "neuf", "vieux", "jeune", "bon", "beau",
+        "libre", "seul", "plein", "vide", "simple", "double", "triple", "exact", "fixe", "mobile",
+        "agile", "stable", "fluide", "solide", "subtil", "brut", "pur", "net", "sec", "chaud",
+        "froid", "jardin", "jamais", "jaune", "jeudi", "joie", "joli", "jouet", "juge", "jus",
+        "kilo", "kiosque", "kayak", "koala", "quand", "quatre", "quel", "quai", "quart", "quete",
+        "quitter", "quota", "wagon", "watt", "web", "weekend", "xylophone", "yoga", "yeux",
+        "zero", "zenith", "zephyr", "zinc", "zigzag", "zeste", "été", "être", "école", "écrire",
+        "écran", "énergie", "équipe", "étoile", "étude", "idée", "clé", "café", "côté", "forêt",
+        "après", "très", "près", "mère", "père", "frère", "lumière", "rivière", "première",
+        "dernière", "système", "problème", "thème", "règle", "siècle", "pièce", "flèche",
+        "français", "façon", "leçon", "garçon", "reçu", "aperçu", "ça", "là", "déjà", "voilà",
+        "où", "plusieurs", "toujours", "encore", "ensuite", "pendant", "depuis", "vers", "chez",
+    ]
+}
+
+/// High-frequency, phonetically balanced Spanish lexicon covering `a-z` + `ñ`.
+pub fn spanish_word_lexicon() -> &'static [&'static str] {
+    &[
+        "de", "la", "que", "el", "en", "y", "a", "los", "del", "se", "las", "por", "un", "para",
+        "con", "no", "una", "su", "al", "lo", "como", "mas", "pero", "sus", "le", "ya", "o",
+        "este", "si", "porque", "esta", "entre", "cuando", "muy", "sin", "sobre", "tambien",
+        "me", "hasta", "hay", "donde", "quien", "desde", "todo", "nos", "durante", "todos",
+        "uno", "les", "ni", "contra", "otros", "ese", "eso", "ante", "ellos", "esto", "antes",
+        "algunos", "unos", "yo", "otro", "otras", "otra", "tanto", "esa", "estos", "mucho",
+        "quienes", "nada", "muchos", "cual", "poco", "ella", "estar", "estas", "algunas", "algo",
+        "nosotros", "tiempo", "mundo", "vida", "mano", "casa", "ciudad", "pais", "parte", "lugar",
+        "forma", "caso", "punto", "momento", "trabajo", "agua", "fuego", "tierra", "aire", "luz",
+        "noche", "dia", "sol", "luna", "mar", "rio", "monte", "bosque", "piedra", "acero",
+        "vidrio", "sonido", "voz", "ritmo", "pulso", "onda", "flujo", "red", "nodo", "dato",
+        "codigo", "sistema", "motor", "sensor", "clave", "tecla", "teclado", "dedo", "texto",
+        "libro", "hoja", "letra", "palabra", "frase", "linea", "marco", "nivel", "meta", "plan",
+        "ruta", "camino", "puente", "torre", "puerta", "mesa", "silla", "mapa", "guia", "signo",
+        "marca", "huella", "trazo", "curva", "eje", "centro", "borde", "campo", "zona", "sector",
+        "perfil", "prueba", "carrera", "juego", "regla", "valor", "numero", "cuenta", "suma",
+        "cambio", "fuerza", "calma", "enfoque", "mente", "orden", "hacer", "tener", "decir",
+        "poder", "ir", "ver", "dar", "saber", "querer", "llegar", "pasar", "deber", "poner",
+        "parecer", "quedar", "creer", "hablar", "llevar", "dejar", "seguir", "encontrar",
+        "llamar", "venir", "pensar", "salir", "volver", "tomar", "conocer", "vivir", "sentir",
+        "tratar", "mirar", "contar", "empezar", "esperar", "buscar", "entrar", "trabajar",
+        "escribir", "leer", "jugar", "correr", "mover", "abrir", "cerrar", "crear", "medir",
+        "probar", "lograr", "subir", "bajar", "ganar", "grande", "pequeno", "largo", "corto",
+        "alto", "bajo", "ancho", "fino", "fuerte", "suave", "claro", "oscuro", "nuevo", "viejo",
+        "joven", "bueno", "mejor", "libre", "solo", "lleno", "vacio", "simple", "doble", "exacto",
+        "fijo", "rapido", "lento", "limpio", "firme", "estable", "azul", "rojo", "verde", "negro",
+        "blanco", "gris", "oro", "plata", "cobre", "bronce", "arena", "nieve", "lluvia", "nube",
+        "viento", "estrella", "arbol", "flor", "hoja", "ave", "pez", "lobo", "zorro", "gato",
+        "perro", "jardin", "jaula", "jefe", "jueves", "junto", "justo", "juicio", "kilo",
+        "kayak", "kiosco", "koala", "queso", "quinto", "quince", "quitar", "quieto", "quebrar",
+        "watt", "web", "xenon", "xilofono", "yate", "yema", "yeso", "yoga", "yunque", "zapato",
+        "zarza", "zafiro", "zanja", "zumo", "zurdo", "zigzag", "año", "niño", "sueño", "señal",
+        "diseño", "pequeño", "españa", "mañana", "montaña", "otoño", "baño", "daño", "puño",
+    ]
+}
+
 /// High-frequency, phonetically balanced English words covering all 26 letters
 /// (including dense coverage of rare letters j, k, q, v, w, x, y, z) used to train
 /// the cleanroom order-3 phonetic Markov model and power Word List & Typing Test modes.

@@ -133,6 +133,14 @@ impl TextInput {
         &self.steps
     }
 
+    pub fn target_chars(&self) -> &[char] {
+        &self.target
+    }
+
+    pub fn target_text(&self) -> String {
+        self.target.iter().collect()
+    }
+
     pub fn has_error_state(&self) -> bool {
         self.typo_active || !self.garbage.is_empty()
     }
@@ -559,5 +567,99 @@ mod tests {
         assert!(ti.steps()[0].typo);
         assert_eq!(ti.append_char(350.0, 'i'), Feedback::Succeeded);
         assert!(ti.completed());
+
+        let replay = KeystrokeReplay::from_input(&ti, 60.0, 0.5).expect("replay");
+        assert_eq!(replay.events.len(), 2);
+        assert_eq!(replay.completed_at(0.0), 1);
+        assert_eq!(replay.completed_at(160.0), 2);
+        let snap = replay.snapshot_input_at(160.0);
+        assert_eq!(snap.pos(), 2);
+        assert_eq!(snap.total_errors, 1);
+    }
+}
+
+/// Real recorded single-keystroke timeline event for Typing Test / Lesson Replay playback.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ReplayEvent {
+    pub elapsed_ms: f64,
+    pub ch: char,
+    pub typo: bool,
+}
+
+/// Complete real-time replay snapshot built directly from recorded `TextInput::steps()`.
+#[derive(Debug, Clone)]
+pub struct KeystrokeReplay {
+    pub target: Vec<char>,
+    pub events: Vec<ReplayEvent>,
+    pub duration_ms: f64,
+    pub final_wpm: f64,
+    pub final_accuracy: f64,
+}
+
+impl KeystrokeReplay {
+    pub fn from_input(input: &TextInput, final_wpm: f64, final_accuracy: f64) -> Option<Self> {
+        let steps = input.steps();
+        if steps.len() < 2 {
+            return None;
+        }
+        let t0 = steps.first()?.timestamp_ms;
+        let events: Vec<ReplayEvent> = steps
+            .iter()
+            .filter_map(|s| {
+                Some(ReplayEvent {
+                    elapsed_ms: (s.timestamp_ms - t0).max(0.0),
+                    ch: char::from_u32(s.code_point)?,
+                    typo: s.typo,
+                })
+            })
+            .collect();
+        if events.len() < 2 {
+            return None;
+        }
+        let duration_ms = events.last().map(|e| e.elapsed_ms).unwrap_or(1.0).max(1.0);
+        let typed_len = events.len().min(input.target_chars().len());
+        Some(Self {
+            target: input.target_chars()[..typed_len].to_vec(),
+            events,
+            duration_ms,
+            final_wpm,
+            final_accuracy,
+        })
+    }
+
+    /// Number of keystrokes completed at or before `playhead_ms`.
+    pub fn completed_at(&self, playhead_ms: f64) -> usize {
+        self.events.partition_point(|e| e.elapsed_ms <= playhead_ms)
+    }
+
+    /// Running net WPM up to `playhead_ms`.
+    pub fn wpm_at(&self, playhead_ms: f64) -> f64 {
+        let done = self.completed_at(playhead_ms);
+        if done < 2 || playhead_ms < 250.0 {
+            return 0.0;
+        }
+        ((done as f64) / 5.0) / (playhead_ms / 60_000.0)
+    }
+
+    /// Build a live `TextInput` snapshot at `playhead_ms` for rendering through the exact same
+    /// centered Typing Ribbon without duplicating layout logic.
+    pub fn snapshot_input_at(&self, playhead_ms: f64) -> TextInput {
+        let done = self.completed_at(playhead_ms).min(self.target.len());
+        let text: String = self.target.iter().collect();
+        let mut inp = TextInput::new(&text, InputConfig::default());
+        for (i, ev) in self.events.iter().take(done).enumerate() {
+            let prev_ms = if i == 0 { 0.0 } else { self.events[i - 1].elapsed_ms };
+            inp.steps.push(Step {
+                timestamp_ms: ev.elapsed_ms,
+                code_point: ev.ch as u32,
+                time_to_type_ms: (ev.elapsed_ms - prev_ms).max(0.0),
+                typo: ev.typo,
+            });
+            if ev.typo {
+                inp.total_errors += 1;
+            }
+            inp.total_keystrokes += 1;
+        }
+        inp
     }
 }

@@ -94,7 +94,8 @@ impl Histogram {
         let mut map: BTreeMap<u32, Acc> = BTreeMap::new();
         for step in steps {
             let folded_cp = char::from_u32(step.code_point)
-                .map(|c| c.to_ascii_lowercase() as u32)
+                .and_then(|c| c.to_lowercase().next())
+                .map(|c| c as u32)
                 .unwrap_or(step.code_point);
             let entry = map.entry(folded_cp).or_insert(Acc {
                 hits: 0,
@@ -545,12 +546,12 @@ fn build_bigram_samples(steps: &[Step]) -> Vec<BigramSample> {
     }
     let mut map: BTreeMap<(u32, u32), Acc> = BTreeMap::new();
     for pair in steps.windows(2) {
-        let a = char::from_u32(pair[0].code_point).map(|c| c.to_ascii_lowercase());
-        let b = char::from_u32(pair[1].code_point).map(|c| c.to_ascii_lowercase());
+        let a = char::from_u32(pair[0].code_point).and_then(|c| c.to_lowercase().next());
+        let b = char::from_u32(pair[1].code_point).and_then(|c| c.to_lowercase().next());
         let (Some(ca), Some(cb)) = (a, b) else {
             continue;
         };
-        if !ca.is_ascii_alphabetic() || !cb.is_ascii_alphabetic() {
+        if !ca.is_alphabetic() || !cb.is_alphabetic() {
             continue;
         }
         let key = (ca as u32, cb as u32);
@@ -679,6 +680,56 @@ pub fn build_confusion_list(results: &[TypingResult]) -> Vec<(char, char, u32)> 
         .collect();
     out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+/// Accuracy streak achievements across lesson history (matching keybr.com Profile AccuracyStreaks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccuracyStreaks {
+    pub current_95: usize,
+    pub best_95: usize,
+    pub best_98: usize,
+    pub best_100: usize,
+    pub total_perfect_100: usize,
+}
+
+impl AccuracyStreaks {
+    pub fn from_results(results: &[TypingResult]) -> Self {
+        let mut cur_95 = 0usize;
+        let mut best_95 = 0usize;
+        let mut cur_98 = 0usize;
+        let mut best_98 = 0usize;
+        let mut cur_100 = 0usize;
+        let mut best_100 = 0usize;
+        let mut total_perfect_100 = 0usize;
+        for r in results {
+            if r.accuracy >= 0.95 {
+                cur_95 += 1;
+                best_95 = best_95.max(cur_95);
+            } else {
+                cur_95 = 0;
+            }
+            if r.accuracy >= 0.98 {
+                cur_98 += 1;
+                best_98 = best_98.max(cur_98);
+            } else {
+                cur_98 = 0;
+            }
+            if r.errors == 0 && r.length >= 10 {
+                cur_100 += 1;
+                best_100 = best_100.max(cur_100);
+                total_perfect_100 += 1;
+            } else {
+                cur_100 = 0;
+            }
+        }
+        Self {
+            current_95: cur_95,
+            best_95,
+            best_98,
+            best_100,
+            total_perfect_100,
+        }
+    }
 }
 
 /// Daily activity totals keyed by UTC day number (`timestamp_ms / 86_400_000`).

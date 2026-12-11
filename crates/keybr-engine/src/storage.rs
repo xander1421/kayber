@@ -117,6 +117,19 @@ impl ProfileState {
         self.results.push(result);
     }
 
+    /// Delete one recorded lesson by its timestamp (and remove matching HighScoreEntry)
+    /// so users can remove interrupted/outlier sessions without wiping their profile.
+    pub fn delete_result_by_timestamp(&mut self, timestamp_ms: i64) -> bool {
+        let Some(pos) = self.results.iter().rposition(|r| r.timestamp_ms == timestamp_ms) else {
+            return false;
+        };
+        self.results.remove(pos);
+        if let Some(hs_pos) = self.high_scores.iter().position(|h| h.timestamp_ms == timestamp_ms) {
+            self.high_scores.remove(hs_pos);
+        }
+        true
+    }
+
     pub fn results_for_layout(&self, layout: LayoutId) -> Vec<TypingResult> {
         self.results
             .iter()
@@ -222,5 +235,40 @@ mod tests {
 
         // Unlocking 13 keys unlocks Sofle58
         assert_eq!(p.evaluate_deck_unlocks(13), vec![DeckModelId::Sofle58]);
+    }
+
+    #[test]
+    fn delete_result_removes_from_history_and_high_scores() {
+        let mut p = ProfileState::default();
+        let r1 = dummy_result(220.0, 0.98, 0);
+        let ts1 = r1.timestamp_ms;
+        let r2 = dummy_result(300.0, 0.99, 1);
+        p.record_result(r1);
+        p.record_result(r2);
+        assert_eq!(p.results.len(), 2);
+        assert_eq!(p.high_scores.len(), 2);
+
+        assert!(p.delete_result_by_timestamp(ts1));
+        assert_eq!(p.results.len(), 1);
+        assert_eq!(p.high_scores.len(), 1);
+        assert!(!p.delete_result_by_timestamp(ts1));
+    }
+
+    #[test]
+    fn multi_language_models_adapt_diacritics_to_layout() {
+        let us = crate::keyboard::KeyboardLayout::build(LayoutId::QwertyUs);
+        let de = crate::keyboard::KeyboardLayout::build(LayoutId::QwertzDe);
+        let fr = crate::keyboard::KeyboardLayout::build(LayoutId::AzertyFr);
+
+        let de_on_us = crate::build_model_for_language(crate::corpus::LanguageId::German, Some(&us));
+        assert!(de_on_us.letters.iter().all(|l| us.find_char(l.ch).is_some()));
+
+        let de_on_qwertz = crate::build_model_for_language(crate::corpus::LanguageId::German, Some(&de));
+        assert!(de_on_qwertz.letters.iter().any(|l| l.ch == 'ü' || l.ch == 'ö' || l.ch == 'ä'));
+        assert!(de_on_qwertz.letters.iter().all(|l| de.find_char(l.ch).is_some()));
+
+        let fr_on_azerty = crate::build_model_for_language(crate::corpus::LanguageId::French, Some(&fr));
+        assert!(fr_on_azerty.letters.iter().any(|l| l.ch == 'é' || l.ch == 'è'));
+        assert!(fr_on_azerty.letters.iter().all(|l| fr.find_char(l.ch).is_some()));
     }
 }

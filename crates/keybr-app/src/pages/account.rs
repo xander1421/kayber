@@ -3,14 +3,17 @@
 
 use egui::RichText;
 use keybr_engine::result::{decode_results_binary, encode_results_binary};
-use keybr_engine::settings::{CameraPreset, DeckModelId, SpeedUnit, ThemeId};
+use keybr_engine::settings::{
+    CameraPreset, CustomThemeColors, DeckModelId, SoundProfile, SpeedUnit, ThemeId,
+};
 use keybr_engine::storage::ProfileState;
 
 use crate::app::KeybrApp;
-use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page};
+use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, paint_identicon};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let mut ads_changed = false;
+    let mut preview_sound = false;
     let unlocked_keys = app.lesson_keys.unlocked_count();
 
     centered_scroll_page(ui, SHELL_MAX_W, |ui| {
@@ -28,24 +31,27 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 );
                 ui.add_space(8.0);
 
-                egui::Grid::new("account_identity_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Player Handle:").monospace().size(11.5).color(palette.text_secondary));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.profile.settings.player_name)
-                                .desired_width(220.0),
-                        );
-                        ui.end_row();
+                ui.horizontal(|ui| {
+                    paint_identicon(ui, &app.profile.settings.player_name, 42.0, palette, 1.0);
+                    egui::Grid::new("account_identity_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Player Handle:").monospace().size(11.5).color(palette.text_secondary));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.profile.settings.player_name)
+                                    .desired_width(195.0),
+                            );
+                            ui.end_row();
 
-                        ui.label(RichText::new("Speed Unit:").monospace().size(11.5).color(palette.text_secondary));
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut app.profile.settings.speed_unit, SpeedUnit::Wpm, "WPM");
-                            ui.selectable_value(&mut app.profile.settings.speed_unit, SpeedUnit::Cpm, "CPM");
+                            ui.label(RichText::new("Speed Unit:").monospace().size(11.5).color(palette.text_secondary));
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut app.profile.settings.speed_unit, SpeedUnit::Wpm, "WPM");
+                                ui.selectable_value(&mut app.profile.settings.speed_unit, SpeedUnit::Cpm, "CPM");
+                            });
+                            ui.end_row();
                         });
-                        ui.end_row();
-                    });
+                });
 
                 ui.add_space(8.0);
                 ui.label(RichText::new("THEME PALETTE").monospace().size(11.0).color(palette.accent_secondary));
@@ -55,6 +61,25 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         ui.selectable_value(&mut app.profile.settings.theme, theme, theme.label());
                     }
                 });
+                if app.profile.settings.theme == ThemeId::Custom {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let ct = &mut app.profile.settings.custom_theme;
+                        ui.label(RichText::new("BG:").monospace().size(10.5));
+                        ui.color_edit_button_srgb(&mut ct.bg_void_rgb);
+                        ui.label(RichText::new("Panel:").monospace().size(10.5));
+                        ui.color_edit_button_srgb(&mut ct.panel_bg_rgb);
+                        ui.label(RichText::new("Primary:").monospace().size(10.5));
+                        ui.color_edit_button_srgb(&mut ct.accent_primary_rgb);
+                        ui.label(RichText::new("Secondary:").monospace().size(10.5));
+                        ui.color_edit_button_srgb(&mut ct.accent_secondary_rgb);
+                        ui.label(RichText::new("Text:").monospace().size(10.5));
+                        ui.color_edit_button_srgb(&mut ct.text_primary_rgb);
+                        if ui.button(RichText::new("Reset").monospace().size(10.0)).clicked() {
+                            *ct = CustomThemeColors::default();
+                        }
+                    });
+                }
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -88,6 +113,21 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     ui.checkbox(&mut fx.error_glitch, "Error Peripheral Wash");
                 });
                 ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Switch SFX:").monospace().size(11.0).color(palette.text_secondary));
+                    for sp in SoundProfile::ALL {
+                        if ui
+                            .selectable_value(&mut fx.sound_profile, sp, sp.label())
+                            .changed()
+                        {
+                            preview_sound = true;
+                        }
+                    }
+                    if ui.button(RichText::new("TEST").monospace().size(10.5)).clicked() {
+                        preview_sound = true;
+                    }
+                });
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Camera:").monospace().size(11.0).color(palette.text_secondary));
                     for preset in CameraPreset::ALL {
@@ -305,6 +345,9 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
     if ads_changed {
         app.sync_web_ads_bridge();
+    }
+    if preview_sound {
+        app.play_sound_preview();
     }
 }
 

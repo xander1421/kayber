@@ -3,6 +3,7 @@
 //! borderless WPM timeline curve, and unboxed floating 3D keyboard.
 
 use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
+use keybr_engine::lesson::TypingTestSource;
 
 use crate::app::{KeybrApp, TestMode};
 use crate::pages::practice::{paint_typing_ribbon_cached, telemetry_divider, telemetry_readout};
@@ -68,10 +69,26 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 }
 
                 ui.separator();
+                for src in TypingTestSource::ALL {
+                    if ui
+                        .selectable_label(
+                            app.test_source == src,
+                            RichText::new(src.label())
+                                .monospace()
+                                .size(11.0)
+                                .color(scale_alpha(palette.accent_secondary, focus_alpha)),
+                        )
+                        .clicked()
+                    {
+                        app.test_source = src;
+                        app.reset_typing_test();
+                    }
+                }
+                ui.separator();
                 if ui
                     .checkbox(
                         &mut app.test_punctuation,
-                        RichText::new("Punctuation").monospace().size(11.0),
+                        RichText::new("Punct").monospace().size(11.0),
                     )
                     .changed()
                 {
@@ -80,7 +97,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 if ui
                     .checkbox(
                         &mut app.test_numbers,
-                        RichText::new("Numbers").monospace().size(11.0),
+                        RichText::new("Nums").monospace().size(11.0),
                     )
                     .changed()
                 {
@@ -156,10 +173,105 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                             {
                                 app.reset_typing_test();
                             }
+                            if app.test_replay.is_some()
+                                && ui
+                                    .selectable_label(
+                                        app.replay_active,
+                                        RichText::new(if app.replay_active {
+                                            "SHOW WPM GRAPH"
+                                        } else {
+                                            "3D REPLAY"
+                                        })
+                                        .monospace()
+                                        .strong()
+                                        .size(11.0)
+                                        .color(palette.accent_secondary),
+                                    )
+                                    .clicked()
+                            {
+                                app.replay_active = !app.replay_active;
+                                if app.replay_active {
+                                    app.replay_playhead_ms = 0.0;
+                                    app.replay_last_step_idx = 0;
+                                    app.replay_playing = true;
+                                } else {
+                                    app.replay_playing = false;
+                                }
+                            }
                         });
                     });
                     ui.add_space(8.0);
-                    paint_test_wpm_curve(ui, &app.test_wpm_samples, palette, 115.0);
+                    if app.replay_active {
+                        if let Some(replay) = app.test_replay.clone() {
+                            let dur_ms = replay.duration_ms.max(1.0);
+                            let live_replay_wpm = replay.wpm_at(app.replay_playhead_ms);
+                            let done = replay.completed_at(app.replay_playhead_ms);
+                            ui.horizontal(|ui| {
+                                let btn = if app.replay_playing { "PAUSE" } else { "PLAY" };
+                                if ui
+                                    .button(
+                                        RichText::new(btn)
+                                            .monospace()
+                                            .strong()
+                                            .size(11.0)
+                                            .color(palette.accent_primary),
+                                    )
+                                    .clicked()
+                                {
+                                    if app.replay_playhead_ms >= dur_ms {
+                                        app.replay_playhead_ms = 0.0;
+                                        app.replay_last_step_idx = 0;
+                                    }
+                                    app.replay_playing = !app.replay_playing;
+                                }
+                                for spd in [0.5f32, 1.0, 2.0] {
+                                    ui.selectable_value(
+                                        &mut app.replay_speed,
+                                        spd,
+                                        RichText::new(format!("{spd}x")).monospace().size(10.5),
+                                    );
+                                }
+                                let mut sec = (app.replay_playhead_ms / 1000.0) as f32;
+                                let max_sec = (dur_ms / 1000.0) as f32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut sec, 0.0..=max_sec)
+                                            .suffix("s")
+                                            .fixed_decimals(1),
+                                    )
+                                    .changed()
+                                {
+                                    app.replay_playhead_ms = (sec as f64) * 1000.0;
+                                    app.replay_last_step_idx = replay.completed_at(app.replay_playhead_ms);
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{done}/{} · {live_replay_wpm:.1} WPM",
+                                            replay.events.len()
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.accent_secondary),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                            let snap = replay.snapshot_input_at(app.replay_playhead_ms);
+                            paint_typing_ribbon_cached(
+                                ui,
+                                &snap,
+                                &mut app.replay_ribbon_cache,
+                                app.clock,
+                                0.0,
+                                0,
+                                palette,
+                                92.0,
+                            );
+                        }
+                    } else {
+                        paint_test_wpm_curve(ui, &app.test_wpm_samples, palette, 115.0);
+                    }
                 });
             } else {
                 let hero_resp = card_frame(ui, palette.hud_frame_accent(), |ui| {
@@ -194,6 +306,14 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         // 3. Unboxed Centered 3D Hardware Keyboard
         let deck_h = (ui.available_height() - 8.0).clamp(240.0, 400.0);
+        let replay_expected = if app.test_finished && app.replay_active {
+            app.test_replay.as_ref().and_then(|r| {
+                let idx = r.completed_at(app.replay_playhead_ms);
+                r.target.get(idx).copied()
+            })
+        } else {
+            None
+        };
         app.keyboard_3d.show_with_focus(
             ui,
             deck_h,
@@ -201,7 +321,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             None,
             None,
             if app.test_finished {
-                None
+                replay_expected
             } else {
                 app.test_input.expected_char()
             },

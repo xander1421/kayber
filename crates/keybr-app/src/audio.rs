@@ -13,6 +13,7 @@
 //! - Error: gentle damped low-pass felt thud (never a harsh sawtooth buzzer)
 //! - Lesson complete / Key or Deck unlock: clean resolving harmonic chord
 
+use keybr_engine::settings::SoundProfile;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 
@@ -231,8 +232,9 @@ impl CyberAudio {
         }
     }
 
-    /// Clean tactile PBT switch thock with subtle ±4% column pitch spread.
-    pub fn play_hit(&mut self, key_col_hint: usize, enabled: bool) {
+    /// Play a keystroke hit synthesized for the selected mechanical switch profile
+    /// with subtle ±4% column pitch & stereo spread.
+    pub fn play_hit(&mut self, key_col_hint: usize, profile: SoundProfile, enabled: bool) {
         if !enabled {
             return;
         }
@@ -242,41 +244,181 @@ impl CyberAudio {
         let pan = (col_norm - 0.5) * 0.30;
 
         #[cfg(target_arch = "wasm32")]
-        self.trigger_wasm_thock(pitch_mult);
+        self.trigger_wasm_switch(profile, pitch_mult);
 
         #[cfg(not(target_arch = "wasm32"))]
         if self.ensure_native_device() {
             if let Ok(mut eng) = self.engine.lock() {
-                // Woody body thump (178Hz -> 62Hz, 26ms)
-                eng.spawn(Voice {
-                    active: true,
-                    kind: WaveKind::Triangle,
-                    delay_samples: 0,
-                    age_samples: 0,
-                    duration_samples: (SAMPLE_RATE * 0.026) as u32,
-                    freq_start: 178.0 * pitch_mult,
-                    freq_end: 62.0 * pitch_mult,
-                    gain: 0.30,
-                    phase: 0.0,
-                    lp_state: 0.0,
-                    lp_alpha: 0.24,
-                    pan,
-                });
-                // Crisp tactile stem click (4ms transient)
-                eng.spawn(Voice {
-                    active: true,
-                    kind: WaveKind::ClickNoise,
-                    delay_samples: 0,
-                    age_samples: 0,
-                    duration_samples: (SAMPLE_RATE * 0.0045) as u32,
-                    freq_start: 2400.0,
-                    freq_end: 1800.0,
-                    gain: 0.14,
-                    phase: 0.0,
-                    lp_state: 0.0,
-                    lp_alpha: 0.52,
-                    pan,
-                });
+                match profile {
+                    SoundProfile::PbtThock => {
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::Triangle,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.026) as u32,
+                            freq_start: 178.0 * pitch_mult,
+                            freq_end: 62.0 * pitch_mult,
+                            gain: 0.30,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.24,
+                            pan,
+                        });
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::ClickNoise,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.0045) as u32,
+                            freq_start: 2400.0,
+                            freq_end: 1800.0,
+                            gain: 0.14,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.52,
+                            pan,
+                        });
+                    }
+                    SoundProfile::ClickyBlue => {
+                        // Tactile housing snap + sharp dual-stage click jacket
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::Triangle,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.018) as u32,
+                            freq_start: 285.0 * pitch_mult,
+                            freq_end: 118.0 * pitch_mult,
+                            gain: 0.22,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.42,
+                            pan,
+                        });
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::ClickNoise,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.005) as u32,
+                            freq_start: 3800.0,
+                            freq_end: 2200.0,
+                            gain: 0.32,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.85,
+                            pan,
+                        });
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::ClickNoise,
+                            delay_samples: (SAMPLE_RATE * 0.0085) as u32,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.0035) as u32,
+                            freq_start: 4200.0,
+                            freq_end: 2600.0,
+                            gain: 0.18,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.90,
+                            pan,
+                        });
+                    }
+                    SoundProfile::SilentLinear => {
+                        // Silicone-damped quiet bottom-out
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::Sine,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.019) as u32,
+                            freq_start: 122.0 * pitch_mult,
+                            freq_end: 48.0 * pitch_mult,
+                            gain: 0.18,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.16,
+                            pan,
+                        });
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::ClickNoise,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.0025) as u32,
+                            freq_start: 1400.0,
+                            freq_end: 900.0,
+                            gain: 0.06,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.28,
+                            pan,
+                        });
+                    }
+                    SoundProfile::Typewriter => {
+                        // Mechanical hammer impact + metallic slug clack
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::Triangle,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.032) as u32,
+                            freq_start: 146.0 * pitch_mult,
+                            freq_end: 44.0 * pitch_mult,
+                            gain: 0.34,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.36,
+                            pan,
+                        });
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::ClickNoise,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.011) as u32,
+                            freq_start: 3000.0,
+                            freq_end: 1400.0,
+                            gain: 0.28,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.78,
+                            pan,
+                        });
+                    }
+                    SoundProfile::CyberSynth => {
+                        // Crisp optical glass-sine transient + harmonic chirp
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::Sine,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.025) as u32,
+                            freq_start: 315.0 * pitch_mult,
+                            freq_end: 155.0 * pitch_mult,
+                            gain: 0.20,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.55,
+                            pan,
+                        });
+                        eng.spawn(Voice {
+                            active: true,
+                            kind: WaveKind::Sine,
+                            delay_samples: 0,
+                            age_samples: 0,
+                            duration_samples: (SAMPLE_RATE * 0.011) as u32,
+                            freq_start: 630.0 * pitch_mult,
+                            freq_end: 440.0 * pitch_mult,
+                            gain: 0.09,
+                            phase: 0.0,
+                            lp_state: 0.0,
+                            lp_alpha: 0.65,
+                            pan,
+                        });
+                    }
+                }
             }
         }
     }
@@ -456,25 +598,91 @@ impl CyberAudio {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn trigger_wasm_thock(&mut self, pitch_mult: f32) {
-        // Woody body sweep
-        self.trigger_wasm_tone(
-            178.0 * pitch_mult,
-            62.0 * pitch_mult,
-            0.026,
-            0.085,
-            web_sys::OscillatorType::Triangle,
-            950.0,
-        );
-        // Subtle stem click harmonic
-        self.trigger_wasm_tone(
-            1850.0 * pitch_mult,
-            920.0 * pitch_mult,
-            0.006,
-            0.018,
-            web_sys::OscillatorType::Sine,
-            2600.0,
-        );
+    fn trigger_wasm_switch(&mut self, profile: SoundProfile, pitch_mult: f32) {
+        match profile {
+            SoundProfile::PbtThock => {
+                self.trigger_wasm_tone(
+                    178.0 * pitch_mult,
+                    62.0 * pitch_mult,
+                    0.026,
+                    0.085,
+                    web_sys::OscillatorType::Triangle,
+                    950.0,
+                );
+                self.trigger_wasm_tone(
+                    1850.0 * pitch_mult,
+                    920.0 * pitch_mult,
+                    0.006,
+                    0.018,
+                    web_sys::OscillatorType::Sine,
+                    2600.0,
+                );
+            }
+            SoundProfile::ClickyBlue => {
+                self.trigger_wasm_tone(
+                    285.0 * pitch_mult,
+                    118.0 * pitch_mult,
+                    0.018,
+                    0.065,
+                    web_sys::OscillatorType::Triangle,
+                    1900.0,
+                );
+                self.trigger_wasm_tone(
+                    3200.0 * pitch_mult,
+                    1600.0 * pitch_mult,
+                    0.007,
+                    0.042,
+                    web_sys::OscillatorType::Square,
+                    4200.0,
+                );
+            }
+            SoundProfile::SilentLinear => {
+                self.trigger_wasm_tone(
+                    122.0 * pitch_mult,
+                    48.0 * pitch_mult,
+                    0.019,
+                    0.045,
+                    web_sys::OscillatorType::Sine,
+                    520.0,
+                );
+            }
+            SoundProfile::Typewriter => {
+                self.trigger_wasm_tone(
+                    146.0 * pitch_mult,
+                    44.0 * pitch_mult,
+                    0.032,
+                    0.095,
+                    web_sys::OscillatorType::Triangle,
+                    1400.0,
+                );
+                self.trigger_wasm_tone(
+                    2400.0 * pitch_mult,
+                    980.0 * pitch_mult,
+                    0.011,
+                    0.045,
+                    web_sys::OscillatorType::Sawtooth,
+                    3200.0,
+                );
+            }
+            SoundProfile::CyberSynth => {
+                self.trigger_wasm_tone(
+                    315.0 * pitch_mult,
+                    155.0 * pitch_mult,
+                    0.025,
+                    0.062,
+                    web_sys::OscillatorType::Sine,
+                    2400.0,
+                );
+                self.trigger_wasm_tone(
+                    630.0 * pitch_mult,
+                    440.0 * pitch_mult,
+                    0.012,
+                    0.026,
+                    web_sys::OscillatorType::Sine,
+                    3000.0,
+                );
+            }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]

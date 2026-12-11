@@ -21,18 +21,35 @@ pub mod settings;
 pub mod storage;
 pub mod text_input;
 
-use corpus::english_word_lexicon;
+use corpus::{LanguageId, word_lexicon};
+use keyboard::KeyboardLayout;
 use phonetic::PhoneticModel;
 
 /// Build the default cleanroom English order-3 phonetic Markov model.
 pub fn build_default_english_model() -> PhoneticModel {
-    let lexicon = english_word_lexicon();
-    PhoneticModel::train_from_words(
-        "en",
-        "abcdefghijklmnopqrstuvwxyz",
-        lexicon
-            .iter()
-            .enumerate()
-            .map(|(idx, &word)| (word, 1.0 + 3600.0 / ((idx as f64) + 2.0).powf(1.55))),
-    )
+    build_model_for_language(LanguageId::English, None)
+}
+
+/// Build an order-3 phonetic Markov model for any supported language.
+/// If `layout` is supplied, native diacritics (`äöüß`, `éèçàù`, `ñ`) are automatically included
+/// whenever that physical layout directly maps them, while omitting unreachable characters on ANSI.
+pub fn build_model_for_language(
+    lang: LanguageId,
+    layout: Option<&KeyboardLayout>,
+) -> PhoneticModel {
+    let mut alphabet = String::from("abcdefghijklmnopqrstuvwxyz");
+    for ch in lang.optional_diacritics().chars() {
+        let supported = layout.map(|kb| kb.find_char(ch).is_some()).unwrap_or(false);
+        if supported && !alphabet.contains(ch) {
+            alphabet.push(ch);
+        }
+    }
+    let lexicon = word_lexicon(lang);
+    let filtered: Vec<(&str, f64)> = lexicon
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.chars().all(|c| alphabet.contains(c)))
+        .map(|(idx, &word)| (word, 1.0 + 3600.0 / ((idx as f64) + 2.0).powf(1.55)))
+        .collect();
+    PhoneticModel::train_from_words(lang.code(), &alphabet, filtered)
 }

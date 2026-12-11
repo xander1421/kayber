@@ -8,16 +8,19 @@
 use egui::RichText;
 use keybr_engine::lesson::{LearningRate, Target};
 use keybr_engine::result::{
-    SummaryStats, build_confusion_list, build_daily_buckets_local, speed_cpm_to_time_ms,
+    AccuracyStreaks, SummaryStats, build_confusion_list, build_daily_buckets_local,
+    speed_cpm_to_time_ms,
 };
 
 use crate::app::KeybrApp;
 use crate::charts::{
-    paint_daily_calendar, paint_key_speed_bars, paint_latency_histogram, paint_learning_rate_chart,
-    paint_progress_chart,
+    paint_accuracy_histogram, paint_daily_calendar, paint_key_speed_bars, paint_latency_histogram,
+    paint_learning_rate_chart, paint_progress_chart, paint_speed_histogram,
 };
 use crate::pages::practice::{telemetry_divider, telemetry_readout};
-use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page};
+use crate::theme::{
+    CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, paint_identicon,
+};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let layout_results = app.profile.results_for_layout(app.profile.settings.lesson.layout);
@@ -27,12 +30,15 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let target = Target::from_wpm(eff_target_wpm);
     let target_ms = speed_cpm_to_time_ms(eff_target_wpm * 5.0);
     let habit = app.profile.habit_summary(app.now_unix_ms(), app.tz_offset_ms);
+    let streaks = AccuracyStreaks::from_results(&layout_results);
     let mut launch_drill: Option<Vec<char>> = None;
+    let mut delete_ts: Option<i64> = None;
 
     centered_scroll_page(ui, SHELL_MAX_W, |ui| {
-        // 1. Summary Telemetry Header (borderless readouts matching Practice!)
+        // 1. Summary Telemetry Header (identicon + borderless readouts matching Practice!)
         card_frame(ui, palette.hud_frame(), |ui| {
             ui.horizontal(|ui| {
+                paint_identicon(ui, &app.profile.settings.player_name, 26.0, palette, 1.0);
                 ui.label(
                     RichText::new(format!(
                         "PROFILE TELEMETRY · {} · {}",
@@ -207,6 +213,18 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         .size(11.0)
                         .color(palette.text_secondary),
                 );
+                ui.label(
+                    RichText::new(format!(
+                        "Clean streaks: >=95% best {} · >=98% best {} · 100% perfect {} (best {})",
+                        streaks.best_95,
+                        streaks.best_98,
+                        streaks.total_perfect_100,
+                        streaks.best_100
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(palette.success),
+                );
             });
         });
 
@@ -342,8 +360,102 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 );
             });
         });
+
+        ui.add_space(12.0);
+
+        // 7. Speed & Accuracy Distribution Histograms (`keybr-chart` parity)
+        ui.columns(2, |cols| {
+            card_frame(&mut cols[0], palette.hud_frame(), |ui| {
+                paint_speed_histogram(ui, &layout_results, palette, 165.0);
+            });
+            card_frame(&mut cols[1], palette.hud_frame(), |ui| {
+                paint_accuracy_histogram(ui, &layout_results, palette, 165.0);
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // 8. Recent Session History Inspector with Per-Row Outlier Deletion
+        card_frame(ui, palette.hud_frame(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "SESSION HISTORY ({} RECORDED ON {})",
+                        layout_results.len(),
+                        app.profile.settings.lesson.layout.name().to_uppercase()
+                    ))
+                    .monospace()
+                    .strong()
+                    .size(12.0)
+                    .color(palette.accent_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Remove interrupted or outlier bursts individually without resetting profile")
+                            .monospace()
+                            .size(10.0)
+                            .color(palette.text_muted),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            if layout_results.is_empty() {
+                ui.label(
+                    RichText::new("No recorded sessions yet on this layout.")
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+            } else {
+                let today_day = (app.now_unix_ms() + app.tz_offset_ms).div_euclid(86_400_000);
+                let col_w = ((ui.available_width() - 56.0) / 7.0).max(74.0);
+                egui::Grid::new("profile_history_grid")
+                    .striped(true)
+                    .min_col_width(col_w)
+                    .show(ui, |ui| {
+                        for hdr in ["#", "MODE", "WPM", "ACCURACY", "ERRORS", "TIME", "ACTION"] {
+                            ui.label(RichText::new(hdr).monospace().size(10.5).color(palette.text_muted));
+                        }
+                        ui.end_row();
+                        let total = layout_results.len();
+                        for (offset, r) in layout_results.iter().rev().take(25).enumerate() {
+                            let num = total - offset;
+                            let day = (r.timestamp_ms + app.tz_offset_ms).div_euclid(86_400_000);
+                            let ago = (today_day - day).max(0);
+                            let when = if ago == 0 {
+                                format!("#{num} (today)")
+                            } else {
+                                format!("#{num} (-{ago}d)")
+                            };
+                            ui.label(RichText::new(when).monospace().size(11.0).color(palette.text_secondary));
+                            ui.label(RichText::new(r.text_kind.label()).monospace().size(11.0).color(palette.accent_secondary));
+                            ui.label(RichText::new(format!("{:.1}", r.wpm())).monospace().strong().size(11.0).color(palette.text_primary));
+                            ui.label(
+                                RichText::new(format!("{:.1}%", r.accuracy * 100.0))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(if r.accuracy >= 0.94 { palette.success } else { palette.warning }),
+                            );
+                            ui.label(RichText::new(format!("{}", r.errors)).monospace().size(11.0));
+                            ui.label(RichText::new(format!("{:.1}s", (r.time_ms as f64) / 1000.0)).monospace().size(11.0).color(palette.text_muted));
+                            if ui
+                                .button(RichText::new("DELETE").monospace().size(10.0).color(palette.danger))
+                                .clicked()
+                            {
+                                delete_ts = Some(r.timestamp_ms);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
     });
 
+    if let Some(ts) = delete_ts {
+        if app.profile.delete_result_by_timestamp(ts) {
+            app.recompute_curriculum();
+        }
+    }
     if let Some(chars) = launch_drill {
         app.launch_targeted_drill(chars);
     }

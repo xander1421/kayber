@@ -3,7 +3,7 @@
 //! calibrated avionics amber-orange + surgical ice-cyan telemetry (zero arcade clutter).
 
 use egui::{Color32, CornerRadius, Margin, Shadow, Stroke, Style, Visuals};
-use keybr_engine::settings::ThemeId;
+use keybr_engine::settings::{CustomThemeColors, ThemeId};
 
 /// Shared horizontal grid axes keeping nav, cockpit, ribbon, 3D deck, and all secondary pages aligned.
 pub const SHELL_MAX_W: f32 = 1040.0;
@@ -34,6 +34,75 @@ pub struct CyberPalette {
 }
 
 impl CyberPalette {
+    pub fn for_settings(id: ThemeId, custom: &CustomThemeColors) -> Self {
+        if id == ThemeId::Custom {
+            let bg_void = Color32::from_rgb(custom.bg_void_rgb[0], custom.bg_void_rgb[1], custom.bg_void_rgb[2]);
+            let luma = (0.299 * (bg_void.r() as f32)
+                + 0.587 * (bg_void.g() as f32)
+                + 0.114 * (bg_void.b() as f32))
+                / 255.0;
+            let is_light = luma > 0.55;
+            let panel = Color32::from_rgba_unmultiplied(
+                custom.panel_bg_rgb[0],
+                custom.panel_bg_rgb[1],
+                custom.panel_bg_rgb[2],
+                238,
+            );
+            let panel_elev = Color32::from_rgba_unmultiplied(
+                custom.panel_bg_rgb[0].saturating_add(if is_light { 6 } else { 8 }),
+                custom.panel_bg_rgb[1].saturating_add(if is_light { 6 } else { 8 }),
+                custom.panel_bg_rgb[2].saturating_add(if is_light { 6 } else { 10 }),
+                248,
+            );
+            let accent_primary = Color32::from_rgb(
+                custom.accent_primary_rgb[0],
+                custom.accent_primary_rgb[1],
+                custom.accent_primary_rgb[2],
+            );
+            let accent_secondary = Color32::from_rgb(
+                custom.accent_secondary_rgb[0],
+                custom.accent_secondary_rgb[1],
+                custom.accent_secondary_rgb[2],
+            );
+            let text_primary = Color32::from_rgb(
+                custom.text_primary_rgb[0],
+                custom.text_primary_rgb[1],
+                custom.text_primary_rgb[2],
+            );
+            return Self {
+                id,
+                is_light,
+                bg_void,
+                panel_bg: panel,
+                panel_bg_elevated: panel_elev,
+                panel_border: if is_light {
+                    Color32::from_rgba_unmultiplied(24, 34, 52, 34)
+                } else {
+                    Color32::from_rgba_unmultiplied(210, 224, 245, 32)
+                },
+                panel_border_bright: accent_primary,
+                text_primary,
+                text_secondary: lerp_color(text_primary, bg_void, 0.36),
+                text_muted: lerp_color(text_primary, bg_void, 0.58),
+                accent_primary,
+                accent_secondary,
+                accent_tertiary: Color32::from_rgb(255, 68, 108),
+                success: if is_light {
+                    Color32::from_rgb(14, 154, 96)
+                } else {
+                    Color32::from_rgb(16, 232, 138)
+                },
+                danger: Color32::from_rgb(245, 58, 86),
+                warning: Color32::from_rgb(245, 178, 36),
+                key_locked: blend(bg_void, panel, 0.6),
+                key_body: panel,
+                key_top: panel_elev,
+                chassis: bg_void,
+            };
+        }
+        Self::for_theme(id)
+    }
+
     pub fn for_theme(id: ThemeId) -> Self {
         match id {
             ThemeId::Cyberpunk2077 => Self {
@@ -169,6 +238,7 @@ impl CyberPalette {
                 key_top: Color32::from_rgb(242, 245, 249),
                 chassis: Color32::from_rgb(196, 203, 214),
             },
+            ThemeId::Custom => Self::for_settings(ThemeId::Custom, &CustomThemeColors::default()),
         }
     }
 
@@ -180,6 +250,7 @@ impl CyberPalette {
             ThemeId::Synthwave84 => 3.0,
             ThemeId::KeybrDark => 4.0,
             ThemeId::KeybrLight => 5.0,
+            ThemeId::Custom => if self.is_light { 5.0 } else { 4.0 },
         }
     }
 
@@ -382,4 +453,56 @@ pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
 pub fn scale_alpha(c: Color32, factor: f32) -> Color32 {
     let a = ((c.a() as f32) * factor.clamp(0.0, 1.0)).round() as u8;
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Deterministic 5×5 mirrored geometric hardware Identicon generated from player handle
+/// (matching `keybr-identicon` with crisp CNC bevel framing).
+pub fn paint_identicon(ui: &mut egui::Ui, seed: &str, size: f32, palette: CyberPalette, alpha: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+
+    // 64-bit FNV-1a hash of trimmed player handle
+    let mut h: u64 = 0xcbf29ce484222325;
+    let src = if seed.trim().is_empty() { "KEYBR" } else { seed.trim() };
+    for &b in src.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+
+    let bg = scale_alpha(with_alpha(palette.bg_void, 230), alpha);
+    let border = scale_alpha(palette.border_default(), alpha);
+    p.rect_filled(rect, 3.0, bg);
+    p.rect_stroke(rect, 3.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+
+    let accent_a = scale_alpha(
+        match (h >> 48) % 3 {
+            0 => palette.accent_primary,
+            1 => palette.accent_secondary,
+            _ => palette.success,
+        },
+        alpha,
+    );
+    let accent_b = scale_alpha(palette.accent_secondary, alpha * 0.72);
+
+    let pad = (size * 0.14).max(2.0);
+    let inner = rect.shrink(pad);
+    let cell = inner.width() / 5.0;
+    for row in 0..5usize {
+        for col in 0..3usize {
+            let bit = row * 3 + col;
+            let on = ((h >> bit) & 1) == 1 || (row == 2 && col == 2);
+            if !on {
+                continue;
+            }
+            let use_b = ((h >> (bit + 20)) & 1) == 1;
+            let c = if use_b { accent_b } else { accent_a };
+            for mirror_col in [col, 4 - col] {
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(inner.left() + (mirror_col as f32) * cell, inner.top() + (row as f32) * cell),
+                    egui::vec2(cell - 0.5, cell - 0.5),
+                );
+                p.rect_filled(r, 1.0, c);
+            }
+        }
+    }
 }

@@ -469,6 +469,167 @@ pub fn paint_latency_histogram(
     );
 }
 
+/// Lesson speed distribution histogram (`SpeedHistogram` parity from keybr-chart).
+pub fn paint_speed_histogram(
+    ui: &mut egui::Ui,
+    results: &[TypingResult],
+    palette: CyberPalette,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(240.0), height),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+
+    if results.len() < 2 {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Complete 2+ bursts to plot lesson WPM distribution.",
+            FontId::monospace(11.5),
+            palette.text_secondary,
+        );
+        return;
+    }
+
+    let mut wpms: Vec<f64> = results.iter().map(|r| r.wpm()).collect();
+    wpms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let min_w = (wpms[0] / 5.0).floor() * 5.0;
+    let max_w = (((*wpms.last().unwrap_or(&60.0)) / 5.0).ceil() * 5.0).max(min_w + 20.0);
+    let median = wpms[wpms.len() / 2];
+
+    const BINS: usize = 12;
+    let mut counts = [0u32; BINS];
+    let span = (max_w - min_w).max(1.0);
+    for &w in &wpms {
+        let idx = ((((w - min_w) / span) * (BINS as f64)).floor() as usize).min(BINS - 1);
+        counts[idx] += 1;
+    }
+    let max_c = counts.iter().copied().max().unwrap_or(1).max(1);
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 24.0),
+        Pos2::new(rect.right() - 14.0, rect.bottom() - 22.0),
+    );
+    let bw = plot.width() / (BINS as f32);
+    for (i, &c) in counts.iter().enumerate() {
+        let h = ((c as f32) / (max_c as f32)) * plot.height();
+        let x0 = plot.left() + (i as f32) * bw + 2.0;
+        let x1 = x0 + bw - 4.0;
+        let bar = Rect::from_min_max(
+            Pos2::new(x0, plot.bottom() - h.max(if c > 0 { 2.0 } else { 0.0 })),
+            Pos2::new(x1, plot.bottom()),
+        );
+        painter.rect_filled(bar, 2.0, with_alpha(palette.accent_secondary, 205));
+        if i % 3 == 0 || i == BINS - 1 {
+            let bin_w = min_w + (span * (i as f64) / (BINS as f64));
+            painter.text(
+                Pos2::new((x0 + x1) * 0.5, plot.bottom() + 10.0),
+                Align2::CENTER_CENTER,
+                format!("{bin_w:.0}"),
+                FontId::monospace(9.0),
+                palette.text_muted,
+            );
+        }
+    }
+
+    let med_x = plot.left() + (((median - min_w) / span).clamp(0.0, 1.0) as f32) * plot.width();
+    painter.line_segment(
+        [Pos2::new(med_x, plot.top()), Pos2::new(med_x, plot.bottom())],
+        Stroke::new(1.3, palette.accent_primary),
+    );
+    painter.text(
+        Pos2::new(plot.left(), rect.top() + 5.0),
+        Align2::LEFT_TOP,
+        format!("SPEED HISTOGRAM · MEDIAN {median:.1} WPM"),
+        FontId::monospace(10.0),
+        palette.text_secondary,
+    );
+}
+
+/// Lesson accuracy distribution histogram (`AccuracyHistogram` parity from keybr-chart).
+pub fn paint_accuracy_histogram(
+    ui: &mut egui::Ui,
+    results: &[TypingResult],
+    palette: CyberPalette,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(240.0), height),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+
+    if results.len() < 2 {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Complete 2+ bursts to plot accuracy distribution.",
+            FontId::monospace(11.5),
+            palette.text_secondary,
+        );
+        return;
+    }
+
+    // 10 bins spanning 80%..100% (2% each); <80% grouped into bin 0
+    const BINS: usize = 10;
+    let mut counts = [0u32; BINS];
+    for r in results {
+        let pct = (r.accuracy * 100.0).clamp(0.0, 100.0);
+        let idx = (((pct - 80.0) / 2.0).floor() as isize).clamp(0, (BINS - 1) as isize) as usize;
+        counts[idx] += 1;
+    }
+    let max_c = counts.iter().copied().max().unwrap_or(1).max(1);
+    let clean_pct = (results.iter().filter(|r| r.accuracy >= 0.94).count() as f64)
+        / (results.len() as f64)
+        * 100.0;
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + 24.0),
+        Pos2::new(rect.right() - 14.0, rect.bottom() - 22.0),
+    );
+    let bw = plot.width() / (BINS as f32);
+    for (i, &c) in counts.iter().enumerate() {
+        let h = ((c as f32) / (max_c as f32)) * plot.height();
+        let x0 = plot.left() + (i as f32) * bw + 2.0;
+        let x1 = x0 + bw - 4.0;
+        let bar = Rect::from_min_max(
+            Pos2::new(x0, plot.bottom() - h.max(if c > 0 { 2.0 } else { 0.0 })),
+            Pos2::new(x1, plot.bottom()),
+        );
+        let col = if i >= 7 {
+            palette.success // 94%..100% optimal learning zone
+        } else if i >= 5 {
+            palette.warning // 90%..94%
+        } else {
+            palette.danger // <90%
+        };
+        painter.rect_filled(bar, 2.0, with_alpha(col, 205));
+        if i % 2 == 0 || i == BINS - 1 {
+            let lbl = if i == 0 {
+                "<=82%".to_string()
+            } else {
+                format!("{}%", 80 + i * 2)
+            };
+            painter.text(
+                Pos2::new((x0 + x1) * 0.5, plot.bottom() + 10.0),
+                Align2::CENTER_CENTER,
+                lbl,
+                FontId::monospace(9.0),
+                palette.text_muted,
+            );
+        }
+    }
+    painter.text(
+        Pos2::new(plot.left(), rect.top() + 5.0),
+        Align2::LEFT_TOP,
+        format!("ACCURACY HISTOGRAM · {clean_pct:.0}% IN >=94% CLEAN ZONE"),
+        FontId::monospace(10.0),
+        palette.text_secondary,
+    );
+}
+
 /// Goal-aware 14-week daily practice activity calendar filling its column cleanly with hover readout.
 pub fn paint_daily_calendar(
     ui: &mut egui::Ui,

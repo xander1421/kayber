@@ -4,27 +4,29 @@
 use std::sync::{Arc, Mutex};
 
 use egui::{Align2, FontId, Key, Margin, Pos2, RichText, Stroke, Vec2};
-use keybr_engine::build_default_english_model;
-use keybr_engine::corpus::typing_quotes;
+use keybr_engine::build_model_for_language;
+use keybr_engine::corpus::{LanguageId, typing_quotes};
 use keybr_engine::keyboard::{Finger, KeyboardLayout, LayoutId};
 use keybr_engine::lesson::{
-    LessonKeys, compute_lesson_keys, effective_target_wpm, generate_lesson_text_adaptive,
-    generate_typing_test_text,
+    LessonKeys, TypingTestSource, compute_lesson_keys, effective_target_wpm,
+    generate_lesson_text_adaptive, generate_typing_test_text_from_source,
 };
 use keybr_engine::phonetic::PhoneticModel;
 use keybr_engine::race::{CyberRace, GhostReplay, RacePhase};
 use keybr_engine::result::{BigramStatsMap, KeyStatsMap, TextKind, TypingResult};
 use keybr_engine::rng::Rng;
-use keybr_engine::settings::{DeckModelId, ThemeId};
+use keybr_engine::settings::{CustomThemeColors, DeckModelId, ThemeId};
 use keybr_engine::storage::ProfileState;
-use keybr_engine::text_input::{Feedback, InputConfig, TextInput};
+use keybr_engine::text_input::{Feedback, InputConfig, KeystrokeReplay, TextInput};
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audio::CyberAudio;
 use crate::cyber_shader::{CyberShaderRenderer, ShaderUniforms, paint_cyber_backdrop};
 use crate::keyboard_3d::CyberKeyboard3D;
 use crate::pages;
-use crate::theme::{CyberPalette, SHELL_MAX_W, centered_column, scale_alpha, with_alpha};
+use crate::theme::{
+    CyberPalette, SHELL_MAX_W, centered_column, paint_identicon, scale_alpha, with_alpha,
+};
 
 const STORAGE_KEY: &str = "keybr_rs_profile_v1";
 
@@ -138,8 +140,9 @@ pub struct KeybrApp {
     pub focus_dim: f32,
     pub tz_offset_ms: i64,
 
-    // Typing Test state
+    // Typing Test & 3D Keystroke Replay state
     pub test_mode: TestMode,
+    pub test_source: TypingTestSource,
     pub test_punctuation: bool,
     pub test_numbers: bool,
     pub test_input: TextInput,
@@ -150,6 +153,13 @@ pub struct KeybrApp {
     pub test_consistency: f64,
     pub test_wpm_samples: Vec<(f32, f32)>,
     test_last_sample_sec: f32,
+    pub test_replay: Option<KeystrokeReplay>,
+    pub replay_active: bool,
+    pub replay_playing: bool,
+    pub replay_playhead_ms: f64,
+    pub replay_speed: f32,
+    pub replay_last_step_idx: usize,
+    pub replay_ribbon_cache: pages::practice::RibbonRenderCache,
 
     // Cyber-Race state
     pub race: CyberRace,
@@ -186,6 +196,7 @@ pub struct KeybrApp {
     pub display_fps: f32,
     perf_display_timer: f32,
     last_applied_theme: Option<ThemeId>,
+    last_applied_custom_theme: CustomThemeColors,
 }
 
 impl KeybrApp {
@@ -214,8 +225,8 @@ impl KeybrApp {
             .unwrap_or(0x2077_C7B3);
         let mut rng = Rng::from_seed(now_seed);
 
-        let model = build_default_english_model();
         let layout = KeyboardLayout::build(profile.settings.lesson.layout);
+        let model = build_model_for_language(profile.settings.lesson.language, Some(&layout));
         let guided_results = profile.guided_results_for_layout(profile.settings.lesson.layout);
         let all_layout_results = profile.results_for_layout(profile.settings.lesson.layout);
         let key_stats = KeyStatsMap::build(&model.letters, &guided_results);
@@ -247,7 +258,15 @@ impl KeybrApp {
         );
         let practice_input = TextInput::new(&practice_text, profile.settings.input);
 
-        let test_text = generate_typing_test_text(80, false, false, &mut rng);
+        let test_text = generate_typing_test_text_from_source(
+            TypingTestSource::CommonWords,
+            profile.settings.lesson.language,
+            Some(&model),
+            80,
+            false,
+            false,
+            &mut rng,
+        );
         let test_input = TextInput::new(&test_text, InputConfig::default());
 
         let quotes = typing_quotes();
@@ -304,6 +323,7 @@ impl KeybrApp {
             focus_dim: 0.0,
             tz_offset_ms,
             test_mode: TestMode::Timed(30),
+            test_source: TypingTestSource::CommonWords,
             test_punctuation: false,
             test_numbers: false,
             test_input,
@@ -314,6 +334,13 @@ impl KeybrApp {
             test_consistency: 100.0,
             test_wpm_samples: Vec::new(),
             test_last_sample_sec: 0.0,
+            test_replay: None,
+            replay_active: false,
+            replay_playing: false,
+            replay_playhead_ms: 0.0,
+            replay_speed: 1.0,
+            replay_last_step_idx: 0,
+            replay_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             race,
             race_input,
             race_ribbon_cache: pages::practice::RibbonRenderCache::default(),
@@ -343,6 +370,7 @@ impl KeybrApp {
             display_fps: 60.0,
             perf_display_timer: 0.0,
             last_applied_theme: None,
+            last_applied_custom_theme: CustomThemeColors::default(),
         };
         app.profile.book_word_cursor = book_cursor;
         app.profile.custom_word_cursor = custom_cursor;
@@ -365,6 +393,20 @@ impl KeybrApp {
         self.profile.settings.lesson.layout = id;
         self.layout = KeyboardLayout::build(id);
         self.layout_preview_id = id;
+        self.model = build_model_for_language(self.profile.settings.lesson.language, Some(&self.layout));
+    }
+
+    pub fn switch_language(&mut self, lang: LanguageId) {
+        self.profile.settings.lesson.language = lang;
+        self.model = build_model_for_language(lang, Some(&self.layout));
+        self.recompute_curriculum();
+        self.regenerate_practice_lesson();
+        self.reset_typing_test();
+    }
+
+    pub fn play_sound_preview(&mut self) {
+        let profile = self.profile.settings.cyber_fx.sound_profile;
+        self.audio.play_hit(4, profile, true);
     }
 
     pub fn effective_target_wpm(&self) -> f64 {
@@ -423,7 +465,10 @@ impl KeybrApp {
             TestMode::Timed(s) => ((s as usize) * 3).max(70),
             TestMode::Words(w) => w,
         };
-        let text = generate_typing_test_text(
+        let text = generate_typing_test_text_from_source(
+            self.test_source,
+            self.profile.settings.lesson.language,
+            Some(&self.model),
             words,
             self.test_punctuation,
             self.test_numbers,
@@ -433,6 +478,11 @@ impl KeybrApp {
         self.test_finished = false;
         self.test_wpm_samples.clear();
         self.test_last_sample_sec = 0.0;
+        self.test_replay = None;
+        self.replay_active = false;
+        self.replay_playing = false;
+        self.replay_playhead_ms = 0.0;
+        self.replay_last_step_idx = 0;
     }
 
     pub fn start_new_race(&mut self) {
@@ -619,7 +669,11 @@ impl KeybrApp {
                         .trigger_key(&self.layout, k_idx, false, palette, &fx_cfg);
                 }
                 self.keystroke_pulse = 0.75;
-                self.audio.play_hit(key_idx_opt.unwrap_or(0), sound_on);
+                self.audio.play_hit(
+                    key_idx_opt.unwrap_or(0),
+                    fx_cfg.sound_profile,
+                    sound_on,
+                );
                 if ch == ' ' {
                     self.word_had_error = false;
                 }
@@ -634,7 +688,11 @@ impl KeybrApp {
                         .trigger_key(&self.layout, k_idx, false, palette, &fx_cfg);
                 }
                 self.keystroke_pulse = 1.0;
-                self.audio.play_hit(key_idx_opt.unwrap_or(0), sound_on);
+                self.audio.play_hit(
+                    key_idx_opt.unwrap_or(0),
+                    fx_cfg.sound_profile,
+                    sound_on,
+                );
                 if ch == ' ' {
                     if !self.word_had_error {
                         self.clean_words_count += 1;
@@ -830,6 +888,11 @@ impl KeybrApp {
         let acc = self.test_input.live_accuracy();
         self.test_final_wpm = wpm;
         self.test_final_acc = acc;
+        self.test_replay = KeystrokeReplay::from_input(&self.test_input, wpm, acc);
+        self.replay_active = false;
+        self.replay_playing = false;
+        self.replay_playhead_ms = 0.0;
+        self.replay_last_step_idx = 0;
 
         // Consistency from WPM sample standard deviation
         if self.test_wpm_samples.len() >= 2 {
@@ -909,7 +972,7 @@ impl KeybrApp {
             .play_lesson_complete(acc >= 0.95, self.profile.settings.cyber_fx.sound_enabled);
     }
 
-    fn tick_realtime(&mut self, dt: f32) {
+    fn tick_realtime(&mut self, dt: f32, palette: CyberPalette) {
         self.clock += dt;
         if self.rest_guard_sec > 0.0 {
             self.rest_guard_sec = (self.rest_guard_sec - dt).max(0.0);
@@ -978,6 +1041,47 @@ impl KeybrApp {
             }
         }
 
+        // Real-time 3D Keystroke Replay playback engine (drives physical 3D keycaps + audio)
+        if self.page == Page::TypingTest && self.test_finished && self.replay_active {
+            if let Some(ref replay) = self.test_replay {
+                if self.replay_playing {
+                    let step_ms = (dt as f64) * 1000.0 * (self.replay_speed as f64);
+                    self.replay_playhead_ms = (self.replay_playhead_ms + step_ms).min(replay.duration_ms);
+                    let now_done = replay.completed_at(self.replay_playhead_ms);
+                    if now_done > self.replay_last_step_idx {
+                        let fx_cfg = self.profile.settings.cyber_fx.clone();
+                        for ev in &replay.events[self.replay_last_step_idx..now_done] {
+                            let k_idx_opt = self.layout.find_char(ev.ch).map(|(i, _)| i);
+                            if let Some(k_idx) = k_idx_opt {
+                                self.keyboard_3d.trigger_key(
+                                    &self.layout,
+                                    k_idx,
+                                    ev.typo,
+                                    palette,
+                                    &fx_cfg,
+                                );
+                            }
+                            if ev.typo {
+                                self.audio.play_error(fx_cfg.sound_enabled);
+                            } else {
+                                self.audio.play_hit(
+                                    k_idx_opt.unwrap_or(0),
+                                    fx_cfg.sound_profile,
+                                    fx_cfg.sound_enabled,
+                                );
+                            }
+                        }
+                        self.replay_last_step_idx = now_done;
+                    }
+                    if self.replay_playhead_ms >= replay.duration_ms {
+                        self.replay_playing = false;
+                    }
+                } else {
+                    self.replay_last_step_idx = replay.completed_at(self.replay_playhead_ms);
+                }
+            }
+        }
+
         // Cyber-Race real-time vehicle simulation
         if self.page == Page::Multiplayer {
             let prog = self.race_input.progress_ratio();
@@ -1000,17 +1104,23 @@ impl eframe::App for KeybrApp {
         self.last_frame = frame_start;
         self.last_frame_ms = self.last_frame_ms * 0.90 + (dt * 1000.0) * 0.10;
 
-        let palette = CyberPalette::for_theme(self.profile.settings.theme);
-        if self.last_applied_theme != Some(self.profile.settings.theme) {
+        let palette = CyberPalette::for_settings(
+            self.profile.settings.theme,
+            &self.profile.settings.custom_theme,
+        );
+        let custom_dirty = self.profile.settings.theme == ThemeId::Custom
+            && self.last_applied_custom_theme != self.profile.settings.custom_theme;
+        if self.last_applied_theme != Some(self.profile.settings.theme) || custom_dirty {
             palette.apply_to_ctx(ui.ctx());
             self.last_applied_theme = Some(self.profile.settings.theme);
+            self.last_applied_custom_theme = self.profile.settings.custom_theme.clone();
         }
 
         // 1. Capture raw keystrokes FIRST for minimum keystroke-to-pixel latency!
         self.process_raw_typing_events(ui.ctx(), palette);
 
-        // 2. Step 3D physics, particles, shockwaves, race cars, and timers
-        self.tick_realtime(dt);
+        // 2. Step 3D physics, particles, shockwaves, race cars, replay, and timers
+        self.tick_realtime(dt, palette);
 
         // 3. Paint Full-Viewport Real GPU GLSL Studio Backdrop (dimmed calmly during Flight Focus)
         let full_rect = ui.max_rect();
@@ -1079,13 +1189,13 @@ impl eframe::App for KeybrApp {
                 centered_column(ui, SHELL_MAX_W, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
-                        // Left zone: status LED + hardware wordmark
-                        let (led_r, _) =
-                            ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
-                        ui.painter().circle_filled(
-                            led_r.center(),
-                            3.2,
-                            scale_alpha(palette.accent_primary, nav_alpha_scale),
+                        // Left zone: geometric player identicon + hardware wordmark
+                        paint_identicon(
+                            ui,
+                            &self.profile.settings.player_name,
+                            20.0,
+                            palette,
+                            nav_alpha_scale,
                         );
                         ui.label(
                             RichText::new("KEYBR // MK-IV")
