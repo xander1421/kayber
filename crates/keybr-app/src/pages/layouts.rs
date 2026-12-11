@@ -1,6 +1,6 @@
 //! Interactive Keyboard Layouts Comparator:
-//! Compares all 8 cleanroom layouts (QWERTY US/UK, Dvorak, Colemak, Colemak-DH, Workman,
-//! AZERTY, QWERTZ) with real unigram/bigram/SFB/hand-alternation/travel metrics & 3D heatmap.
+//! Centered `SHELL_MAX_W` scroll shell, unboxed 3D key frequency heatmap, equalized 2-column
+//! ergonomic metrics + finger workload cards, and full-width 8-layout comparison matrix.
 
 use egui::RichText;
 use keybr_engine::keyboard::{
@@ -9,7 +9,7 @@ use keybr_engine::keyboard::{
 
 use crate::app::KeybrApp;
 use crate::charts::paint_neon_bar;
-use crate::theme::CyberPalette;
+use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let use_custom = !app.layout_compare_text.trim().is_empty();
@@ -35,28 +35,25 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         .find(|(id, _, _)| *id == app.layout_preview_id)
         .unwrap_or(&all_analyses[0]);
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        palette.hud_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+    centered_scroll_page(ui, SHELL_MAX_W, |ui| {
+        // 1. Clean separated Header + Layout Picker + Corpus Input
+        card_frame(ui, palette.hud_frame(), |ui| {
+            ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("KEYBOARD LAYOUT ERGONOMICS ANALYZER")
                         .monospace()
                         .strong()
-                        .size(15.0)
+                        .size(14.0)
                         .color(palette.accent_primary),
                 );
-                ui.separator();
-                for id in LayoutId::ALL {
-                    if ui
-                        .selectable_label(app.layout_preview_id == id, id.name())
-                        .clicked()
-                    {
-                        app.layout_preview_id = id;
-                    }
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(RichText::new("ACTIVATE THIS LAYOUT").monospace().size(11.5))
+                        .button(
+                            RichText::new("ACTIVATE THIS LAYOUT")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.accent_primary),
+                        )
                         .clicked()
                     {
                         app.switch_layout(app.layout_preview_id);
@@ -67,12 +64,27 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             });
 
             ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for id in LayoutId::ALL {
+                    if ui
+                        .selectable_label(
+                            app.layout_preview_id == id,
+                            RichText::new(id.name()).monospace().size(11.5),
+                        )
+                        .clicked()
+                    {
+                        app.layout_preview_id = id;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(if use_custom {
                         "Corpus: Custom Text"
                     } else {
-                        "Corpus: Built-in English Phonetic Bigrams"
+                        "Corpus: Built-in English Bigrams"
                     })
                     .monospace()
                     .size(11.0)
@@ -81,99 +93,59 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.layout_compare_text)
                         .desired_width(ui.available_width().max(200.0))
-                        .hint_text("Optional: paste custom prose or code here to analyze layout heat live..."),
+                        .hint_text("Optional: paste custom prose or code to analyze layout heat live..."),
                 );
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
-        // 3D Live Frequency Heatmap on Cyberdeck Keyboard
-        palette.hud_frame_accent().show(ui, |ui| {
+        // 2. Unboxed Centered 3D Key Frequency Heatmap (consistent floating Tier 3 hardware stage!)
+        ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new(format!(
-                    "3D KEY FREQUENCY HEATMAP  ·  {}",
-                    selected_entry.0.name()
+                    "3D KEY FREQUENCY HEATMAP · {}",
+                    selected_entry.0.name().to_uppercase()
                 ))
                 .monospace()
-                .size(12.0)
-                .color(palette.accent_primary),
-            );
-            app.keyboard_3d.show(
-                ui,
-                275.0,
-                &selected_entry.1,
-                None,
-                Some(&selected_entry.2.key_heat),
-                None,
-                0,
-                0.35,
-                palette,
-                &app.profile.settings.cyber_fx,
+                .size(11.5)
+                .color(palette.text_secondary),
             );
         });
+        app.keyboard_3d.show(
+            ui,
+            280.0,
+            &selected_entry.1,
+            None,
+            Some(&selected_entry.2.key_heat),
+            None,
+            0,
+            0.30,
+            palette,
+            &app.profile.settings.cyber_fx,
+        );
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
-        // Side-by-side Finger Workload + Detailed Ergonomic Gauges
+        // 3. Equalized Side-by-side Metrics + Finger Workload cards
         ui.columns(2, |cols| {
-            palette.hud_frame().show(&mut cols[0], |ui| {
+            card_frame(&mut cols[0], palette.hud_frame(), |ui| {
+                ui.set_min_height(216.0);
                 let st = &selected_entry.2;
                 ui.label(
-                    RichText::new(format!("{} METRICS", selected_entry.0.name()))
+                    RichText::new(format!("{} METRICS", selected_entry.0.name().to_uppercase()))
                         .monospace()
+                        .strong()
                         .size(12.0)
                         .color(palette.accent_secondary),
                 );
-                ui.add_space(6.0);
-                paint_neon_bar(
-                    ui,
-                    "Home Row",
-                    &format!("{:.1}%", st.home_row_ratio * 100.0),
-                    st.home_row_ratio as f32,
-                    palette.success,
-                    palette,
-                );
-                paint_neon_bar(
-                    ui,
-                    "Top Row",
-                    &format!("{:.1}%", st.top_row_ratio * 100.0),
-                    st.top_row_ratio as f32,
-                    palette.accent_secondary,
-                    palette,
-                );
-                paint_neon_bar(
-                    ui,
-                    "Bottom Row",
-                    &format!("{:.1}%", st.bottom_row_ratio * 100.0),
-                    st.bottom_row_ratio as f32,
-                    palette.warning,
-                    palette,
-                );
-                paint_neon_bar(
-                    ui,
-                    "Hand Alternation",
-                    &format!("{:.1}%", st.hand_switch_ratio * 100.0),
-                    st.hand_switch_ratio as f32,
-                    palette.accent_primary,
-                    palette,
-                );
-                paint_neon_bar(
-                    ui,
-                    "Finger Switch",
-                    &format!("{:.1}%", st.finger_switch_ratio * 100.0),
-                    st.finger_switch_ratio as f32,
-                    palette.success,
-                    palette,
-                );
-                paint_neon_bar(
-                    ui,
-                    "Same-Finger Bigram",
-                    &format!("{:.2}%", st.same_finger_bigram_ratio * 100.0),
-                    (st.same_finger_bigram_ratio * 5.0) as f32,
-                    palette.danger,
-                    palette,
-                );
+                ui.add_space(8.0);
+                paint_neon_bar(ui, "Home Row", &format!("{:.1}%", st.home_row_ratio * 100.0), st.home_row_ratio as f32, palette.success, palette);
+                paint_neon_bar(ui, "Top Row", &format!("{:.1}%", st.top_row_ratio * 100.0), st.top_row_ratio as f32, palette.accent_secondary, palette);
+                paint_neon_bar(ui, "Bottom Row", &format!("{:.1}%", st.bottom_row_ratio * 100.0), st.bottom_row_ratio as f32, palette.warning, palette);
+                paint_neon_bar(ui, "Hand Alternation", &format!("{:.1}%", st.hand_switch_ratio * 100.0), st.hand_switch_ratio as f32, palette.accent_primary, palette);
+                paint_neon_bar(ui, "Finger Switch", &format!("{:.1}%", st.finger_switch_ratio * 100.0), st.finger_switch_ratio as f32, palette.success, palette);
+                paint_neon_bar(ui, "Same-Finger Bigram", &format!("{:.2}%", st.same_finger_bigram_ratio * 100.0), (st.same_finger_bigram_ratio * 5.0) as f32, palette.danger, palette);
                 paint_neon_bar(
                     ui,
                     "Left / Right Split",
@@ -184,14 +156,16 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 );
             });
 
-            palette.hud_frame().show(&mut cols[1], |ui| {
+            card_frame(&mut cols[1], palette.hud_frame(), |ui| {
+                ui.set_min_height(216.0);
                 ui.label(
                     RichText::new("FINGER WORKLOAD DISTRIBUTION")
                         .monospace()
+                        .strong()
                         .size(12.0)
                         .color(palette.accent_secondary),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let fingers = [
                     (Finger::LeftPinky, 0),
                     (Finger::LeftRing, 1),
@@ -222,20 +196,22 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
-        // Full 8-Layout Comparison Matrix Table
-        palette.hud_frame().show(ui, |ui| {
+        // 4. Full-width 8-Layout Comparison Matrix spanning SHELL_MAX_W cleanly
+        card_frame(ui, palette.hud_frame(), |ui| {
             ui.label(
                 RichText::new("ALL 8 LAYOUTS COMPARISON MATRIX")
                     .monospace()
+                    .strong()
                     .size(12.0)
                     .color(palette.accent_primary),
             );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            let col_w = ((ui.available_width() - 48.0) / 7.0).max(96.0);
             egui::Grid::new("layouts_compare_grid")
                 .striped(true)
-                .min_col_width(92.0)
+                .min_col_width(col_w)
                 .show(ui, |ui| {
                     for hdr in [
                         "LAYOUT",
@@ -243,8 +219,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         "TOP ROW",
                         "BOTTOM ROW",
                         "HAND ALT",
-                        "SFB (LOWER=BETTER)",
-                        "AVG TRAVEL (u)",
+                        "SFB (LOWER)",
+                        "AVG TRAVEL",
                     ] {
                         ui.label(RichText::new(hdr).monospace().size(10.5).color(palette.text_muted));
                     }

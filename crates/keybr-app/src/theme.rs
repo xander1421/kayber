@@ -2,8 +2,12 @@
 //! Default world: Obsidian MK-IV — machined dark titanium, laser-etched hairlines,
 //! calibrated avionics amber-orange + surgical ice-cyan telemetry (zero arcade clutter).
 
-use egui::{Color32, CornerRadius, Margin, Stroke, Style, Visuals};
+use egui::{Color32, CornerRadius, Margin, Shadow, Stroke, Style, Visuals};
 use keybr_engine::settings::ThemeId;
+
+/// Shared horizontal grid axes keeping nav, cockpit, ribbon, 3D deck, and all secondary pages aligned.
+pub const SHELL_MAX_W: f32 = 1040.0;
+pub const RIBBON_MAX_W: f32 = 880.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CyberPalette {
@@ -197,6 +201,18 @@ impl CyberPalette {
         }
     }
 
+    pub fn border_subtle(self) -> Color32 {
+        scale_alpha(self.panel_border, 0.55)
+    }
+
+    pub fn border_default(self) -> Color32 {
+        self.panel_border
+    }
+
+    pub fn border_focus(self) -> Color32 {
+        with_alpha(self.accent_primary, 130)
+    }
+
     pub fn apply_to_ctx(self, ctx: &egui::Context) {
         let mut visuals = if self.is_light {
             Visuals::light()
@@ -205,40 +221,40 @@ impl CyberPalette {
         };
         visuals.panel_fill = Color32::TRANSPARENT;
         visuals.window_fill = self.panel_bg_elevated;
-        visuals.window_stroke = Stroke::new(1.0, self.panel_border);
-        visuals.window_corner_radius = CornerRadius::same(2);
+        visuals.window_stroke = Stroke::new(1.0, self.border_default());
+        visuals.window_corner_radius = CornerRadius::same(4);
         visuals.override_text_color = Some(self.text_primary);
         visuals.selection.bg_fill = with_alpha(self.accent_primary, 48);
         visuals.selection.stroke = Stroke::new(1.0, self.accent_primary);
 
-        // Crisp 2px industrial hardware corner radii (zero bubbly rounded consumer buttons)
+        // Uniform 4px machined hardware radius across all controls and cards
         visuals.widgets.noninteractive.bg_fill = self.panel_bg;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.panel_border);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border_default());
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_primary);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
-        visuals.widgets.inactive.bg_fill = with_alpha(self.panel_bg_elevated, 210);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.panel_border);
+        visuals.widgets.inactive.bg_fill = with_alpha(self.panel_bg_elevated, 215);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border_default());
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_secondary);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
 
         visuals.widgets.hovered.bg_fill = blend(self.panel_bg_elevated, self.accent_secondary, 0.10);
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, with_alpha(self.accent_secondary, 150));
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.text_primary);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
 
         visuals.widgets.active.bg_fill = blend(self.panel_bg_elevated, self.accent_primary, 0.18);
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent_primary);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.text_primary);
-        visuals.widgets.active.corner_radius = CornerRadius::same(2);
+        visuals.widgets.active.corner_radius = CornerRadius::same(4);
 
         let mut style = Style {
             visuals,
             ..Style::default()
         };
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(9.0, 5.0);
-        style.spacing.window_margin = Margin::same(10);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.window_margin = Margin::same(12);
 
         let theme = if self.is_light {
             egui::Theme::Light
@@ -249,21 +265,83 @@ impl CyberPalette {
         ctx.set_style_of(theme, style);
     }
 
+    /// Tier 1 — Quiet Instrument Card surface.
     pub fn hud_frame(self) -> egui::Frame {
         egui::Frame::new()
             .fill(self.panel_bg)
-            .stroke(Stroke::new(1.0, self.panel_border))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(Margin::symmetric(14, 10))
+            .stroke(Stroke::new(1.0, self.border_default()))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(16, 12))
     }
 
+    /// Tier 2 — Elevated Focal Hero Surface (Typing Viewport / Primary Focus).
     pub fn hud_frame_accent(self) -> egui::Frame {
+        let hero_fill = if self.is_light {
+            self.panel_bg_elevated
+        } else {
+            blend(self.panel_bg_elevated, self.text_primary, 0.025)
+        };
         egui::Frame::new()
-            .fill(self.panel_bg_elevated)
-            .stroke(Stroke::new(1.0, self.panel_border))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(Margin::symmetric(16, 14))
+            .fill(hero_fill)
+            .stroke(Stroke::new(1.0, self.border_default()))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(22, 16))
+            .shadow(Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if self.is_light { 22 } else { 96 }),
+            })
     }
+}
+
+/// Center any page or component cleanly along the shared vertical axis with a max width cap.
+pub fn centered_column<R>(
+    ui: &mut egui::Ui,
+    max_width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let avail = ui.available_rect_before_wrap();
+    let width = avail.width().min(max_width).max(320.0);
+    let left = (avail.center().x - width * 0.5).max(avail.left());
+    let rect = egui::Rect::from_x_y_ranges(left..=(left + width), avail.y_range());
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            ui.set_width(width);
+            add_contents(ui)
+        },
+    )
+}
+
+/// Full-width card inside any centered column or `ui.columns()` slot (prevents shrink-to-content islands).
+pub fn card_frame<R>(
+    ui: &mut egui::Ui,
+    frame: egui::Frame,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        add_contents(ui)
+    })
+}
+
+/// Scrollable centered shell (`ScrollArea` stays on viewport outer edge while content centers on `SHELL_MAX_W`).
+pub fn centered_scroll_page<R>(
+    ui: &mut egui::Ui,
+    max_width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            centered_column(ui, max_width, |ui| {
+                add_contents(ui);
+                ui.add_space(16.0);
+            });
+        });
 }
 
 /// Paint machined precision corner calibration ticks (`┌ ┐ └ ┘`) on any instrument viewport.
@@ -298,4 +376,10 @@ pub fn blend(base: Color32, overlay: Color32, alpha: f32) -> Color32 {
 
 pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+/// Scale a color's existing alpha without overriding translucent strokes to brighter values.
+pub fn scale_alpha(c: Color32, factor: f32) -> Color32 {
+    let a = ((c.a() as f32) * factor.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }

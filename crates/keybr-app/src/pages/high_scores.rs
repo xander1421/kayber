@@ -1,25 +1,28 @@
-//! Local High Scores / Hall of Fame filterable by Layout and Mode.
+//! Local High Scores / Hall of Fame filterable by Layout, Mode, and Sort (Score vs Net WPM).
 
 use egui::RichText;
 use keybr_engine::keyboard::LayoutId;
 use keybr_engine::result::TextKind;
 
 use crate::app::KeybrApp;
-use crate::theme::CyberPalette;
+use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        palette.hud_frame().show(ui, |ui| {
+    let now_unix = app.now_unix_ms();
+    let today_day = (now_unix + app.tz_offset_ms).div_euclid(86_400_000);
+
+    centered_scroll_page(ui, SHELL_MAX_W, |ui| {
+        card_frame(ui, palette.hud_frame(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("LOCAL HALL OF FAME  ·  PERSONAL BESTS")
+                    RichText::new("LOCAL HALL OF FAME · PERSONAL BESTS")
                         .monospace()
                         .strong()
-                        .size(15.0)
+                        .size(14.0)
                         .color(palette.accent_primary),
                 );
                 ui.separator();
-                ui.label("Layout:");
+                ui.label(RichText::new("Layout:").monospace().size(11.0).color(palette.text_secondary));
                 egui::ComboBox::from_id_salt("hs_layout_filter")
                     .selected_text(
                         app.hs_filter_layout
@@ -33,7 +36,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         }
                     });
 
-                ui.label("Mode:");
+                ui.label(RichText::new("Mode:").monospace().size(11.0).color(palette.text_secondary));
                 egui::ComboBox::from_id_salt("hs_mode_filter")
                     .selected_text(app.hs_filter_mode.map(|m| m.label()).unwrap_or("All Modes"))
                     .show_ui(ui, |ui| {
@@ -49,33 +52,70 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                             ui.selectable_value(&mut app.hs_filter_mode, Some(m), m.label());
                         }
                     });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.selectable_value(
+                        &mut app.hs_sort_by_wpm,
+                        true,
+                        RichText::new("SORT: WPM").monospace().size(10.5),
+                    );
+                    ui.selectable_value(
+                        &mut app.hs_sort_by_wpm,
+                        false,
+                        RichText::new("SORT: SCORE").monospace().size(10.5),
+                    );
+                });
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        let filtered: Vec<_> = app
+        let mut filtered: Vec<_> = app
             .profile
             .high_scores
             .iter()
             .filter(|e| app.hs_filter_layout.map(|l| l == e.layout).unwrap_or(true))
             .filter(|e| app.hs_filter_mode.map(|m| m == e.mode).unwrap_or(true))
-            .take(50)
             .collect();
+        if app.hs_sort_by_wpm {
+            filtered.sort_by(|a, b| {
+                b.wpm
+                    .partial_cmp(&a.wpm)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        filtered.truncate(50);
 
-        palette.hud_frame().show(ui, |ui| {
+        card_frame(ui, palette.hud_frame(), |ui| {
             if filtered.is_empty() {
-                ui.label(
-                    RichText::new("No recorded scores matching these filters yet. Complete a Practice lesson, Typing Test, or Cyber-Race to claim #1.")
-                        .color(palette.text_secondary),
-                );
+                ui.add_space(20.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("No recorded scores matching these filters yet.")
+                            .monospace()
+                            .size(12.5)
+                            .color(palette.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Complete a Practice burst, Typing Test, or Cyber-Race to claim #1.")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.text_secondary),
+                    );
+                });
+                ui.add_space(20.0);
             } else {
+                let col_w = ((ui.available_width() - 64.0) / 9.0).max(76.0);
                 egui::Grid::new("highscores_table")
                     .striped(true)
-                    .min_col_width(96.0)
+                    .min_col_width(col_w)
                     .show(ui, |ui| {
-                        for hdr in ["RANK", "PLAYER", "MODE", "LAYOUT", "WPM", "ACCURACY", "SCORE", "CHARS"] {
-                            ui.label(RichText::new(hdr).monospace().size(11.0).color(palette.text_muted));
+                        for hdr in [
+                            "RANK", "PLAYER", "MODE", "LAYOUT", "WPM", "ACC", "CONSIST.", "SCORE",
+                            "WHEN",
+                        ] {
+                            ui.label(RichText::new(hdr).monospace().size(10.5).color(palette.text_muted));
                         }
                         ui.end_row();
 
@@ -86,14 +126,27 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                 2 => palette.accent_tertiary,
                                 _ => palette.text_secondary,
                             };
+                            let entry_day = (e.timestamp_ms + app.tz_offset_ms).div_euclid(86_400_000);
+                            let days_ago = (today_day - entry_day).max(0);
+                            let when = if days_ago == 0 {
+                                "TODAY".to_string()
+                            } else {
+                                format!("-{days_ago}d")
+                            };
+                            let consist = e
+                                .consistency
+                                .map(|c| format!("{c:.0}%"))
+                                .unwrap_or_else(|| "—".to_string());
+
                             ui.label(RichText::new(format!("#{}", idx + 1)).monospace().strong().color(rank_col));
                             ui.label(RichText::new(&e.player_name).monospace());
                             ui.label(RichText::new(e.mode.label()).monospace().color(palette.accent_secondary));
                             ui.label(RichText::new(e.layout.name()).monospace());
                             ui.label(RichText::new(format!("{:.1}", e.wpm)).monospace().strong().color(palette.success));
                             ui.label(RichText::new(format!("{:.1}%", e.accuracy * 100.0)).monospace());
+                            ui.label(RichText::new(consist).monospace().color(palette.text_secondary));
                             ui.label(RichText::new(format!("{:.0}", e.score)).monospace().color(palette.accent_primary));
-                            ui.label(RichText::new(format!("{}", e.length)).monospace().color(palette.text_muted));
+                            ui.label(RichText::new(when).monospace().color(palette.text_muted));
                             ui.end_row();
                         }
                     });

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::keyboard::LayoutId;
 use crate::race::GhostReplay;
-use crate::result::{TextKind, TypingResult};
+use crate::result::{HabitSummary, TextKind, TypingResult, build_daily_buckets_local};
 use crate::settings::{AppSettings, DeckModelId};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +17,8 @@ pub struct HighScoreEntry {
     pub accuracy: f64,
     pub score: f64,
     pub length: u32,
+    #[serde(default)]
+    pub consistency: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -41,6 +43,20 @@ impl ProfileState {
             .fold(0.0f64, f64::max)
     }
 
+    /// Clean progression stats `(clean_lessons, best_clean_wpm, active_days)` gated by `accuracy >= 0.94`.
+    pub fn clean_milestone_stats(&self) -> (usize, f64, usize) {
+        let mut clean_lessons = 0usize;
+        let mut best_clean_wpm = 0.0f64;
+        for r in &self.results {
+            if r.accuracy >= 0.94 && r.length >= 10 && r.time_ms >= 1000 {
+                clean_lessons += 1;
+                best_clean_wpm = best_clean_wpm.max(r.wpm());
+            }
+        }
+        let active_days = build_daily_buckets_local(&self.results, 0).len();
+        (clean_lessons, best_clean_wpm, active_days)
+    }
+
     pub fn is_deck_unlocked(&self, deck: DeckModelId, unlocked_keys: usize) -> bool {
         if self.sandbox_unlock_all_decks {
             return true;
@@ -48,15 +64,14 @@ impl ProfileState {
         if self.unlocked_decks.contains(&deck) {
             return true;
         }
-        deck.meets_milestone(self.results.len(), self.best_wpm(), unlocked_keys)
+        let (clean_lessons, best_clean_wpm, active_days) = self.clean_milestone_stats();
+        deck.meets_milestone(clean_lessons, best_clean_wpm, unlocked_keys, active_days)
     }
 
-    /// Evaluate typing progression milestones and permanently unlock any newly earned 3D decks.
-    /// Returns the list of newly unlocked decks for HUD notification.
+    /// Evaluate accuracy-gated typing milestones and permanently unlock newly earned 3D decks.
     pub fn evaluate_deck_unlocks(&mut self, unlocked_keys: usize) -> Vec<DeckModelId> {
         let mut newly = Vec::new();
-        let lessons = self.results.len();
-        let best = self.best_wpm();
+        let (clean_lessons, best_clean_wpm, active_days) = self.clean_milestone_stats();
         for deck in DeckModelId::ALL {
             if matches!(
                 deck,
@@ -64,14 +79,21 @@ impl ProfileState {
             ) {
                 continue;
             }
-            if !self.unlocked_decks.contains(&deck) && deck.meets_milestone(lessons, best, unlocked_keys) {
+            if !self.unlocked_decks.contains(&deck)
+                && deck.meets_milestone(clean_lessons, best_clean_wpm, unlocked_keys, active_days)
+            {
                 self.unlocked_decks.push(deck);
                 newly.push(deck);
             }
         }
         newly
     }
+
     pub fn record_result(&mut self, result: TypingResult) {
+        self.record_result_with_consistency(result, None);
+    }
+
+    pub fn record_result_with_consistency(&mut self, result: TypingResult, consistency: Option<f64>) {
         let entry = HighScoreEntry {
             timestamp_ms: result.timestamp_ms,
             player_name: self.settings.player_name.clone(),
@@ -81,6 +103,7 @@ impl ProfileState {
             accuracy: result.accuracy,
             score: result.score,
             length: result.length,
+            consistency,
         };
         self.high_scores.push(entry);
         self.high_scores.sort_by(|a, b| {
@@ -102,22 +125,37 @@ impl ProfileState {
             .collect()
     }
 
-    /// Daily goal progress in `[0.0, +inf)` for the current UTC day.
-    pub fn daily_goal_progress(&self, now_unix_ms: i64) -> (f64, u64) {
-        let today = now_unix_ms.div_euclid(86_400_000);
-        let today_ms: u64 = self
-            .results
+    /// Guided curriculum results only (`Generated | Natural`) so Typing Test / Cyber-Race
+    /// never accidentally bypass progressive key unlocking.
+    pub fn guided_results_for_layout(&self, layout: LayoutId) -> Vec<TypingResult> {
+        self.results
             .iter()
-            .filter(|r| r.timestamp_ms.div_euclid(86_400_000) == today)
-            .map(|r| r.time_ms as u64)
-            .sum();
-        let goal_min = self.settings.lesson.daily_goal_minutes;
-        let ratio = if goal_min > 0 {
-            (today_ms as f64) / 60_000.0 / (goal_min as f64)
-        } else {
-            0.0
-        };
-        (ratio, today_ms)
+            .filter(|r| {
+                r.layout == layout
+                    && matches!(r.text_kind, TextKind::Generated | TextKind::Natural)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Daily goal progress in `[0.0, +inf)` for UTC day (backward-compatible helper).
+    pub fn daily_goal_progress(&self, now_unix_ms: i64) -> (f64, u64) {
+        self.daily_goal_progress_local(now_unix_ms, 0)
+    }
+
+    /// Daily goal progress using local timezone offset in milliseconds.
+    pub fn daily_goal_progress_local(&self, now_unix_ms: i64, tz_offset_ms: i64) -> (f64, u64) {
+        let h = self.habit_summary(now_unix_ms, tz_offset_ms);
+        (h.today_ratio, h.today_ms)
+    }
+
+    pub fn habit_summary(&self, now_unix_ms: i64, tz_offset_ms: i64) -> HabitSummary {
+        HabitSummary::from_results(
+            &self.results,
+            self.settings.lesson.daily_goal_minutes,
+            now_unix_ms,
+            tz_offset_ms,
+        )
     }
 
     pub fn to_json_pretty(&self) -> Result<String, String> {
@@ -134,17 +172,17 @@ mod tests {
     use super::*;
     use crate::result::{CharSample, Histogram};
 
-    fn dummy_result(speed_cpm: f64) -> TypingResult {
+    fn dummy_result(speed_cpm: f64, accuracy: f64, day_offset: i64) -> TypingResult {
         TypingResult {
             layout: LayoutId::QwertyUs,
             text_kind: TextKind::Generated,
-            timestamp_ms: 1_700_000_000_000,
+            timestamp_ms: 1_700_000_000_000 + day_offset * 86_400_000,
             length: 100,
             time_ms: 20_000,
-            errors: 0,
+            errors: if accuracy < 0.94 { 15 } else { 0 },
             complexity: 6,
             speed_cpm,
-            accuracy: 1.0,
+            accuracy,
             score: 500.0,
             histogram: Histogram {
                 samples: vec![CharSample {
@@ -155,6 +193,7 @@ mod tests {
                 }],
             },
             confusions: vec![],
+            bigrams: vec![],
         }
     }
 
@@ -165,24 +204,23 @@ mod tests {
         assert!(p.is_deck_unlocked(DeckModelId::Corne42, 6));
         assert!(p.is_deck_unlocked(DeckModelId::Slab60, 6));
         assert!(!p.is_deck_unlocked(DeckModelId::Sweep34, 6));
-        assert!(!p.is_deck_unlocked(DeckModelId::Ortho48, 6));
-        assert!(!p.is_deck_unlocked(DeckModelId::Sofle58, 6));
-        assert!(!p.is_deck_unlocked(DeckModelId::AliceErgo, 6));
-        assert!(!p.is_deck_unlocked(DeckModelId::Dactyl2077, 6));
 
-        // 46 WPM (230 CPM) unlocks Sweep34 and Ortho48
-        p.record_result(dummy_result(230.0));
-        let newly = p.evaluate_deck_unlocks(6);
-        assert_eq!(newly, vec![DeckModelId::Sweep34, DeckModelId::Ortho48]);
-        assert!(p.is_deck_unlocked(DeckModelId::Ortho48, 6));
-        assert!(!p.is_deck_unlocked(DeckModelId::Sofle58, 6));
+        // Sloppy high-WPM spam (<94% accuracy) must NOT unlock anything!
+        p.record_result(dummy_result(450.0, 0.80, 0));
+        p.record_result(dummy_result(450.0, 0.80, 1));
+        assert!(p.evaluate_deck_unlocks(6).is_empty());
 
-        // 82 WPM (410 CPM) unlocks Sofle58, AliceErgo, and Dactyl2077
-        p.record_result(dummy_result(410.0));
-        let newly2 = p.evaluate_deck_unlocks(6);
-        assert_eq!(
-            newly2,
-            vec![DeckModelId::Sofle58, DeckModelId::AliceErgo, DeckModelId::Dactyl2077]
-        );
+        // 2 clean 46 WPM lessons unlock Sweep34
+        p.record_result(dummy_result(230.0, 0.98, 0));
+        p.record_result(dummy_result(230.0, 0.97, 0));
+        assert_eq!(p.evaluate_deck_unlocks(6), vec![DeckModelId::Sweep34]);
+
+        // 2 more clean 56 WPM lessons (4 total) unlock Ortho48
+        p.record_result(dummy_result(280.0, 0.98, 1));
+        p.record_result(dummy_result(280.0, 0.98, 1));
+        assert_eq!(p.evaluate_deck_unlocks(6), vec![DeckModelId::Ortho48]);
+
+        // Unlocking 13 keys unlocks Sofle58
+        assert_eq!(p.evaluate_deck_unlocks(13), vec![DeckModelId::Sofle58]);
     }
 }

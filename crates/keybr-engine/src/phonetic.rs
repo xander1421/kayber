@@ -170,6 +170,8 @@ impl Chain {
 pub struct TransitionTable {
     pub chain: Chain,
     pub segments: Vec<Vec<TransitionEntry>>,
+    /// Raw pre-quantization unigram counts aligned with `chain.alphabet` (prevents rare-prefix distortion).
+    pub unigram_counts: Vec<f64>,
 }
 
 impl TransitionTable {
@@ -178,7 +180,7 @@ impl TransitionTable {
         &self.segments[idx]
     }
 
-    /// Build normalized letter frequencies (excluding space).
+    /// Build normalized letter frequencies (excluding space) from true corpus unigrams.
     pub fn letters(&self) -> Vec<Letter> {
         let mut totals: HashMap<u32, f64> = self
             .chain
@@ -188,10 +190,20 @@ impl TransitionTable {
             .filter(|&cp| cp != SPACE)
             .map(|cp| (cp, 0.0))
             .collect();
-        for seg in &self.segments {
-            for entry in seg {
-                if let Some(slot) = totals.get_mut(&entry.code_point) {
-                    *slot += entry.weight as f64;
+        let has_raw = self.unigram_counts.len() == self.chain.alphabet.len()
+            && self.unigram_counts.iter().any(|&c| c > 0.0);
+        if has_raw {
+            for (&cp, &count) in self.chain.alphabet.iter().zip(self.unigram_counts.iter()) {
+                if let Some(slot) = totals.get_mut(&cp) {
+                    *slot = count;
+                }
+            }
+        } else {
+            for seg in &self.segments {
+                for entry in seg {
+                    if let Some(slot) = totals.get_mut(&entry.code_point) {
+                        *slot += entry.weight as f64;
+                    }
                 }
             }
         }
@@ -304,7 +316,11 @@ impl TransitionTable {
         if pos != bytes.len() {
             return Err("trailing bytes in phonetic model".to_string());
         }
-        Ok(Self { chain, segments })
+        Ok(Self {
+            chain,
+            segments,
+            unigram_counts: Vec::new(),
+        })
     }
 }
 
@@ -312,13 +328,19 @@ impl TransitionTable {
 pub struct TransitionTableBuilder {
     chain: Chain,
     counts: Vec<f64>,
+    unigram_counts: Vec<f64>,
 }
 
 impl TransitionTableBuilder {
     pub fn new(order: usize, alphabet: Vec<u32>) -> Self {
         let chain = Chain::new(order, alphabet);
         let counts = vec![0.0; chain.total_entries];
-        Self { chain, counts }
+        let unigram_counts = vec![0.0; chain.size()];
+        Self {
+            chain,
+            counts,
+            unigram_counts,
+        }
     }
 
     pub fn append_word(&mut self, word: &str, weight: f64) {
@@ -328,8 +350,13 @@ impl TransitionTableBuilder {
         let mut window = vec![SPACE; self.chain.order];
         for ch in word.chars() {
             let cp = ch as u32;
-            let next_cp = if cp != SPACE && self.chain.index_of(cp).is_some() {
-                cp
+            let next_cp = if cp != SPACE {
+                if let Some(alpha_idx) = self.chain.index_of(cp) {
+                    self.unigram_counts[alpha_idx] += weight;
+                    cp
+                } else {
+                    SPACE
+                }
             } else {
                 SPACE
             };
@@ -361,6 +388,7 @@ impl TransitionTableBuilder {
         TransitionTable {
             chain: self.chain,
             segments,
+            unigram_counts: self.unigram_counts,
         }
     }
 }
@@ -426,13 +454,13 @@ fn quantize_segment(mut raw: Vec<(u32, f64)>) -> Vec<TransitionEntry> {
         .collect()
 }
 
-/// Complete phonetic word generator with precomputed prefix index for focused weak keys.
+/// Complete phonetic word generator with corpus-weighted prefix index for focused weak keys.
 #[derive(Debug, Clone)]
 pub struct PhoneticModel {
     pub language_id: String,
     pub table: TransitionTable,
     pub letters: Vec<Letter>,
-    prefixes_by_letter: HashMap<u32, Vec<Vec<u32>>>,
+    prefixes_by_letter: HashMap<u32, Vec<(Vec<u32>, f64)>>,
 }
 
 impl PhoneticModel {
@@ -467,13 +495,24 @@ impl PhoneticModel {
     }
 
     pub fn next_word(&self, filter: &LetterFilter, rng: &mut Rng) -> String {
-        let prefixes = self.find_prefixes(filter);
+        self.next_word_biased(filter, None, rng)
+    }
+
+    /// Generate a phonetic word with probability-weighted prefix seeding and optional
+    /// weak-bigram transition boosts (`(prev_cp, next_cp) -> multiplier in [1.0, 6.0]`).
+    pub fn next_word_biased(
+        &self,
+        filter: &LetterFilter,
+        bigram_boost: Option<&HashMap<(u32, u32), f64>>,
+        rng: &mut Rng,
+    ) -> String {
+        let prefixes = self.find_prefixes(filter, bigram_boost);
         let mut word: Vec<u32> = Vec::with_capacity(MAX_WORD_LEN + 2);
         let mut attempts = 0usize;
 
         let seed_word = |word: &mut Vec<u32>, rng: &mut Rng| {
             word.clear();
-            if let Some(pref) = rng.choose(&prefixes) {
+            if let Some((pref, _)) = rng.weighted_choose(&prefixes, |(_, w)| *w) {
                 word.extend_from_slice(pref);
             }
         };
@@ -482,6 +521,7 @@ impl PhoneticModel {
 
         loop {
             let seg = self.table.segment(&word);
+            let prev_cp = word.last().copied().unwrap_or(SPACE);
             let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(seg.len());
             for entry in seg {
                 if entry.code_point == SPACE {
@@ -490,7 +530,11 @@ impl PhoneticModel {
                         candidates.push((SPACE, boosted));
                     }
                 } else if filter.includes(entry.code_point) {
-                    candidates.push((entry.code_point, entry.weight as f64));
+                    let mult = bigram_boost
+                        .and_then(|m| m.get(&(prev_cp, entry.code_point)).copied())
+                        .unwrap_or(1.0)
+                        .clamp(1.0, 6.0);
+                    candidates.push((entry.code_point, (entry.weight as f64) * mult));
                 }
             }
 
@@ -528,30 +572,44 @@ impl PhoneticModel {
         word.into_iter().filter_map(char::from_u32).collect()
     }
 
-    fn find_prefixes(&self, filter: &LetterFilter) -> Vec<Vec<u32>> {
+    fn find_prefixes(
+        &self,
+        filter: &LetterFilter,
+        bigram_boost: Option<&HashMap<(u32, u32), f64>>,
+    ) -> Vec<(Vec<u32>, f64)> {
         let Some(focused) = filter.focused() else {
             return Vec::new();
         };
-        let matched: Vec<Vec<u32>> = self
+        let matched: Vec<(Vec<u32>, f64)> = self
             .prefixes_by_letter
             .get(&focused)
             .map(|list| {
                 list.iter()
-                    .filter(|pref| pref.iter().all(|&cp| filter.includes(cp)))
-                    .cloned()
+                    .filter(|(pref, _)| pref.iter().all(|&cp| filter.includes(cp)))
+                    .map(|(pref, base_w)| {
+                        let mut mult = 1.0f64;
+                        if let Some(boosts) = bigram_boost {
+                            for pair in pref.windows(2) {
+                                if let Some(&b) = boosts.get(&(pair[0], pair[1])) {
+                                    mult = mult.max(b.clamp(1.0, 5.0));
+                                }
+                            }
+                        }
+                        (pref.clone(), (*base_w * mult).max(1e-4))
+                    })
                     .collect()
             })
             .unwrap_or_default();
         if matched.is_empty() {
-            vec![vec![focused]]
+            vec![(vec![focused], 1.0)]
         } else {
             matched
         }
     }
 }
 
-fn build_prefix_index(table: &TransitionTable) -> HashMap<u32, Vec<Vec<u32>>> {
-    let mut map: HashMap<u32, Vec<Vec<u32>>> = table
+fn build_prefix_index(table: &TransitionTable) -> HashMap<u32, Vec<(Vec<u32>, f64)>> {
+    let mut map: HashMap<u32, Vec<(Vec<u32>, f64)>> = table
         .chain
         .alphabet
         .iter()
@@ -562,21 +620,25 @@ fn build_prefix_index(table: &TransitionTable) -> HashMap<u32, Vec<Vec<u32>>> {
     fn walk(
         table: &TransitionTable,
         word: &mut Vec<u32>,
-        map: &mut HashMap<u32, Vec<Vec<u32>>>,
+        prob: f64,
+        map: &mut HashMap<u32, Vec<(Vec<u32>, f64)>>,
     ) {
-        for entry in table.segment(word) {
+        let seg = table.segment(word);
+        let seg_total: f64 = seg.iter().map(|e| e.weight as f64).sum::<f64>().max(1.0);
+        for entry in seg {
             if entry.code_point != SPACE {
+                let next_p = prob * ((entry.weight as f64) / seg_total);
                 word.push(entry.code_point);
                 let mut seen = HashSet::new();
                 for &cp in word.iter() {
                     if seen.insert(cp) {
                         if let Some(bucket) = map.get_mut(&cp) {
-                            bucket.push(word.clone());
+                            bucket.push((word.clone(), next_p.max(1e-5)));
                         }
                     }
                 }
                 if word.len() < MIN_WORD_LEN {
-                    walk(table, word, map);
+                    walk(table, word, next_p, map);
                 }
                 word.pop();
             }
@@ -584,7 +646,7 @@ fn build_prefix_index(table: &TransitionTable) -> HashMap<u32, Vec<Vec<u32>>> {
     }
 
     let mut scratch = Vec::with_capacity(MIN_WORD_LEN);
-    walk(table, &mut scratch, &mut map);
+    walk(table, &mut scratch, 1.0, &mut map);
     map
 }
 

@@ -11,28 +11,48 @@ pub struct GhostReplay {
     pub label: String,
     pub wpm: f64,
     pub accuracy: f64,
-    /// `(elapsed_sec, progress_0_to_1)` keyframes.
+    /// `(elapsed_sec, chars_typed)` keyframes (or legacy `progress_0_to_1` if `total_chars == 0`).
     pub frames: Vec<(f32, f32)>,
+    #[serde(default)]
+    pub total_chars: usize,
 }
 
 impl GhostReplay {
+    pub fn progress_at_for_len(&self, elapsed_sec: f32, target_len: usize) -> f32 {
+        if self.frames.is_empty() || elapsed_sec <= 0.0 {
+            return 0.0;
+        }
+        let interp = self.sample_raw(elapsed_sec);
+        if self.total_chars > 0 {
+            (interp / (target_len.max(1) as f32)).clamp(0.0, 1.0)
+        } else {
+            interp.clamp(0.0, 1.0)
+        }
+    }
+
     pub fn progress_at(&self, elapsed_sec: f32) -> f32 {
-        if self.frames.is_empty() {
-            return 0.0;
-        }
-        if elapsed_sec <= 0.0 {
-            return 0.0;
-        }
+        self.progress_at_for_len(elapsed_sec, self.total_chars.max(1))
+    }
+
+    fn sample_raw(&self, elapsed_sec: f32) -> f32 {
         for pair in self.frames.windows(2) {
-            let (t0, p0) = pair[0];
-            let (t1, p1) = pair[1];
+            let (t0, v0) = pair[0];
+            let (t1, v1) = pair[1];
             if elapsed_sec >= t0 && elapsed_sec <= t1 {
                 let span = (t1 - t0).max(1e-4);
                 let alpha = (elapsed_sec - t0) / span;
-                return (p0 + (p1 - p0) * alpha).clamp(0.0, 1.0);
+                return v0 + (v1 - v0) * alpha;
             }
         }
-        self.frames.last().map(|&(_, p)| p).unwrap_or(1.0)
+        // Beyond recorded timeline: extrapolate cleanly at recorded WPM if using chars_typed.
+        if let Some(&(last_t, last_v)) = self.frames.last() {
+            if self.total_chars > 0 && elapsed_sec > last_t {
+                let cps = ((self.wpm * 5.0) / 60.0) as f32;
+                return last_v + (elapsed_sec - last_t) * cps;
+            }
+            return last_v;
+        }
+        0.0
     }
 }
 
@@ -148,10 +168,12 @@ impl CyberRace {
             }
             RacePhase::Racing => {
                 self.elapsed_sec += dt;
-                let char_len = self.text.chars().count().max(1) as f64;
+                let char_len = self.text.chars().count().max(1);
+                let char_len_f = char_len as f64;
 
                 if self.elapsed_sec - self.last_record_t >= 0.25 {
-                    self.recorded_frames.push((self.elapsed_sec, player_progress));
+                    self.recorded_frames
+                        .push((self.elapsed_sec, player_progress * (char_len as f32)));
                     self.last_record_t = self.elapsed_sec;
                 }
 
@@ -164,11 +186,11 @@ impl CyberRace {
                         car.current_wpm = player_wpm;
                         if car.progress >= 1.0 {
                             car.finish_time_sec = Some(self.elapsed_sec);
-                            self.recorded_frames.push((self.elapsed_sec, 1.0));
+                            self.recorded_frames.push((self.elapsed_sec, char_len as f32));
                         }
                     } else if car.is_ghost {
                         if let Some(ref g) = self.ghost {
-                            car.progress = g.progress_at(self.elapsed_sec);
+                            car.progress = g.progress_at_for_len(self.elapsed_sec, char_len);
                             car.current_wpm = g.wpm;
                             if car.progress >= 1.0 {
                                 car.finish_time_sec = Some(self.elapsed_sec);
@@ -183,7 +205,7 @@ impl CyberRace {
                         let inst_wpm = (car.base_wpm * cadence).max(10.0);
                         let chars_per_sec = (inst_wpm * 5.0) / 60.0;
                         car.current_wpm = inst_wpm;
-                        car.progress = (car.progress + ((chars_per_sec * (dt as f64)) / char_len) as f32)
+                        car.progress = (car.progress + ((chars_per_sec * (dt as f64)) / char_len_f) as f32)
                             .clamp(0.0, 1.0);
                         if car.progress >= 1.0 {
                             car.finish_time_sec = Some(self.elapsed_sec);

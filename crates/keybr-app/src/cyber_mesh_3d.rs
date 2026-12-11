@@ -15,7 +15,7 @@
 use std::sync::{Arc, Mutex};
 
 use glow::HasContext;
-use keybr_engine::keyboard::KeyboardLayout;
+use keybr_engine::keyboard::{Finger, KeyboardLayout};
 use keybr_engine::settings::DeckModelId;
 
 /// Packed GPU vertex (`9 floats = 36 bytes`).
@@ -48,6 +48,8 @@ pub struct KeyTransform3D {
     pub cap_height: f32,
     pub low_profile: bool,
     pub role: KeyRole,
+    /// Optional anatomical finger override for split-deck thumb clusters (`Space -> LeftThumb`, etc.).
+    pub finger_override: Option<Finger>,
 }
 
 impl KeyTransform3D {
@@ -105,6 +107,7 @@ impl DeckGeometry {
                         cap_height: 0.42,
                         low_profile: false,
                         role,
+                        finger_override: None,
                     });
                 }
             }
@@ -160,6 +163,7 @@ impl DeckGeometry {
                                 cap_height: 0.25,
                                 low_profile: true,
                                 role: KeyRole::Alpha,
+                                finger_override: None,
                             });
                         }
                     }
@@ -182,6 +186,7 @@ impl DeckGeometry {
                                 cap_height: 0.25,
                                 low_profile: true,
                                 role: KeyRole::Alpha,
+                                finger_override: None,
                             });
                         }
                     }
@@ -199,6 +204,7 @@ impl DeckGeometry {
                         cap_height: 0.25,
                         low_profile: true,
                         role: KeyRole::Modifier,
+                        finger_override: Some(Finger::LeftPinky),
                     });
                 }
                 if let Some(idx) = find_code("Quote") {
@@ -212,6 +218,7 @@ impl DeckGeometry {
                         cap_height: 0.25,
                         low_profile: true,
                         role: KeyRole::Modifier,
+                        finger_override: Some(Finger::RightPinky),
                     });
                 }
 
@@ -233,6 +240,7 @@ impl DeckGeometry {
                             cap_height: 0.25,
                             low_profile: true,
                             role,
+                            finger_override: Some(Finger::LeftThumb),
                         });
                     }
                 }
@@ -253,6 +261,7 @@ impl DeckGeometry {
                             cap_height: 0.25,
                             low_profile: true,
                             role,
+                            finger_override: Some(Finger::RightThumb),
                         });
                     }
                 }
@@ -299,6 +308,7 @@ impl DeckGeometry {
                                 cap_height: 0.26,
                                 low_profile: true,
                                 role: if col == 0 { KeyRole::Modifier } else { KeyRole::Alpha },
+                                finger_override: None,
                             });
                         }
                         if let Some(idx) = find_code(right_cols[col][row]) {
@@ -312,6 +322,7 @@ impl DeckGeometry {
                                 cap_height: 0.26,
                                 low_profile: true,
                                 role: if col == 5 { KeyRole::Modifier } else { KeyRole::Alpha },
+                                finger_override: None,
                             });
                         }
                     }
@@ -335,6 +346,7 @@ impl DeckGeometry {
                             cap_height: 0.26,
                             low_profile: true,
                             role,
+                            finger_override: Some(if side < 0.0 { Finger::LeftThumb } else { Finger::RightThumb }),
                         });
                     }
                 }
@@ -373,6 +385,7 @@ impl DeckGeometry {
                             keys[idx] = Some(KeyTransform3D {
                                 key_index: idx, center: pos, rot_xyz: rot,
                                 width: 0.88, depth: 0.88, cap_height: 0.22, low_profile: true, role: KeyRole::Alpha,
+                                finger_override: None,
                             });
                         }
                         if let Some(idx) = find_code(right_cols[col][row]) {
@@ -380,6 +393,7 @@ impl DeckGeometry {
                             keys[idx] = Some(KeyTransform3D {
                                 key_index: idx, center: pos, rot_xyz: rot,
                                 width: 0.88, depth: 0.88, cap_height: 0.22, low_profile: true, role: KeyRole::Alpha,
+                                finger_override: None,
                             });
                         }
                     }
@@ -395,6 +409,7 @@ impl DeckGeometry {
                         keys[idx] = Some(KeyTransform3D {
                             key_index: idx, center: pos, rot_xyz: rot,
                             width: 0.90, depth: 0.96, cap_height: 0.22, low_profile: true, role,
+                            finger_override: Some(if side < 0.0 { Finger::LeftThumb } else { Finger::RightThumb }),
                         });
                     }
                 }
@@ -431,6 +446,7 @@ impl DeckGeometry {
                                 cap_height: 0.36,
                                 low_profile: false,
                                 role,
+                                finger_override: None,
                             });
                         }
                     }
@@ -473,6 +489,7 @@ impl DeckGeometry {
                                 key_index: idx, center: pos, rot_xyz: rot,
                                 width: 0.88, depth: 0.88, cap_height: 0.34, low_profile: false,
                                 role: if col == 0 { KeyRole::Modifier } else { KeyRole::Alpha },
+                                finger_override: None,
                             });
                         }
                         if let Some(idx) = find_code(right_cols[col][row]) {
@@ -481,6 +498,7 @@ impl DeckGeometry {
                                 key_index: idx, center: pos, rot_xyz: rot,
                                 width: 0.88, depth: 0.88, cap_height: 0.34, low_profile: false,
                                 role: if col == 5 { KeyRole::Modifier } else { KeyRole::Alpha },
+                                finger_override: None,
                             });
                         }
                     }
@@ -501,6 +519,7 @@ impl DeckGeometry {
                             key_index: idx, center: pos, rot_xyz: rot,
                             width: 0.90, depth: if matches!(code, "Space" | "Enter") { 1.24 } else { 0.90 },
                             cap_height: 0.34, low_profile: false, role,
+                            finger_override: Some(if side < 0.0 { Finger::LeftThumb } else { Finger::RightThumb }),
                         });
                     }
                 }
@@ -530,6 +549,7 @@ impl DeckGeometry {
                             cap_height: 0.40,
                             low_profile: false,
                             role,
+                            finger_override: None,
                         });
                         continue;
                     }
@@ -549,6 +569,7 @@ impl DeckGeometry {
                         cap_height: 0.40,
                         low_profile: false,
                         role,
+                        finger_override: None,
                     });
                 }
             }
@@ -597,6 +618,7 @@ impl DeckGeometry {
                                 key_index: idx, center: pos, rot_xyz: rot,
                                 width: 0.88, depth: 0.88, cap_height: 0.36, low_profile: false,
                                 role: KeyRole::Alpha,
+                                finger_override: None,
                             });
                         }
                         if let Some(idx) = find_code(right_cols[col][row]) {
@@ -605,21 +627,23 @@ impl DeckGeometry {
                                 key_index: idx, center: pos, rot_xyz: rot,
                                 width: 0.88, depth: 0.88, cap_height: 0.36, low_profile: false,
                                 role: KeyRole::Alpha,
+                                finger_override: None,
                             });
                         }
                     }
                 }
                 let thumbs = [
-                    ("ShiftLeft", -2.25f32, 0.38f32, 2.25f32, -0.22f32, 0.30f32, 0.22f32, KeyRole::Modifier),
-                    ("Space", -1.20, 0.32, 2.48, -0.24, 0.42, 0.26, KeyRole::Accent),
-                    ("Enter", 1.20, 0.32, 2.48, -0.24, -0.42, -0.26, KeyRole::Accent),
-                    ("Backspace", 2.25, 0.38, 2.25, -0.22, -0.30, -0.22, KeyRole::Modifier),
+                    ("ShiftLeft", -2.25f32, 0.38f32, 2.25f32, -0.22f32, 0.30f32, 0.22f32, KeyRole::Modifier, Finger::LeftThumb),
+                    ("Space", -1.20, 0.32, 2.48, -0.24, 0.42, 0.26, KeyRole::Accent, Finger::LeftThumb),
+                    ("Enter", 1.20, 0.32, 2.48, -0.24, -0.42, -0.26, KeyRole::Accent, Finger::RightThumb),
+                    ("Backspace", 2.25, 0.38, 2.25, -0.22, -0.30, -0.22, KeyRole::Modifier, Finger::RightThumb),
                 ];
-                for (code, x, y, z, px, ry, rz, role) in thumbs {
+                for (code, x, y, z, px, ry, rz, role, thumb_f) in thumbs {
                     if let Some(idx) = find_code(code) {
                         keys[idx] = Some(KeyTransform3D {
                             key_index: idx, center: [x, y, z], rot_xyz: [px, ry, rz],
                             width: 0.94, depth: 1.02, cap_height: 0.36, low_profile: false, role,
+                            finger_override: Some(thumb_f),
                         });
                     }
                 }

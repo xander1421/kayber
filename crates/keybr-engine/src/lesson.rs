@@ -12,7 +12,8 @@ use crate::keyboard::KeyboardLayout;
 use crate::math::{Polynomial, polynomial_regression, r_squared};
 use crate::phonetic::{Letter, LetterFilter, PhoneticModel};
 use crate::result::{
-    KeySample, KeyStats, KeyStatsMap, TextKind, speed_cpm_to_time_ms, time_to_speed_cpm,
+    BigramStatsMap, KeySample, KeyStats, KeyStatsMap, TextKind, speed_cpm_to_time_ms,
+    time_to_speed_cpm,
 };
 use crate::rng::Rng;
 use crate::settings::LessonSettings;
@@ -97,6 +98,9 @@ pub struct LessonKey {
     pub samples_count: usize,
     pub total_hits: u32,
     pub total_misses: u32,
+    pub recent_accuracy: f64,
+    pub last_timestamp_ms: Option<i64>,
+    pub stability_days: f64,
     pub is_included: bool,
     pub is_focused: bool,
     pub is_forced: bool,
@@ -113,6 +117,9 @@ impl LessonKey {
             samples_count: ks.samples.len(),
             total_hits: ks.total_hits,
             total_misses: ks.total_misses,
+            recent_accuracy: ks.recent_accuracy,
+            last_timestamp_ms: ks.last_timestamp_ms,
+            stability_days: ks.stability_days,
             is_included: false,
             is_focused: false,
             is_forced: false,
@@ -122,6 +129,49 @@ impl LessonKey {
     pub fn current_wpm(&self) -> Option<f64> {
         self.time_to_type_ms.map(|ms| time_to_speed_cpm(ms) / 5.0)
     }
+
+    /// Evidence- and accuracy-gated mastery check (prevents 1-hit fluke or sloppy unlocks).
+    pub fn is_ready(&self, recover_keys: bool) -> bool {
+        let conf = if recover_keys {
+            self.confidence.unwrap_or(0.0)
+        } else {
+            self.best_confidence.unwrap_or(0.0)
+        };
+        let has_evidence = (self.samples_count >= 3 && self.total_hits >= 20 && self.recent_accuracy >= 0.92)
+            || (self.samples_count >= 1
+                && self.total_hits >= 15
+                && self.recent_accuracy >= 0.94
+                && conf >= 1.12);
+        conf >= 1.0 && has_evidence
+    }
+
+    pub fn decayed_confidence(&self, now_unix_ms: i64) -> f64 {
+        let base = self.confidence.unwrap_or(0.0);
+        let Some(last_ts) = self.last_timestamp_ms else {
+            return base;
+        };
+        let elapsed_days = ((now_unix_ms - last_ts).max(0) as f64) / 86_400_000.0;
+        let decay = (-elapsed_days / self.stability_days.max(0.5)).exp().max(0.70);
+        base * decay
+    }
+}
+
+/// Auto-calibrated or user-pinned target WPM for optimal flow tension (~110% of current median).
+pub fn effective_target_wpm(key_stats: &KeyStatsMap, settings: &LessonSettings) -> f64 {
+    if !settings.auto_target {
+        return settings.target_wpm.clamp(15.0, 140.0);
+    }
+    let mut wpms: Vec<f64> = key_stats
+        .iter()
+        .filter(|ks| ks.samples.len() >= 2)
+        .filter_map(|ks| ks.current_wpm())
+        .collect();
+    if wpms.len() < 3 {
+        return settings.target_wpm.clamp(15.0, 140.0);
+    }
+    wpms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = wpms[wpms.len() / 2];
+    (median * 1.10).clamp(20.0, 120.0)
 }
 
 /// Full ordered curriculum state for a lesson.
@@ -240,7 +290,7 @@ pub fn compute_lesson_keys(
     key_stats: &KeyStatsMap,
     settings: &LessonSettings,
 ) -> LessonKeys {
-    let target = Target::from_wpm(settings.target_wpm);
+    let target = Target::from_wpm(effective_target_wpm(key_stats, settings));
 
     if settings.lesson_type == LessonType::Numbers {
         let digits: Vec<LessonKey> = ('0'..='9')
@@ -257,6 +307,9 @@ pub fn compute_lesson_keys(
                         samples_count: 0,
                         total_hits: 0,
                         total_misses: 0,
+                        recent_accuracy: 1.0,
+                        last_timestamp_ms: None,
+                        stability_days: 1.0,
                         is_included: true,
                         is_focused: false,
                         is_forced: false,
@@ -293,6 +346,9 @@ pub fn compute_lesson_keys(
                 samples_count: 0,
                 total_hits: 0,
                 total_misses: 0,
+                recent_accuracy: 1.0,
+                last_timestamp_ms: None,
+                stability_days: 1.0,
                 is_included: false,
                 is_focused: false,
                 is_forced: false,
@@ -323,36 +379,31 @@ pub fn compute_lesson_keys(
             keys[i].is_forced = true;
             continue;
         }
-        if keys[i].best_confidence.unwrap_or(0.0) >= 1.0 {
+        if keys[i].is_ready(false) {
             keys[i].is_included = true;
             continue;
         }
-        let all_prev_ready = if settings.recover_keys {
-            keys.iter()
-                .filter(|k| k.is_included)
-                .all(|k| k.confidence.unwrap_or(0.0) >= 1.0)
-        } else {
-            keys.iter()
-                .filter(|k| k.is_included)
-                .all(|k| k.best_confidence.unwrap_or(0.0) >= 1.0)
-        };
+        let all_prev_ready = keys
+            .iter()
+            .filter(|k| k.is_included)
+            .all(|k| k.is_ready(settings.recover_keys));
         if all_prev_ready {
             keys[i].is_included = true;
         }
     }
 
-    // Focus the weakest included key below confidence 1.0.
+    // Focus the weakest included key below full readiness.
     let mut weakest_idx: Option<(usize, f64)> = None;
     for (i, k) in keys.iter().enumerate() {
         if !k.is_included {
             continue;
         }
-        let conf = if settings.recover_keys {
-            k.confidence.unwrap_or(0.0)
-        } else {
-            k.best_confidence.unwrap_or(0.0)
-        };
-        if conf < 1.0 {
+        if !k.is_ready(settings.recover_keys) {
+            let conf = if settings.recover_keys {
+                k.confidence.unwrap_or(0.0)
+            } else {
+                k.best_confidence.unwrap_or(0.0)
+            };
             match weakest_idx {
                 None => weakest_idx = Some((i, conf)),
                 Some((_, best)) if conf < best => weakest_idx = Some((i, conf)),
@@ -367,7 +418,7 @@ pub fn compute_lesson_keys(
     LessonKeys { keys }
 }
 
-/// Generate the next typing lesson text for the active mode & curriculum state.
+/// Generate the next typing lesson text (backward-compatible wrapper).
 pub fn generate_lesson_text(
     model: &PhoneticModel,
     lesson_keys: &LessonKeys,
@@ -376,37 +427,180 @@ pub fn generate_lesson_text(
     custom_word_cursor: &mut usize,
     rng: &mut Rng,
 ) -> String {
-    let target_chars = 100 + (settings.length_factor.clamp(0.0, 2.0) * 100.0).round() as usize;
+    generate_lesson_text_adaptive(
+        model,
+        lesson_keys,
+        None,
+        &[],
+        &[],
+        settings.target_wpm * 5.0,
+        0,
+        settings,
+        book_word_cursor,
+        custom_word_cursor,
+        rng,
+    )
+}
+
+/// Adaptive lesson generator with WPM-scaled ~25-30s bursts, 3-bucket spaced interleaving
+/// (Acquisition / Spaced Review / Flow Anchors), weak-bigram weighting, 1-click drill targeting,
+/// and interleaved corrective missed-word re-encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_lesson_text_adaptive(
+    model: &PhoneticModel,
+    lesson_keys: &LessonKeys,
+    bigram_stats: Option<&BigramStatsMap>,
+    remediation_words: &[String],
+    drill_chars: &[char],
+    recent_cpm: f64,
+    now_unix_ms: i64,
+    settings: &LessonSettings,
+    book_word_cursor: &mut usize,
+    custom_word_cursor: &mut usize,
+    rng: &mut Rng,
+) -> String {
+    let base_target_chars = 100 + (settings.length_factor.clamp(0.0, 2.0) * 100.0).round() as usize;
+    let target_chars = if settings.lesson_type == LessonType::Guided {
+        let burst_secs = 24.0 + settings.length_factor.clamp(0.0, 2.0) * 18.0;
+        let cpm = recent_cpm.clamp(120.0, 520.0);
+        ((cpm / 60.0) * burst_secs).round().clamp(115.0, 240.0) as usize
+    } else {
+        base_target_chars
+    };
+
     match settings.lesson_type {
         LessonType::Guided => {
-            let filter = LetterFilter::new(
-                lesson_keys.included().iter().map(|k| k.letter.code_point),
-                lesson_keys.focused().map(|k| k.letter.code_point),
-            );
-            let dict_candidates: Vec<&str> = if settings.natural_words {
+            let mut included_cps: Vec<u32> = lesson_keys
+                .included()
+                .iter()
+                .map(|k| k.letter.code_point)
+                .collect();
+            for &dc in drill_chars {
+                let cp = dc.to_ascii_lowercase() as u32;
+                if !included_cps.contains(&cp) {
+                    included_cps.push(cp);
+                }
+            }
+            let focused_cp = drill_chars
+                .first()
+                .map(|c| c.to_ascii_lowercase() as u32)
+                .or_else(|| lesson_keys.focused().map(|k| k.letter.code_point));
+
+            let focus_filter = LetterFilter::new(included_cps.iter().copied(), focused_cp);
+            let anchor_filter = LetterFilter::new(included_cps.iter().copied(), None);
+
+            // Pick stalest / lowest decayed-confidence previously unlocked key for Spaced Retrieval (25% bucket)
+            let review_cp = lesson_keys
+                .included()
+                .into_iter()
+                .filter(|k| Some(k.letter.code_point) != focused_cp && k.samples_count > 0)
+                .min_by(|a, b| {
+                    a.decayed_confidence(now_unix_ms)
+                        .partial_cmp(&b.decayed_confidence(now_unix_ms))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|k| k.letter.code_point);
+            let review_filter = LetterFilter::new(included_cps.iter().copied(), review_cp);
+
+            let target_ms = speed_cpm_to_time_ms(settings.target_wpm.clamp(15.0, 140.0) * 5.0);
+            let bigram_boost = bigram_stats.map(|bs| bs.boost_weights(target_ms));
+
+            let build_scored_dict = |flt: &LetterFilter| -> Vec<(&'static str, f64)> {
+                if !settings.natural_words {
+                    return Vec::new();
+                }
                 english_word_lexicon()
                     .iter()
                     .copied()
-                    .filter(|w| w.len() > 2 && filter.matches_word(w))
-                    .take(1000)
+                    .filter(|w| w.len() >= 2 && flt.matches_word(w))
+                    .take(600)
+                    .map(|w| {
+                        let mut score = 1.0f64;
+                        if !drill_chars.is_empty() {
+                            for ch in w.chars() {
+                                if drill_chars.contains(&ch) {
+                                    score += 2.2;
+                                }
+                            }
+                        }
+                        if let Some(ref boosts) = bigram_boost {
+                            let bytes = w.as_bytes();
+                            for pair in bytes.windows(2) {
+                                if let Some(&m) = boosts.get(&(pair[0] as u32, pair[1] as u32)) {
+                                    score += (m - 1.0) * 1.4;
+                                }
+                            }
+                        }
+                        (w, score)
+                    })
                     .collect()
-            } else {
-                Vec::new()
             };
+
+            let focus_dict = build_scored_dict(&focus_filter);
+            let review_dict = build_scored_dict(&review_filter);
+            let anchor_dict = build_scored_dict(&anchor_filter);
+
+            let pick_from = |flt: &LetterFilter,
+                             dict: &[(&'static str, f64)],
+                             rng: &mut Rng|
+             -> String {
+                if settings.natural_words && dict.len() >= 10 {
+                    if let Some(&(w, _)) = rng.weighted_choose(dict, |&(_, s)| s) {
+                        return w.to_string();
+                    }
+                } else if settings.natural_words && !dict.is_empty() && rng.next_f64() < 0.65 {
+                    if let Some(&(w, _)) = rng.weighted_choose(dict, |&(_, s)| s) {
+                        return w.to_string();
+                    }
+                }
+                model.next_word_biased(flt, bigram_boost.as_ref(), rng)
+            };
+
+            // Ramp acquisition density gently (35% -> 60%) for a brand-new unlocked key so
+            // learners don't hit a jarring 0% -> 100% cliff on lesson 1 of a new letter!
+            let is_brand_new_focus = drill_chars.is_empty()
+                && lesson_keys.focused().is_some_and(|k| k.samples_count < 2);
+            let acq_prob = if !drill_chars.is_empty() {
+                0.85
+            } else if is_brand_new_focus {
+                0.42
+            } else {
+                0.60
+            };
+            let review_prob = if review_cp.is_some() { 0.25 } else { 0.0 };
 
             let mut words: Vec<String> = Vec::new();
             let mut chars_acc = 0usize;
             let mut last = String::new();
 
+            // Immediate interleaved corrective re-encoding for up to 3 missed words from previous burst:
+            // pattern: `missed -> anchor -> missed`
+            for missed in remediation_words.iter().take(3) {
+                let clean: String = missed
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if clean.len() >= 2 && anchor_filter.matches_word(&clean) && chars_acc + clean.len() * 2 + 12 < target_chars {
+                    let anchor = pick_from(&anchor_filter, &anchor_dict, rng);
+                    chars_acc += clean.len() + anchor.len() + clean.len() + 3;
+                    words.push(clean.clone());
+                    words.push(anchor);
+                    words.push(clean.clone());
+                    last = clean;
+                }
+            }
+
             while chars_acc < target_chars {
+                let roll = rng.next_f64();
                 let mut raw_word = String::new();
                 for _ in 0..3 {
-                    let candidate = if settings.natural_words && dict_candidates.len() >= 15 {
-                        (*rng.choose(&dict_candidates).unwrap_or(&"the")).to_string()
-                    } else if settings.natural_words && !dict_candidates.is_empty() && rng.next_f64() < 0.6 {
-                        (*rng.choose(&dict_candidates).unwrap_or(&"the")).to_string()
+                    let candidate = if roll < acq_prob {
+                        pick_from(&focus_filter, &focus_dict, rng)
+                    } else if roll < acq_prob + review_prob {
+                        pick_from(&review_filter, &review_dict, rng)
                     } else {
-                        model.next_word(&filter, rng)
+                        pick_from(&anchor_filter, &anchor_dict, rng)
                     };
                     if candidate != last {
                         raw_word = candidate;
@@ -420,7 +614,7 @@ pub fn generate_lesson_text(
                     settings.capitals_ratio,
                     settings.punctuation_ratio,
                     rng,
-                    |r| model.next_word(&filter, r),
+                    |r| model.next_word_biased(&focus_filter, bigram_boost.as_ref(), r),
                 );
                 let repeat = settings.repeat_words.clamp(1, 5);
                 for _ in 0..repeat {
@@ -667,8 +861,16 @@ mod tests {
         let layout = KeyboardLayout::build(LayoutId::QwertyUs);
         let settings = LessonSettings {
             target_wpm: 40.0, // 200 CPM => 300ms per key
+            auto_target: false,
             ..LessonSettings::default()
         };
+
+        // True English unigram order must start with real top-6 letters (no rare-prefix `y` hijack!)
+        let starter_chars: String = model.letters.iter().take(6).map(|l| l.ch).collect();
+        assert!(
+            !starter_chars.contains('y'),
+            "starter 6 letters should not be distorted by post-quantization 'y': {starter_chars}"
+        );
 
         // Initially 0 results => exactly 6 unlocked keys, first key focused.
         let empty_stats = KeyStatsMap::build(&model.letters, &[]);
@@ -676,7 +878,7 @@ mod tests {
         assert_eq!(initial.unlocked_count(), 6);
         assert!(initial.focused().is_some());
 
-        // Now feed a result where all 6 initial letters are typed at 250ms (48 WPM > 40 WPM).
+        // Now feed a clean result where all 6 initial letters are typed at 250ms (48 WPM > 40 WPM).
         let top6: Vec<CharSample> = model
             .letters
             .iter()
@@ -701,6 +903,7 @@ mod tests {
             score: 400.0,
             histogram: Histogram { samples: top6 },
             confusions: vec![],
+            bigrams: vec![],
         };
         let trained_stats = KeyStatsMap::build(&model.letters, &[fast_result]);
         let next = compute_lesson_keys(&model, &layout, &trained_stats, &settings);

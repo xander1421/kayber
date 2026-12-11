@@ -8,6 +8,7 @@ pkgbase = keybr-rs-git
 	license = MIT
 	makedepends = cargo
 	makedepends = git
+	depends = alsa-lib
 	depends = gcc-libs
 	depends = glibc
 	depends = libglvnd

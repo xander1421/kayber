@@ -7,12 +7,15 @@ use egui::{Align2, FontId, Key, Margin, Pos2, RichText, Stroke, Vec2};
 use keybr_engine::build_default_english_model;
 use keybr_engine::corpus::typing_quotes;
 use keybr_engine::keyboard::{Finger, KeyboardLayout, LayoutId};
-use keybr_engine::lesson::{LessonKeys, compute_lesson_keys, generate_lesson_text, generate_typing_test_text};
+use keybr_engine::lesson::{
+    LessonKeys, compute_lesson_keys, effective_target_wpm, generate_lesson_text_adaptive,
+    generate_typing_test_text,
+};
 use keybr_engine::phonetic::PhoneticModel;
 use keybr_engine::race::{CyberRace, GhostReplay, RacePhase};
-use keybr_engine::result::{KeyStatsMap, TextKind, TypingResult};
+use keybr_engine::result::{BigramStatsMap, KeyStatsMap, TextKind, TypingResult};
 use keybr_engine::rng::Rng;
-use keybr_engine::settings::ThemeId;
+use keybr_engine::settings::{DeckModelId, ThemeId};
 use keybr_engine::storage::ProfileState;
 use keybr_engine::text_input::{Feedback, InputConfig, TextInput};
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +24,7 @@ use crate::audio::CyberAudio;
 use crate::cyber_shader::{CyberShaderRenderer, ShaderUniforms, paint_cyber_backdrop};
 use crate::keyboard_3d::CyberKeyboard3D;
 use crate::pages;
-use crate::theme::{CyberPalette, with_alpha};
+use crate::theme::{CyberPalette, SHELL_MAX_W, centered_column, scale_alpha, with_alpha};
 
 const STORAGE_KEY: &str = "keybr_rs_profile_v1";
 
@@ -58,9 +61,33 @@ impl Page {
             Self::Multiplayer => "Race",
             Self::HighScores => "Scores",
             Self::Help => "Help",
-            Self::Account => "Account & Ads",
+            Self::Account => "Account",
         }
     }
+}
+
+/// Non-blocking post-lesson feedback summary surfaced immediately after completing a burst.
+#[derive(Debug, Clone)]
+pub struct LessonSummary {
+    pub wpm: f64,
+    pub delta_wpm: f64,
+    pub accuracy: f64,
+    pub streak: usize,
+    pub focus_char: Option<char>,
+    pub focus_wpm_before: Option<f64>,
+    pub focus_wpm_after: Option<f64>,
+    pub focus_conf_before: Option<f64>,
+    pub focus_conf_after: Option<f64>,
+    pub unlocked_key: Option<char>,
+    pub slowest_bigram: Option<(char, char, f64)>,
+    pub daily_goal_just_hit: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnlockBanner {
+    pub decks: Vec<DeckModelId>,
+    pub message: String,
+    pub ttl: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,17 +111,32 @@ pub struct KeybrApp {
     pub model: PhoneticModel,
     pub layout: KeyboardLayout,
     pub key_stats: KeyStatsMap,
+    pub bigram_stats: BigramStatsMap,
     pub lesson_keys: LessonKeys,
 
-    // Practice state
+    // Practice & Motor-Learning state
     pub practice_input: TextInput,
     pub practice_ribbon_cache: pages::practice::RibbonRenderCache,
     pub show_lesson_settings: bool,
     pub show_deck_armory: bool,
-    pub unlock_toast: Option<(String, f32)>,
+    pub unlock_banner: Option<UnlockBanner>,
     pub inspected_key_cp: Option<u32>,
     pub last_lesson_speed_cpm: f64,
     pub last_lesson_score: f64,
+    pub last_lesson_summary: Option<LessonSummary>,
+    pub remediation_words: Vec<String>,
+    pub active_drill_chars: Vec<char>,
+    pub session_streak: usize,
+    pub session_best_streak: usize,
+    pub clean_words_count: usize,
+    word_had_error: bool,
+    /// Optional Bönstrup ~10s wakeful micro-rest consolidation timer (instant Space/Enter skip after 1.5s bleed guard).
+    pub rest_remaining_sec: f32,
+    pub rest_guard_sec: f32,
+    /// Active-typing "Flight Focus" attenuation `[0.0 = idle/debrief, 1.0 = actively typing]`.
+    pub last_input_clock: f32,
+    pub focus_dim: f32,
+    pub tz_offset_ms: i64,
 
     // Typing Test state
     pub test_mode: TestMode,
@@ -114,6 +156,7 @@ pub struct KeybrApp {
     pub race_input: TextInput,
     pub race_ribbon_cache: pages::practice::RibbonRenderCache,
     race_recorded: bool,
+    pub race_was_pb: bool,
 
     // Profile / Layouts / High Scores / Help / Account UI state
     pub profile_selected_cp: Option<u32>,
@@ -121,6 +164,7 @@ pub struct KeybrApp {
     pub layout_compare_text: String,
     pub hs_filter_layout: Option<LayoutId>,
     pub hs_filter_mode: Option<TextKind>,
+    pub hs_sort_by_wpm: bool,
     pub help_highlight_finger: Option<Finger>,
     pub io_buffer: String,
     pub io_status: String,
@@ -138,6 +182,9 @@ pub struct KeybrApp {
     pub error_glitch: f32,
     pub last_frame_ms: f32,
     pub cpu_frame_us: f32,
+    pub display_cpu_us: f32,
+    pub display_fps: f32,
+    perf_display_timer: f32,
     last_applied_theme: Option<ThemeId>,
 }
 
@@ -169,15 +216,30 @@ impl KeybrApp {
 
         let model = build_default_english_model();
         let layout = KeyboardLayout::build(profile.settings.lesson.layout);
-        let layout_results = profile.results_for_layout(profile.settings.lesson.layout);
-        let key_stats = KeyStatsMap::build(&model.letters, &layout_results);
+        let guided_results = profile.guided_results_for_layout(profile.settings.lesson.layout);
+        let all_layout_results = profile.results_for_layout(profile.settings.lesson.layout);
+        let key_stats = KeyStatsMap::build(&model.letters, &guided_results);
+        let bigram_stats = BigramStatsMap::build(&all_layout_results);
         let lesson_keys = compute_lesson_keys(&model, &layout, &key_stats, &profile.settings.lesson);
 
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_700_000_000_000);
+        let recent_cpm = guided_results
+            .last()
+            .map(|r| r.speed_cpm)
+            .unwrap_or(profile.settings.lesson.target_wpm * 5.0);
         let mut book_cursor = profile.book_word_cursor;
         let mut custom_cursor = profile.custom_word_cursor;
-        let practice_text = generate_lesson_text(
+        let practice_text = generate_lesson_text_adaptive(
             &model,
             &lesson_keys,
+            Some(&bigram_stats),
+            &[],
+            &[],
+            recent_cpm,
+            now_unix,
             &profile.settings.lesson,
             &mut book_cursor,
             &mut custom_cursor,
@@ -199,8 +261,13 @@ impl KeybrApp {
             &mut rng,
         );
 
-        let last_lesson_speed_cpm = layout_results.last().map(|r| r.speed_cpm).unwrap_or(0.0);
-        let last_lesson_score = layout_results.last().map(|r| r.score).unwrap_or(0.0);
+        let last_lesson_speed_cpm = all_layout_results.last().map(|r| r.speed_cpm).unwrap_or(0.0);
+        let last_lesson_score = all_layout_results.last().map(|r| r.score).unwrap_or(0.0);
+
+        #[cfg(target_arch = "wasm32")]
+        let tz_offset_ms = -(js_sys::Date::new_0().get_timezone_offset() as i64) * 60_000;
+        #[cfg(not(target_arch = "wasm32"))]
+        let tz_offset_ms = 0i64;
 
         let keyboard_3d = CyberKeyboard3D::new(
             cc.gl.as_deref(),
@@ -214,15 +281,28 @@ impl KeybrApp {
             model,
             layout,
             key_stats,
+            bigram_stats,
             lesson_keys,
             practice_input,
             practice_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             show_lesson_settings: false,
             show_deck_armory: false,
-            unlock_toast: None,
+            unlock_banner: None,
             inspected_key_cp: None,
             last_lesson_speed_cpm,
             last_lesson_score,
+            last_lesson_summary: None,
+            remediation_words: Vec::new(),
+            active_drill_chars: Vec::new(),
+            session_streak: 0,
+            session_best_streak: 0,
+            clean_words_count: 0,
+            word_had_error: false,
+            rest_remaining_sec: 0.0,
+            rest_guard_sec: 0.0,
+            last_input_clock: -10.0,
+            focus_dim: 0.0,
+            tz_offset_ms,
             test_mode: TestMode::Timed(30),
             test_punctuation: false,
             test_numbers: false,
@@ -238,10 +318,12 @@ impl KeybrApp {
             race_input,
             race_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             race_recorded: false,
+            race_was_pb: false,
             profile_selected_cp: None,
             layout_compare_text: String::new(),
             hs_filter_layout: None,
             hs_filter_mode: None,
+            hs_sort_by_wpm: false,
             help_highlight_finger: None,
             io_buffer: String::new(),
             io_status: String::new(),
@@ -256,7 +338,10 @@ impl KeybrApp {
             keystroke_pulse: 0.0,
             error_glitch: 0.0,
             last_frame_ms: 8.0,
-            cpu_frame_us: 250.0,
+            cpu_frame_us: 150.0,
+            display_cpu_us: 150.0,
+            display_fps: 60.0,
+            perf_display_timer: 0.0,
             last_applied_theme: None,
         };
         app.profile.book_word_cursor = book_cursor;
@@ -282,9 +367,15 @@ impl KeybrApp {
         self.layout_preview_id = id;
     }
 
+    pub fn effective_target_wpm(&self) -> f64 {
+        effective_target_wpm(&self.key_stats, &self.profile.settings.lesson)
+    }
+
     pub fn recompute_curriculum(&mut self) {
-        let layout_results = self.profile.results_for_layout(self.profile.settings.lesson.layout);
-        self.key_stats = KeyStatsMap::build(&self.model.letters, &layout_results);
+        let guided_results = self.profile.guided_results_for_layout(self.profile.settings.lesson.layout);
+        let all_results = self.profile.results_for_layout(self.profile.settings.lesson.layout);
+        self.key_stats = KeyStatsMap::build(&self.model.letters, &guided_results);
+        self.bigram_stats = BigramStatsMap::build(&all_results);
         self.lesson_keys = compute_lesson_keys(
             &self.model,
             &self.layout,
@@ -293,15 +384,37 @@ impl KeybrApp {
         );
     }
 
+    pub fn launch_targeted_drill(&mut self, chars: Vec<char>) {
+        self.active_drill_chars = chars;
+        self.profile.settings.lesson.lesson_type = keybr_engine::lesson::LessonType::Guided;
+        self.rest_remaining_sec = 0.0;
+        self.rest_guard_sec = 0.0;
+        self.page = Page::Practice;
+        self.regenerate_practice_lesson();
+    }
+
     pub fn regenerate_practice_lesson(&mut self) {
-        let text = generate_lesson_text(
+        let recent_cpm = if self.last_lesson_speed_cpm > 60.0 {
+            self.last_lesson_speed_cpm
+        } else {
+            self.effective_target_wpm() * 5.0
+        };
+        let now_unix = self.now_unix_ms();
+        let text = generate_lesson_text_adaptive(
             &self.model,
             &self.lesson_keys,
+            Some(&self.bigram_stats),
+            &self.remediation_words,
+            &self.active_drill_chars,
+            recent_cpm,
+            now_unix,
             &self.profile.settings.lesson,
             &mut self.profile.book_word_cursor,
             &mut self.profile.custom_word_cursor,
             &mut self.rng,
         );
+        self.remediation_words.clear();
+        self.word_had_error = false;
         self.practice_input = TextInput::new(&text, self.profile.settings.input);
     }
 
@@ -340,6 +453,7 @@ impl KeybrApp {
             &mut self.rng,
         );
         self.race_recorded = false;
+        self.race_was_pb = false;
     }
 
     /// Push Web Ad Slot settings into `web/ads.js` DOM controller on WebAssembly builds.
@@ -380,25 +494,37 @@ impl KeybrApp {
                     pressed: true,
                     ..
                 } => match self.page {
-                    Page::Practice => self.regenerate_practice_lesson(),
+                    Page::Practice => {
+                        self.rest_remaining_sec = 0.0;
+                        self.rest_guard_sec = 0.0;
+                        self.regenerate_practice_lesson();
+                    }
                     Page::TypingTest => self.reset_typing_test(),
                     Page::Multiplayer => self.start_new_race(),
                     _ => {}
                 },
+                egui::Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    ..
+                } if self.page == Page::Practice && self.rest_remaining_sec > 0.0 => {
+                    if self.rest_guard_sec <= 0.0 {
+                        self.rest_remaining_sec = 0.0;
+                    }
+                }
                 egui::Event::Key {
                     key: Key::Backspace,
                     pressed: true,
                     modifiers,
                     ..
                 } => {
+                    if self.page == Page::Practice && self.rest_remaining_sec > 0.0 {
+                        continue;
+                    }
+                    self.last_input_clock = self.clock;
+                    self.audio.play_backspace(self.profile.settings.cyber_fx.sound_enabled);
                     if let Some(bk_idx) = self.layout.keys.iter().position(|k| k.code == "Backspace") {
-                        self.keyboard_3d.trigger_key(
-                            &self.layout,
-                            bk_idx,
-                            false,
-                            palette,
-                            &self.profile.settings.cyber_fx,
-                        );
+                        self.keyboard_3d.trigger_neutral_key(&self.layout, bk_idx);
                     }
                     let target_input = match self.page {
                         Page::Practice => Some(&mut self.practice_input),
@@ -421,6 +547,14 @@ impl KeybrApp {
                         if ch.is_control() {
                             continue;
                         }
+                        // During optional Bönstrup wakeful micro-rest, protect 1.5s against trailing
+                        // keystroke bleed; Space immediately starts the next burst after the guard.
+                        if self.page == Page::Practice && self.rest_remaining_sec > 0.0 {
+                            if self.rest_guard_sec <= 0.0 && ch == ' ' {
+                                self.rest_remaining_sec = 0.0;
+                            }
+                            continue;
+                        }
                         self.handle_typed_char(now_ms, ch, palette);
                     }
                 }
@@ -433,40 +567,82 @@ impl KeybrApp {
         let sound_on = self.profile.settings.cyber_fx.sound_enabled;
         let fx_cfg = self.profile.settings.cyber_fx.clone();
 
-        let (feedback, streak, completed) = match self.page {
+        let (feedback, completed) = match self.page {
             Page::Practice => {
                 let fb = self.practice_input.append_char(now_ms, ch);
-                (fb, self.practice_input.current_streak, self.practice_input.completed())
+                (fb, self.practice_input.completed())
             }
             Page::TypingTest => {
                 if self.test_finished {
                     return;
                 }
                 let fb = self.test_input.append_char(now_ms, ch);
-                (fb, self.test_input.current_streak, self.test_input.completed())
+                (fb, self.test_input.completed())
             }
             Page::Multiplayer => {
                 if self.race.phase != RacePhase::Racing {
                     return;
                 }
                 let fb = self.race_input.append_char(now_ms, ch);
-                (fb, self.race_input.current_streak, self.race_input.completed())
+                (fb, self.race_input.completed())
             }
             _ => return,
         };
 
-        let is_err = feedback == Feedback::Failed;
-        if let Some((k_idx, _)) = self.layout.find_char(ch) {
-            self.keyboard_3d
-                .trigger_key(&self.layout, k_idx, is_err, palette, &fx_cfg);
-        }
+        self.last_input_clock = self.clock;
+        let key_idx_opt = self.layout.find_char(ch).map(|(i, _)| i);
 
-        if is_err {
-            self.error_glitch = (self.error_glitch + 0.85).min(1.0);
-            self.audio.play_error(sound_on);
-        } else {
-            self.keystroke_pulse = 1.0;
-            self.audio.play_hit(streak, sound_on);
+        match feedback {
+            Feedback::Failed => {
+                self.word_had_error = true;
+                self.session_streak = 0;
+                if let Some(k_idx) = key_idx_opt {
+                    self.keyboard_3d
+                        .trigger_key(&self.layout, k_idx, true, palette, &fx_cfg);
+                }
+                if fx_cfg.error_glitch {
+                    self.error_glitch = (self.error_glitch + 0.55).min(1.0);
+                }
+                self.audio.play_error(sound_on);
+            }
+            Feedback::Buffering => {
+                // Silent forgiving lookahead char: animate physical cap press with zero alarm!
+                if let Some(k_idx) = key_idx_opt {
+                    self.keyboard_3d.trigger_neutral_key(&self.layout, k_idx);
+                }
+            }
+            Feedback::Recovered => {
+                self.word_had_error = true;
+                self.session_streak = 0;
+                if let Some(k_idx) = key_idx_opt {
+                    self.keyboard_3d
+                        .trigger_key(&self.layout, k_idx, false, palette, &fx_cfg);
+                }
+                self.keystroke_pulse = 0.75;
+                self.audio.play_hit(key_idx_opt.unwrap_or(0), sound_on);
+                if ch == ' ' {
+                    self.word_had_error = false;
+                }
+            }
+            Feedback::Succeeded => {
+                self.session_streak += 1;
+                if self.session_streak > self.session_best_streak {
+                    self.session_best_streak = self.session_streak;
+                }
+                if let Some(k_idx) = key_idx_opt {
+                    self.keyboard_3d
+                        .trigger_key(&self.layout, k_idx, false, palette, &fx_cfg);
+                }
+                self.keystroke_pulse = 1.0;
+                self.audio.play_hit(key_idx_opt.unwrap_or(0), sound_on);
+                if ch == ' ' {
+                    if !self.word_had_error {
+                        self.clean_words_count += 1;
+                        self.audio.play_word_complete(self.clean_words_count, sound_on);
+                    }
+                    self.word_had_error = false;
+                }
+            }
         }
 
         if completed {
@@ -480,45 +656,168 @@ impl KeybrApp {
     }
 
     fn finish_practice_lesson(&mut self) {
+        let now_unix = self.now_unix_ms();
         let prev_unlocked = self.lesson_keys.unlocked_count();
+        let prev_daily_ratio = self
+            .profile
+            .daily_goal_progress_local(now_unix, self.tz_offset_ms)
+            .0;
+        let prev_focus = self.lesson_keys.focused().map(|k| {
+            (
+                k.letter.ch,
+                k.letter.code_point,
+                k.current_wpm(),
+                k.confidence,
+            )
+        });
+        let prev_avg_wpm = {
+            let rs = self
+                .profile
+                .guided_results_for_layout(self.profile.settings.lesson.layout);
+            let tail = &rs[rs.len().saturating_sub(10)..];
+            if tail.is_empty() {
+                0.0
+            } else {
+                tail.iter().map(|r| r.wpm()).sum::<f64>() / (tail.len() as f64)
+            }
+        };
+
+        self.remediation_words = self.practice_input.missed_words();
         let kind = self.profile.settings.lesson.lesson_type.text_kind();
+        let mut played_unlock = false;
+
         if let Some(res) = TypingResult::from_steps(
             self.profile.settings.lesson.layout,
             kind,
-            self.now_unix_ms(),
+            now_unix,
             self.practice_input.steps(),
             self.practice_input.confusions.clone(),
         ) {
+            let lesson_wpm = res.wpm();
+            let lesson_acc = res.accuracy;
+            let slowest_bigram = res
+                .bigrams
+                .iter()
+                .filter(|b| b.time_to_type_ms > 0.0)
+                .max_by(|a, b| {
+                    a.time_to_type_ms
+                        .partial_cmp(&b.time_to_type_ms)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .and_then(|b| {
+                    Some((
+                        char::from_u32(b.prev_cp)?,
+                        char::from_u32(b.next_cp)?,
+                        b.time_to_type_ms,
+                    ))
+                });
+
             self.last_lesson_speed_cpm = res.speed_cpm;
             self.last_lesson_score = res.score;
-            if res.is_valid() {
+            let was_valid = res.is_valid();
+            if was_valid {
                 self.profile.record_result(res);
                 self.recompute_curriculum();
             }
+
+            let new_daily_ratio = self
+                .profile
+                .daily_goal_progress_local(now_unix, self.tz_offset_ms)
+                .0;
+            let daily_goal_just_hit = prev_daily_ratio < 1.0 && new_daily_ratio >= 1.0;
+
+            let unlocked_key = if self.lesson_keys.unlocked_count() > prev_unlocked {
+                self.lesson_keys
+                    .keys
+                    .iter()
+                    .filter(|k| k.is_included)
+                    .nth(prev_unlocked)
+                    .map(|k| k.letter.ch)
+            } else {
+                None
+            };
+
+            let (focus_char, focus_wpm_before, focus_wpm_after, focus_conf_before, focus_conf_after) =
+                match prev_focus {
+                    Some((ch, cp, wb, cb)) => {
+                        let after = self.lesson_keys.find(cp);
+                        (
+                            Some(ch),
+                            wb,
+                            after.and_then(|k| k.current_wpm()),
+                            cb,
+                            after.and_then(|k| k.confidence),
+                        )
+                    }
+                    None => (None, None, None, None, None),
+                };
+
+            self.last_lesson_summary = Some(LessonSummary {
+                wpm: lesson_wpm,
+                delta_wpm: if prev_avg_wpm > 0.0 {
+                    lesson_wpm - prev_avg_wpm
+                } else {
+                    0.0
+                },
+                accuracy: lesson_acc,
+                streak: self.session_streak,
+                focus_char,
+                focus_wpm_before,
+                focus_wpm_after,
+                focus_conf_before,
+                focus_conf_after,
+                unlocked_key,
+                slowest_bigram,
+                daily_goal_just_hit,
+            });
+
+            let sound_on = self.profile.settings.cyber_fx.sound_enabled;
+            if let Some(uk) = unlocked_key {
+                self.unlock_banner = Some(UnlockBanner {
+                    decks: Vec::new(),
+                    message: format!(
+                        "NEW KEY UNLOCKED: [{}] · MOTOR MAP EXPANDED ({}/26)",
+                        uk.to_ascii_uppercase(),
+                        self.lesson_keys.unlocked_count()
+                    ),
+                    ttl: 8.0,
+                });
+                self.audio.play_unlock(sound_on);
+                played_unlock = true;
+            }
+            if self.check_hardware_unlocks(!played_unlock) {
+                played_unlock = true;
+            }
+            if !played_unlock {
+                self.audio.play_lesson_complete(lesson_acc >= 0.96, sound_on);
+            }
+
+            // Optional Bönstrup ~10s wakeful consolidation micro-rest between valid bursts
+            if was_valid && self.profile.settings.cyber_fx.post_lesson_rest {
+                self.rest_remaining_sec = 10.0;
+                self.rest_guard_sec = 1.5;
+            }
         }
-        if self.lesson_keys.unlocked_count() > prev_unlocked {
-            self.audio
-                .play_unlock(self.profile.settings.cyber_fx.sound_enabled);
-        }
-        self.check_hardware_unlocks();
         self.regenerate_practice_lesson();
     }
 
-    pub fn check_hardware_unlocks(&mut self) {
+    pub fn check_hardware_unlocks(&mut self, play_sound: bool) -> bool {
         let unlocked_keys = self.lesson_keys.unlocked_count();
         let newly = self.profile.evaluate_deck_unlocks(unlocked_keys);
-        if let Some(first) = newly.first() {
-            self.unlock_toast = Some((
-                format!(
-                    "NEW 3D HARDWARE UNLOCKED: {} ({})",
-                    first.label().to_uppercase(),
-                    first.subtitle()
-                ),
-                7.0,
-            ));
-            self.audio
-                .play_unlock(self.profile.settings.cyber_fx.sound_enabled);
+        if !newly.is_empty() {
+            let names: Vec<&str> = newly.iter().map(|d| d.label()).collect();
+            self.unlock_banner = Some(UnlockBanner {
+                decks: newly,
+                message: format!("3D HARDWARE UNLOCKED: {}", names.join(" + ").to_uppercase()),
+                ttl: 9.0,
+            });
+            if play_sound {
+                self.audio
+                    .play_unlock(self.profile.settings.cyber_fx.sound_enabled);
+            }
+            return true;
         }
+        false
     }
 
     fn finish_typing_test(&mut self) {
@@ -556,12 +855,13 @@ impl KeybrApp {
             self.test_input.confusions.clone(),
         ) {
             if res.is_valid() {
-                self.profile.record_result(res);
-                self.check_hardware_unlocks();
+                self.profile
+                    .record_result_with_consistency(res, Some(self.test_consistency));
+                self.check_hardware_unlocks(false);
             }
         }
         self.audio
-            .play_unlock(self.profile.settings.cyber_fx.sound_enabled);
+            .play_lesson_complete(self.test_final_acc >= 0.96, self.profile.settings.cyber_fx.sound_enabled);
     }
 
     fn finish_race_if_needed(&mut self) {
@@ -573,19 +873,23 @@ impl KeybrApp {
         let wpm = self.race_input.live_wpm(now_ms);
         let acc = self.race_input.live_accuracy();
 
-        // Update personal best Ghost Replay
-        let is_pb = self
-            .profile
-            .best_ghost
-            .as_ref()
-            .map(|g| wpm > g.wpm)
-            .unwrap_or(true);
-        if is_pb && wpm > 5.0 {
+        // Update personal best Ghost Replay (accuracy-gated >= 92% + exact chars_typed scaling)
+        let is_pb = acc >= 0.92
+            && wpm > 5.0
+            && self
+                .profile
+                .best_ghost
+                .as_ref()
+                .map(|g| wpm > g.wpm)
+                .unwrap_or(true);
+        self.race_was_pb = is_pb;
+        if is_pb {
             self.profile.best_ghost = Some(GhostReplay {
                 label: self.profile.settings.player_name.clone(),
                 wpm,
                 accuracy: acc,
                 frames: self.race.recorded_frames.clone(),
+                total_chars: self.race.text.chars().count(),
             });
         }
 
@@ -598,37 +902,66 @@ impl KeybrApp {
         ) {
             if res.is_valid() {
                 self.profile.record_result(res);
-                self.check_hardware_unlocks();
+                self.check_hardware_unlocks(false);
             }
         }
         self.audio
-            .play_unlock(self.profile.settings.cyber_fx.sound_enabled);
+            .play_lesson_complete(acc >= 0.95, self.profile.settings.cyber_fx.sound_enabled);
     }
 
     fn tick_realtime(&mut self, dt: f32) {
         self.clock += dt;
-        if let Some((_, ref mut ttl)) = self.unlock_toast {
-            *ttl -= dt;
-            if *ttl <= 0.0 {
-                self.unlock_toast = None;
+        if self.rest_guard_sec > 0.0 {
+            self.rest_guard_sec = (self.rest_guard_sec - dt).max(0.0);
+        }
+        if self.rest_remaining_sec > 0.0 {
+            self.rest_remaining_sec = (self.rest_remaining_sec - dt).max(0.0);
+        }
+        if let Some(ref mut banner) = self.unlock_banner {
+            banner.ttl -= dt;
+            if banner.ttl <= 0.0 {
+                self.unlock_banner = None;
             }
         }
         self.keystroke_pulse = (self.keystroke_pulse - dt * 3.8).max(0.0);
         self.error_glitch = (self.error_glitch - dt * 4.2).max(0.0);
 
+        // Smooth active-typing "Flight Focus" dimming (0.0 = idle/debrief, 1.0 = in the zone)
+        let actively_typing = self.profile.settings.cyber_fx.flight_focus
+            && self.rest_remaining_sec <= 0.0
+            && (self.clock - self.last_input_clock) < 2.2
+            && match self.page {
+                Page::Practice => self.practice_input.pos() > 0 && !self.practice_input.completed(),
+                Page::TypingTest => !self.test_finished && self.test_input.pos() > 0,
+                Page::Multiplayer => self.race.phase == RacePhase::Racing && self.race_input.pos() > 0,
+                _ => false,
+            };
+        let target_focus = if actively_typing { 1.0f32 } else { 0.0 };
+        let focus_rate = if actively_typing { 4.5 } else { 2.8 };
+        self.focus_dim += (target_focus - self.focus_dim) * (1.0 - (-focus_rate * dt).exp());
+
         let now_ms = self.monotonic_ms();
-        let active_wpm = match self.page {
-            Page::Practice => self.practice_input.live_wpm(now_ms),
-            Page::TypingTest if !self.test_finished => self.test_input.live_wpm(now_ms),
-            Page::Multiplayer => self.race_input.live_wpm(now_ms),
-            _ => 0.0,
+        let (active_wpm, cadence) = match self.page {
+            Page::Practice => (
+                self.practice_input.live_wpm(now_ms),
+                self.practice_input.cadence_steadiness(),
+            ),
+            Page::TypingTest if !self.test_finished => (
+                self.test_input.live_wpm(now_ms),
+                self.test_input.cadence_steadiness(),
+            ),
+            Page::Multiplayer => (
+                self.race_input.live_wpm(now_ms),
+                self.race_input.cadence_steadiness(),
+            ),
+            _ => (0.0, 0.0),
         };
-        let target_energy = ((active_wpm as f32) / 110.0).clamp(0.0, 1.0);
+        let target_energy = (((active_wpm as f32) / 110.0) * 0.7 + cadence * 0.3).clamp(0.0, 1.0);
         let smooth = 1.0 - (-4.0 * dt).exp();
         self.wpm_energy += (target_energy - self.wpm_energy) * smooth;
 
         self.keyboard_3d
-            .step(dt, &self.layout, &self.profile.settings.cyber_fx);
+            .step(dt, &self.layout, &self.profile.settings.cyber_fx, self.focus_dim);
 
         // Timed Typing Test countdown & live WPM sampler
         if self.page == Page::TypingTest && !self.test_finished && self.test_input.pos() > 0 {
@@ -679,10 +1012,12 @@ impl eframe::App for KeybrApp {
         // 2. Step 3D physics, particles, shockwaves, race cars, and timers
         self.tick_realtime(dt);
 
-        // 3. Paint Full-Viewport Real GPU GLSL Cyberpunk Backdrop behind all panels
+        // 3. Paint Full-Viewport Real GPU GLSL Studio Backdrop (dimmed calmly during Flight Focus)
         let full_rect = ui.max_rect();
         let bg_painter = ui.painter_at(full_rect);
         if self.profile.settings.cyber_fx.gpu_shader_bg {
+            let eff_intensity =
+                self.profile.settings.cyber_fx.fx_intensity * (1.0 - 0.55 * self.focus_dim);
             paint_cyber_backdrop(
                 &bg_painter,
                 full_rect,
@@ -692,7 +1027,7 @@ impl eframe::App for KeybrApp {
                     wpm_energy: self.wpm_energy,
                     keystroke_pulse: self.keystroke_pulse,
                     error_glitch: self.error_glitch,
-                    intensity: self.profile.settings.cyber_fx.fx_intensity,
+                    intensity: eff_intensity,
                     theme_mode: palette.shader_mode_index(),
                 },
             );
@@ -730,94 +1065,140 @@ impl eframe::App for KeybrApp {
                 });
         }
 
-        // 5. Precision Hardware Instrument Top Bar (hairline typographic tabs, zero bubbly buttons)
-        egui::Panel::top("top_nav_bar")
-            .exact_size(42.0)
+        // 5. Centered Precision Hardware Top Bar (46px, bottom hairline only, shared SHELL_MAX_W axis)
+        let nav_alpha_scale = 1.0 - 0.58 * self.focus_dim;
+        let nav_resp = egui::Panel::top("top_nav_bar")
+            .exact_size(46.0)
             .frame(
                 egui::Frame::new()
-                    .fill(with_alpha(palette.panel_bg_elevated, 244))
-                    .stroke(Stroke::new(1.0, palette.panel_border))
-                    .inner_margin(Margin::symmetric(16, 6)),
+                    .fill(with_alpha(palette.panel_bg_elevated, 242))
+                    .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    // Hardware status LED + precision wordmark
-                    let (led_r, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
-                    ui.painter().circle_filled(led_r.center(), 3.2, palette.accent_primary);
-                    ui.label(
-                        RichText::new("KEYBR // MK-IV")
-                            .monospace()
-                            .strong()
-                            .size(13.5)
-                            .color(palette.text_primary),
-                    );
-                    ui.add_space(10.0);
+                let panel_bottom = ui.max_rect().bottom();
+                centered_column(ui, SHELL_MAX_W, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        // Left zone: status LED + hardware wordmark
+                        let (led_r, _) =
+                            ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            led_r.center(),
+                            3.2,
+                            scale_alpha(palette.accent_primary, nav_alpha_scale),
+                        );
+                        ui.label(
+                            RichText::new("KEYBR // MK-IV")
+                                .monospace()
+                                .strong()
+                                .size(13.0)
+                                .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
+                        );
 
-                    for p in Page::ALL {
-                        let active = self.page == p;
-                        let txt = RichText::new(p.label().to_uppercase())
-                            .monospace()
-                            .size(11.0)
-                            .color(if active {
+                        // Center zone: balanced single-word navigation tabs
+                        let remaining = (ui.available_width() - 230.0).max(0.0);
+                        let est_tabs_w = 456.0;
+                        let center_pad = ((remaining - est_tabs_w) * 0.5).max(12.0);
+                        ui.add_space(center_pad);
+
+                        for p in Page::ALL {
+                            let active = self.page == p;
+                            let base_col = if active {
                                 palette.text_primary
                             } else {
                                 palette.text_muted
-                            });
-                        let resp = ui.add(egui::Label::new(txt).sense(egui::Sense::click()));
-                        if resp.hovered() && !active {
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(resp.rect.left(), resp.rect.bottom() + 4.0),
-                                    Pos2::new(resp.rect.right(), resp.rect.bottom() + 4.0),
-                                ],
-                                Stroke::new(1.0, with_alpha(palette.text_secondary, 120)),
-                            );
+                            };
+                            let txt = RichText::new(p.label().to_uppercase())
+                                .monospace()
+                                .size(11.0)
+                                .color(scale_alpha(base_col, nav_alpha_scale));
+                            let resp = ui.add(egui::Label::new(txt).sense(egui::Sense::click()));
+                            if resp.hovered() && !active {
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(resp.rect.left(), panel_bottom - 1.5),
+                                        Pos2::new(resp.rect.right(), panel_bottom - 1.5),
+                                    ],
+                                    Stroke::new(1.0, scale_alpha(palette.text_secondary, 0.5)),
+                                );
+                            }
+                            if active {
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(resp.rect.left(), panel_bottom - 2.0),
+                                        Pos2::new(resp.rect.right(), panel_bottom - 2.0),
+                                    ],
+                                    Stroke::new(
+                                        2.0,
+                                        scale_alpha(palette.accent_primary, nav_alpha_scale),
+                                    ),
+                                );
+                            }
+                            if resp.clicked() {
+                                self.page = p;
+                            }
                         }
-                        if active {
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(resp.rect.left(), resp.rect.bottom() + 4.0),
-                                    Pos2::new(resp.rect.right(), resp.rect.bottom() + 4.0),
-                                ],
-                                Stroke::new(2.0, palette.accent_primary),
-                            );
-                        }
-                        if resp.clicked() {
-                            self.page = p;
-                        }
-                    }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let fps = (1000.0 / self.last_frame_ms.max(0.1)).round();
-                        ui.label(
-                            RichText::new(format!(
-                                "CPU {:.0}us · {fps:.0} FPS",
-                                self.cpu_frame_us
-                            ))
-                            .monospace()
-                            .size(10.0)
-                            .color(palette.success),
-                        );
-                        if ui
-                            .button(
-                                RichText::new(self.profile.settings.theme.label().to_uppercase())
+                        // Right zone: Audio mute toggle, Theme toggle, quiet 2Hz perf tag
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(format!("{:.0}us", self.display_cpu_us))
                                     .monospace()
-                                    .size(10.0),
+                                    .size(10.5)
+                                    .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
                             )
-                            .clicked()
-                        {
-                            let all = ThemeId::ALL;
-                            let idx = all
-                                .iter()
-                                .position(|&t| t == self.profile.settings.theme)
-                                .unwrap_or(0);
-                            self.profile.settings.theme = all[(idx + 1) % all.len()];
-                        }
+                            .on_hover_text(format!(
+                                "CPU frame: {:.0} us · {:.0} FPS",
+                                self.display_cpu_us, self.display_fps
+                            ));
+                            if ui
+                                .button(
+                                    RichText::new(
+                                        self.profile.settings.theme.label().to_uppercase(),
+                                    )
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(scale_alpha(palette.text_secondary, nav_alpha_scale)),
+                                )
+                                .clicked()
+                            {
+                                let all = ThemeId::ALL;
+                                let idx = all
+                                    .iter()
+                                    .position(|&t| t == self.profile.settings.theme)
+                                    .unwrap_or(0);
+                                self.profile.settings.theme = all[(idx + 1) % all.len()];
+                            }
+                            let snd_on = self.profile.settings.cyber_fx.sound_enabled;
+                            if ui
+                                .button(
+                                    RichText::new(if snd_on { "SFX ON" } else { "MUTE" })
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(scale_alpha(
+                                            if snd_on {
+                                                palette.accent_secondary
+                                            } else {
+                                                palette.text_muted
+                                            },
+                                            nav_alpha_scale,
+                                        )),
+                                )
+                                .clicked()
+                            {
+                                self.profile.settings.cyber_fx.sound_enabled = !snd_on;
+                            }
+                        });
                     });
                 });
             });
+        // Paint crisp single bottom hairline across top nav panel
+        let nr = nav_resp.response.rect;
+        ui.painter().line_segment(
+            [Pos2::new(nr.left(), nr.bottom()), Pos2::new(nr.right(), nr.bottom())],
+            Stroke::new(1.0, palette.border_default()),
+        );
 
         if show_desktop_left_ad {
             egui::Panel::left("desktop_ad_left_160x600")
@@ -833,23 +1214,85 @@ impl eframe::App for KeybrApp {
                 });
         }
 
-        // 6. Central Page Content Area (transparent so GPU 3D Cyberpunk shader shines through!)
+        // 6. Central Page Content Area (transparent so GPU 3D studio backdrop shines through!)
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.inner_margin(Margin::same(14)))
-            .show(ui, |ui| match self.page {
-                Page::Practice => pages::practice::show(self, ui, palette),
-                Page::Profile => pages::profile::show(self, ui, palette),
-                Page::TypingTest => pages::typing_test::show(self, ui, palette),
-                Page::Layouts => pages::layouts::show(self, ui, palette),
-                Page::Multiplayer => pages::multiplayer::show(self, ui, palette),
-                Page::HighScores => pages::high_scores::show(self, ui, palette),
-                Page::Help => pages::help::show(self, ui, palette),
-                Page::Account => pages::account::show(self, ui, palette),
+            .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(16, 12)))
+            .show(ui, |ui| {
+                // Global centered unlock banner (visible across Practice, Test, Race; hidden while actively typing!)
+                if self.focus_dim < 0.35 {
+                    if let Some(banner) = self.unlock_banner.clone() {
+                        centered_column(ui, SHELL_MAX_W, |ui| {
+                            egui::Frame::new()
+                                .fill(with_alpha(palette.accent_primary, 24))
+                                .stroke(Stroke::new(1.0, palette.border_focus()))
+                                .corner_radius(4.0)
+                                .inner_margin(Margin::symmetric(14, 7))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(&banner.message)
+                                                .monospace()
+                                                .strong()
+                                                .size(11.5)
+                                                .color(palette.accent_primary),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .button(RichText::new("DISMISS").monospace().size(10.0))
+                                                    .clicked()
+                                                {
+                                                    self.unlock_banner = None;
+                                                }
+                                                for deck in &banner.decks {
+                                                    if ui
+                                                        .button(
+                                                            RichText::new(format!(
+                                                                "EQUIP {}",
+                                                                deck.label().to_uppercase()
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.0)
+                                                            .color(palette.accent_primary),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.profile.settings.cyber_fx.deck_model = *deck;
+                                                        self.unlock_banner = None;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
+
+                match self.page {
+                    Page::Practice => pages::practice::show(self, ui, palette),
+                    Page::Profile => pages::profile::show(self, ui, palette),
+                    Page::TypingTest => pages::typing_test::show(self, ui, palette),
+                    Page::Layouts => pages::layouts::show(self, ui, palette),
+                    Page::Multiplayer => pages::multiplayer::show(self, ui, palette),
+                    Page::HighScores => pages::high_scores::show(self, ui, palette),
+                    Page::Help => pages::help::show(self, ui, palette),
+                    Page::Account => pages::account::show(self, ui, palette),
+                }
             });
 
-        // Measure true CPU ui+layout+physics frame time in microseconds!
+        // Measure true CPU ui+layout+physics frame time in microseconds; quantize HUD display to ~2Hz!
         let cpu_us = frame_start.elapsed().as_secs_f32() * 1_000_000.0;
         self.cpu_frame_us = self.cpu_frame_us * 0.90 + cpu_us * 0.10;
+        self.perf_display_timer += dt;
+        if self.perf_display_timer >= 0.5 {
+            self.perf_display_timer = 0.0;
+            self.display_cpu_us = self.cpu_frame_us;
+            self.display_fps = (1000.0 / self.last_frame_ms.max(0.1)).round();
+        }
 
         // Continuous low-latency animation loop for GPU shader & 3D cyberdeck springs
         ui.ctx().request_repaint();

@@ -26,7 +26,7 @@
       slotEl.innerHTML =
         `<span class="ad-tag">AD SLOT · ${dims} (LOCAL PREVIEW)</span>` +
         `<span class="ad-slot-id">${escapeHtml(slotId)}</span>` +
-        `<span>Configure provider or toggle off in Account &amp; Ads</span>`;
+        `<span>Configure provider or toggle off in Account</span>`;
     } else {
       slotEl.innerHTML = "";
     }
@@ -36,7 +36,7 @@
     if (!slotEl) return;
     slotEl.innerHTML =
       `<span class="ad-tag">AD PROVIDER BLOCKED</span>` +
-      `<span>External ad script did not load. Toggle slots off in Account &amp; Ads if desired.</span>`;
+      `<span>External ad script did not load. Toggle slots off in Account if desired.</span>`;
   }
 
   function loadProviderScript(url, topEl, leftEl) {

@@ -1,11 +1,14 @@
-//! Profile & Analytics Dashboard:
-//! Summary telemetry, Speed/Accuracy Progress Chart, Per-Key Speed & Learning Rate Polynomial
-//! Regression Inspector, Confusion Matrix, Latency Histogram, Daily Calendar, and 3D Heatmap.
+//! Profile & Actionable Coaching Dashboard:
+//! - Centered `SHELL_MAX_W` scroll shell with borderless KPI telemetry bar
+//! - Actionable COACH BRIEF (top bottleneck keys, slowest motor-chunk bigrams, speed-vs-accuracy diagnosis,
+//!   blocking-keys unlock forecast, and 1-click "DRILL BOTTLENECKS" launching directly into Practice!)
+//! - Borderless Speed/Accuracy Chart, Per-Key Speed & Polynomial Regression Inspector
+//! - Equalized Latency Histogram + Goal-Aware Daily Calendar + Confusion Matrix + Unboxed 3D Confidence Heatmap
 
 use egui::RichText;
 use keybr_engine::lesson::{LearningRate, Target};
 use keybr_engine::result::{
-    SummaryStats, build_confusion_list, build_daily_buckets,
+    SummaryStats, build_confusion_list, build_daily_buckets_local, speed_cpm_to_time_ms,
 };
 
 use crate::app::KeybrApp;
@@ -13,106 +16,218 @@ use crate::charts::{
     paint_daily_calendar, paint_key_speed_bars, paint_latency_histogram, paint_learning_rate_chart,
     paint_progress_chart,
 };
-use crate::pages::practice::metric_pill;
-use crate::theme::CyberPalette;
+use crate::pages::practice::{telemetry_divider, telemetry_readout};
+use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let layout_results = app.profile.results_for_layout(app.profile.settings.lesson.layout);
     let summary = SummaryStats::from_results(&layout_results);
     let unit = app.profile.settings.speed_unit;
-    let target = Target::from_wpm(app.profile.settings.lesson.target_wpm);
+    let eff_target_wpm = app.effective_target_wpm();
+    let target = Target::from_wpm(eff_target_wpm);
+    let target_ms = speed_cpm_to_time_ms(eff_target_wpm * 5.0);
+    let habit = app.profile.habit_summary(app.now_unix_ms(), app.tz_offset_ms);
+    let mut launch_drill: Option<Vec<char>> = None;
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        // 1. Summary Telemetry Header
-        palette.hud_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+    centered_scroll_page(ui, SHELL_MAX_W, |ui| {
+        // 1. Summary Telemetry Header (borderless readouts matching Practice!)
+        card_frame(ui, palette.hud_frame(), |ui| {
+            ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "PROFILE TELEMETRY  ·  {}  ·  {}",
-                        app.profile.settings.player_name,
-                        app.profile.settings.lesson.layout.name()
+                        "PROFILE TELEMETRY · {} · {}",
+                        app.profile.settings.player_name.to_uppercase(),
+                        app.profile.settings.lesson.layout.name().to_uppercase()
                     ))
                     .monospace()
                     .strong()
-                    .size(15.0)
+                    .size(14.0)
                     .color(palette.accent_primary),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "WEEK: {}/7 ACTIVE · {} GOAL DAYS · {}d CADENCE",
+                            habit.days_active_last_7,
+                            habit.goal_days_last_7,
+                            habit.cadence_streak_days
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(palette.accent_secondary),
+                    );
+                });
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                metric_pill(
+                telemetry_readout(ui, "LESSONS", &format!("{}", summary.count), palette.accent_secondary, palette.text_muted);
+                telemetry_divider(ui, palette);
+                telemetry_readout(ui, "TOTAL TIME", &format_duration(summary.total_time_ms), palette.accent_primary, palette.text_muted);
+                telemetry_divider(ui, palette);
+                telemetry_readout(ui, &format!("TOP {}", unit.label()), &format!("{:.1}", unit.format(summary.speed_cpm.max)), palette.success, palette.text_muted);
+                telemetry_divider(ui, palette);
+                telemetry_readout(ui, &format!("AVG {}", unit.label()), &format!("{:.1}", unit.format(summary.speed_cpm.avg)), palette.text_primary, palette.text_muted);
+                telemetry_divider(ui, palette);
+                telemetry_readout(ui, "AVG ACC", &format!("{:.1}%", summary.accuracy.avg * 100.0), palette.success, palette.text_muted);
+                telemetry_divider(ui, palette);
+                telemetry_readout(
                     ui,
-                    "LESSONS",
-                    &format!("{}", summary.count),
-                    palette.accent_secondary,
-                    palette,
-                );
-                metric_pill(
-                    ui,
-                    "TOTAL TIME",
-                    &format_duration(summary.total_time_ms),
-                    palette.accent_primary,
-                    palette,
-                );
-                metric_pill(
-                    ui,
-                    &format!("TOP {}", unit.label()),
-                    &format!("{:.1}", unit.format(summary.speed_cpm.max)),
-                    palette.success,
-                    palette,
-                );
-                metric_pill(
-                    ui,
-                    &format!("AVG {}", unit.label()),
-                    &format!("{:.1}", unit.format(summary.speed_cpm.avg)),
-                    palette.accent_secondary,
-                    palette,
-                );
-                metric_pill(
-                    ui,
-                    "AVG ACC",
-                    &format!("{:.1}%", summary.accuracy.avg * 100.0),
-                    palette.success,
-                    palette,
-                );
-                metric_pill(
-                    ui,
-                    "MASTERED KEYS",
-                    &format!(
-                        "{}/{}",
-                        app.lesson_keys.mastered_count(),
-                        app.lesson_keys.keys.len()
-                    ),
+                    "MASTERED",
+                    &format!("{}/{}", app.lesson_keys.mastered_count(), app.lesson_keys.keys.len()),
                     palette.accent_tertiary,
-                    palette,
+                    palette.text_muted,
                 );
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // 2. Speed & Accuracy Timeline Chart
-        palette.hud_frame().show(ui, |ui| {
-            paint_progress_chart(
-                ui,
-                &layout_results,
-                app.profile.settings.lesson.target_wpm,
-                palette,
-                210.0,
-            );
+        // 2. Actionable COACH BRIEF Card (weakest keys, slowest bigrams, diagnosis, 1-click drill!)
+        let mut bottlenecks: Vec<_> = app
+            .lesson_keys
+            .included()
+            .into_iter()
+            .filter(|k| k.samples_count > 0)
+            .collect();
+        bottlenecks.sort_by(|a, b| {
+            let sa = a.confidence.unwrap_or(0.0) * a.recent_accuracy;
+            let sb = b.confidence.unwrap_or(0.0) * b.recent_accuracy;
+            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let top_weak_keys: Vec<char> = bottlenecks.iter().take(3).map(|k| k.letter.ch).collect();
+        let slow_bigrams = app.bigram_stats.slowest_bigrams(target_ms, 4);
+        let blocking_count = app
+            .lesson_keys
+            .included()
+            .into_iter()
+            .filter(|k| !k.is_ready(app.profile.settings.lesson.recover_keys))
+            .count();
+
+        let recent_10 = &layout_results[layout_results.len().saturating_sub(10)..];
+        let coach_diagnosis = if recent_10.is_empty() {
+            "Complete 2–3 Guided bursts so the engine can map your weakest keys and motor-chunk bigrams."
+        } else {
+            let avg_acc = recent_10.iter().map(|r| r.accuracy).sum::<f64>() / (recent_10.len() as f64);
+            if avg_acc < 0.93 {
+                "Over-speeding detected (recent acc < 93%). Slow down 10% to lock clean motor traces first."
+            } else if avg_acc >= 0.985 {
+                "Ultra-clean accuracy (>= 98.5%). Push tempo slightly on weak bigrams to stay in the growth zone."
+            } else {
+                "Optimal 94–98% precision band! Steady short bursts + 10s micro-rests maximize neural replay."
+            }
+        };
+
+        card_frame(ui, palette.hud_frame(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("COACH BRIEF · TARGETED MOTOR TRAINING")
+                        .monospace()
+                        .strong()
+                        .size(12.5)
+                        .color(palette.accent_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !top_weak_keys.is_empty()
+                        && ui
+                            .button(
+                                RichText::new("DRILL BOTTLENECKS")
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(palette.accent_primary),
+                            )
+                            .clicked()
+                    {
+                        launch_drill = Some(top_weak_keys.clone());
+                    }
+                    if !slow_bigrams.is_empty()
+                        && ui
+                            .button(
+                                RichText::new("DRILL SLOW BIGRAMS")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.accent_secondary),
+                            )
+                            .clicked()
+                    {
+                        let mut chars = Vec::new();
+                        for &(a, b, _, _) in slow_bigrams.iter().take(2) {
+                            if !chars.contains(&a) {
+                                chars.push(a);
+                            }
+                            if !chars.contains(&b) {
+                                chars.push(b);
+                            }
+                        }
+                        launch_drill = Some(chars);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new(coach_diagnosis).monospace().size(11.5).color(palette.text_primary));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                let weak_txt = if bottlenecks.is_empty() {
+                    "Bottleneck keys: —".to_string()
+                } else {
+                    let parts: Vec<String> = bottlenecks
+                        .iter()
+                        .take(3)
+                        .map(|k| {
+                            format!(
+                                "[{}] {:.0}wpm/{:.0}%",
+                                k.letter.ch.to_ascii_uppercase(),
+                                k.current_wpm().unwrap_or(0.0),
+                                k.recent_accuracy * 100.0
+                            )
+                        })
+                        .collect();
+                    format!("Bottleneck keys: {}", parts.join("  "))
+                };
+                ui.label(RichText::new(weak_txt).monospace().size(11.0).color(palette.warning));
+
+                let bg_txt = if slow_bigrams.is_empty() {
+                    "Slowest bigrams: —".to_string()
+                } else {
+                    let parts: Vec<String> = slow_bigrams
+                        .iter()
+                        .take(3)
+                        .map(|&(a, b, ms, _)| {
+                            format!("{}{} ({:.0}ms)", a.to_ascii_uppercase(), b.to_ascii_uppercase(), ms)
+                        })
+                        .collect();
+                    format!("Slowest bigrams: {}", parts.join("  "))
+                };
+                ui.label(RichText::new(bg_txt).monospace().size(11.0).color(palette.accent_tertiary));
+
+                ui.label(
+                    RichText::new(format!("Blocking next unlock: {blocking_count} key(s)"))
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.text_secondary),
+                );
+            });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // 3. Per-Key Speed Bar Chart + Click-to-Inspect Polynomial Learning Rate
-        palette.hud_frame().show(ui, |ui| {
+        // 3. Speed & Accuracy Timeline Chart (borderless inside Tier 1 Card)
+        card_frame(ui, palette.hud_frame(), |ui| {
+            paint_progress_chart(ui, &layout_results, eff_target_wpm, palette, 210.0);
+        });
+
+        ui.add_space(12.0);
+
+        // 4. Per-Key Speed Bars + Click-to-Inspect Polynomial Learning Rate
+        card_frame(ui, palette.hud_frame(), |ui| {
             if let Some(cp) = paint_key_speed_bars(
                 ui,
                 &app.lesson_keys,
-                app.profile.settings.lesson.target_wpm,
+                eff_target_wpm,
                 app.profile_selected_cp,
                 palette,
-                190.0,
+                185.0,
             ) {
                 app.profile_selected_cp = Some(cp);
             }
@@ -125,61 +240,74 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             if let Some(cp) = inspect_cp {
                 if let Some(ks) = app.key_stats.get(cp) {
                     let lr = LearningRate::compute(&ks.samples, target);
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
                     paint_learning_rate_chart(
                         ui,
                         ks.letter.ch,
                         lr.as_ref(),
-                        app.profile.settings.lesson.target_wpm,
+                        eff_target_wpm,
                         palette,
-                        160.0,
+                        155.0,
                     );
                 }
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // 4. Latency Histogram + Daily Activity Calendar + Confusion Matrix
+        // 5. Equalized Latency Histogram + Goal-Aware Daily Activity Calendar (`185px` matched height!)
         ui.columns(2, |cols| {
-            palette.hud_frame().show(&mut cols[0], |ui| {
-                paint_latency_histogram(ui, &layout_results, palette, 165.0);
+            card_frame(&mut cols[0], palette.hud_frame(), |ui| {
+                paint_latency_histogram(ui, &layout_results, palette, 185.0);
             });
 
-            palette.hud_frame().show(&mut cols[1], |ui| {
-                let buckets = build_daily_buckets(&app.profile.results);
-                paint_daily_calendar(ui, &buckets, app.now_unix_ms(), palette);
+            card_frame(&mut cols[1], palette.hud_frame(), |ui| {
+                let buckets = build_daily_buckets_local(&app.profile.results, app.tz_offset_ms);
+                paint_daily_calendar(
+                    ui,
+                    &buckets,
+                    app.profile.settings.lesson.daily_goal_minutes,
+                    app.now_unix_ms(),
+                    app.tz_offset_ms,
+                    palette,
+                    185.0,
+                );
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // 5. Confusion Matrix & 3D Keyboard Mastery Heatmap
+        // 6. Equalized Confusion Matrix + Unboxed 3D Keyboard Confidence Heatmap (FIXED: always shows heat!)
         ui.columns(2, |cols| {
-            palette.hud_frame().show(&mut cols[0], |ui| {
+            card_frame(&mut cols[0], palette.hud_frame(), |ui| {
+                ui.set_min_height(248.0);
                 ui.label(
                     RichText::new("TOP KEYSTROKE CONFUSIONS (EXPECTED -> TYPED)")
                         .monospace()
                         .size(11.5)
                         .color(palette.accent_tertiary),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let confusions = build_confusion_list(&layout_results);
                 if confusions.is_empty() {
                     ui.label(
                         RichText::new("No recorded typos yet on this layout.")
+                            .monospace()
+                            .size(11.5)
                             .color(palette.text_secondary),
                     );
                 } else {
                     egui::Grid::new("confusion_grid")
                         .striped(true)
-                        .min_col_width(68.0)
+                        .min_col_width(110.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new("EXPECTED").monospace().color(palette.text_muted));
-                            ui.label(RichText::new("TYPED").monospace().color(palette.text_muted));
-                            ui.label(RichText::new("COUNT").monospace().color(palette.text_muted));
+                            ui.label(RichText::new("EXPECTED").monospace().size(10.5).color(palette.text_muted));
+                            ui.label(RichText::new("TYPED").monospace().size(10.5).color(palette.text_muted));
+                            ui.label(RichText::new("COUNT").monospace().size(10.5).color(palette.text_muted));
                             ui.end_row();
-                            for &(exp, act, cnt) in confusions.iter().take(12) {
+                            for &(exp, act, cnt) in confusions.iter().take(10) {
                                 ui.label(RichText::new(display_glyph(exp)).monospace().color(palette.accent_primary));
                                 ui.label(RichText::new(display_glyph(act)).monospace().color(palette.danger));
                                 ui.label(RichText::new(format!("{cnt}")).monospace());
@@ -189,16 +317,20 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 }
             });
 
-            palette.hud_frame().show(&mut cols[1], |ui| {
+            // Unboxed floating 3D Confidence Heatmap (always turns `show_heatmap_on_deck = true`!)
+            cols[1].vertical(|ui| {
                 ui.label(
                     RichText::new("3D KEYBOARD CONFIDENCE HEATMAP")
                         .monospace()
                         .size(11.5)
                         .color(palette.accent_secondary),
                 );
+                let mut heat_fx = app.profile.settings.cyber_fx.clone();
+                heat_fx.show_heatmap_on_deck = true;
+                heat_fx.adaptive_scaffolding = false;
                 app.keyboard_3d.show(
                     ui,
-                    220.0,
+                    250.0,
                     &app.layout,
                     Some(&app.lesson_keys),
                     None,
@@ -206,11 +338,15 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     0,
                     0.25,
                     palette,
-                    &app.profile.settings.cyber_fx,
+                    &heat_fx,
                 );
             });
         });
     });
+
+    if let Some(chars) = launch_drill {
+        app.launch_targeted_drill(chars);
+    }
 }
 
 fn display_glyph(ch: char) -> String {

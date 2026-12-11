@@ -1,4 +1,4 @@
-//! Interactive Touch-Typing Help & Adaptive Algorithm Guide synced with the 3D Cyberdeck.
+//! Interactive Touch-Typing Help & Neuroscience Motor-Learning Guide synced with the 3D Cyberdeck.
 
 use std::collections::HashMap;
 
@@ -7,7 +7,7 @@ use keybr_engine::keyboard::Finger;
 
 use crate::app::KeybrApp;
 use crate::keyboard_3d::finger_color;
-use crate::theme::CyberPalette;
+use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let mut highlight_map: HashMap<usize, f64> = HashMap::new();
@@ -19,19 +19,26 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         }
     }
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        palette.hud_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("TOUCH-TYPING FINGER ZONES  ·  CLICK A FINGER TO HIGHLIGHT ON 3D DECK")
-                    .monospace()
-                    .strong()
-                    .size(14.5)
-                    .color(palette.accent_primary),
-            );
-            ui.add_space(6.0);
+    centered_scroll_page(ui, SHELL_MAX_W, |ui| {
+        // 1. Centered Finger-Zone Picker Card
+        card_frame(ui, palette.hud_frame(), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("TOUCH-TYPING FINGER ZONES · SELECT A FINGER TO HIGHLIGHT ON 3D DECK")
+                        .monospace()
+                        .strong()
+                        .size(13.0)
+                        .color(palette.accent_primary),
+                );
+            });
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if ui
-                    .selectable_label(app.help_highlight_finger.is_none(), "All Keys")
+                    .selectable_label(
+                        app.help_highlight_finger.is_none(),
+                        RichText::new("ALL KEYS").monospace().size(11.0),
+                    )
                     .clicked()
                 {
                     app.help_highlight_finger = None;
@@ -52,7 +59,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     if ui
                         .selectable_label(
                             app.help_highlight_finger == Some(f),
-                            RichText::new(f.label()).monospace().color(col),
+                            RichText::new(f.label()).monospace().size(11.0).color(col),
                         )
                         .clicked()
                     {
@@ -60,57 +67,75 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     }
                 }
             });
-
-            app.keyboard_3d.show(
-                ui,
-                260.0,
-                &app.layout,
-                None,
-                if highlight_map.is_empty() {
-                    None
-                } else {
-                    Some(&highlight_map)
-                },
-                None,
-                0,
-                0.2,
-                palette,
-                &app.profile.settings.cyber_fx,
-            );
         });
 
         ui.add_space(10.0);
 
+        // 2. Unboxed Centered Floating 3D Keyboard Stage
+        app.keyboard_3d.show(
+            ui,
+            280.0,
+            &app.layout,
+            None,
+            if highlight_map.is_empty() {
+                None
+            } else {
+                Some(&highlight_map)
+            },
+            None,
+            0,
+            0.20,
+            palette,
+            &app.profile.settings.cyber_fx,
+        );
+
+        ui.add_space(12.0);
+
+        // 3. Equalized 2-Column Motor-Learning & Shortcuts Guide
         ui.columns(2, |cols| {
-            palette.hud_frame().show(&mut cols[0], |ui| {
+            card_frame(&mut cols[0], palette.hud_frame(), |ui| {
+                ui.set_min_height(240.0);
                 ui.label(
-                    RichText::new("HOW THE ADAPTIVE ENGINE WORKS")
+                    RichText::new("HOW THE NEUROSCIENCE ENGINE WORKS")
                         .monospace()
                         .strong()
-                        .size(13.0)
+                        .size(12.5)
                         .color(palette.accent_secondary),
                 );
-                ui.add_space(6.0);
-                ui.label("1. Every keystroke measures inter-key latency (ms) and applies an Exponential Moving Average (alpha = 0.1) per letter.");
-                ui.label("2. Confidence = (target_ms / filtered_ms) = (actual_WPM / target_WPM). Reach 100% confidence on all active keys to automatically unlock the next letter in language frequency order.");
-                ui.label("3. Guided mode runs an order-3 Phonetic Markov Chain restricted exclusively to your unlocked alphabet while biasing prefixes toward your weakest focus letter.");
-                ui.label("4. Polynomial regression (degrees 1–3) fits your latest contiguous session to compute learning rate (WPM/lesson) and forecast remaining lessons to target.");
+                ui.add_space(8.0);
+                for item in [
+                    "1. True English Frequency Order: Begins with the 6 highest-impact English letters and unlocks the next letter only once active keys hit target WPM cleanly (>=92-94% accuracy).",
+                    "2. Outlier-Proof Fast-Start EMA: Distraction pauses are winsorized and initial key hunts adapt quickly so one slow burst never stalls your progress.",
+                    "3. Bigram Chunking & Interleaving: Tracks your slowest 2-key transitions and mixes 60% acquisition, 25% spaced review, 15% flow anchors, plus immediate missed-word re-encoding.",
+                    "4. Rapid Micro-Consolidation: Short ~25-30s bursts paired with optional 10s wakeful rest intervals leverage rapid frontoparietal neural replay (press Space/Enter to skip anytime).",
+                    "5. Anti-Crutch Scaffolding: Target reticles and optional Mastery Blank Caps fade automatically as key confidence climbs, training true blind proprioception.",
+                ] {
+                    ui.label(RichText::new(item).size(12.0).color(palette.text_primary));
+                    ui.add_space(5.0);
+                }
             });
 
-            palette.hud_frame().show(&mut cols[1], |ui| {
+            card_frame(&mut cols[1], palette.hud_frame(), |ui| {
+                ui.set_min_height(240.0);
                 ui.label(
-                    RichText::new("ZERO-LATENCY SHORTCUTS & 3D CONTROLS")
+                    RichText::new("ZERO-LATENCY SHORTCUTS & CONTROLS")
                         .monospace()
                         .strong()
-                        .size(13.0)
+                        .size(12.5)
                         .color(palette.accent_secondary),
                 );
-                ui.add_space(6.0);
-                ui.label("• Tab — Instantly generate a new lesson / restart Typing Test / restart Cyber-Race.");
-                ui.label("• Backspace / Ctrl+Backspace — Clear typo buffer or rewind current word.");
-                ui.label("• Drag on 3D Cyberdeck — Orbit camera yaw & pitch freely in real time.");
-                ui.label("• Double-click 3D Cyberdeck — Snap camera back to Cyberdeck Iso angle.");
-                ui.label("• 100% Local & Private — All progress stays in local storage (XDG app dir on Desktop, localStorage on Web). Export JSON or compact binary .kbr anytime in Account.");
+                ui.add_space(8.0);
+                for item in [
+                    "• Tab — Instantly generate a fresh burst / restart Typing Test / start a new Cyber-Race.",
+                    "• Space / Enter (after burst) — Skip the 10s micro-consolidation pause once the 1.5s bleed guard clears.",
+                    "• Backspace / Ctrl+Backspace — Clear mistyped ghost chip or cleanly rewind the current word.",
+                    "• Drag / Double-Click 3D Deck — Orbit yaw & pitch freely; double-click resets to Cyberdeck Iso.",
+                    "• DECK & Color Studio — Hot-swap 8 unlockable split/ergo keyboards and live-paint every keycap zone & LED.",
+                    "• 100% Local & Private — All progress stays locally on your device. Export JSON or compact .kbr binary anytime in Account.",
+                ] {
+                    ui.label(RichText::new(item).size(12.0).color(palette.text_primary));
+                    ui.add_space(5.0);
+                }
             });
         });
     });

@@ -104,72 +104,55 @@ void main() {
         c_sec = vec3(0.96, 0.77, 0.36);
     }
 
-    // 1. Physical studio cyclorama gradient + subtle overhead softbox pool behind 3D deck
-    vec2 p_deck = (uv - vec2(0.5, 0.26)) * vec2(aspect, 1.0);
-    float deck_pool = exp(-dot(p_deck, p_deck) * 2.4);
-    vec2 p_top = (uv - vec2(0.5, 0.86)) * vec2(aspect * 0.7, 1.0);
-    float top_pool = exp(-dot(p_top, p_top) * 3.8);
+    // 1. Quiet continuous physical studio cyclorama + overhead radial softbox behind 3D deck
+    vec2 p_deck = (uv - vec2(0.5, 0.27)) * vec2(aspect, 1.0);
+    float deck_dist = length(p_deck);
+    float deck_pool = exp(-dot(p_deck, p_deck) * 2.2);
+    vec2 p_top = (uv - vec2(0.5, 0.84)) * vec2(aspect * 0.65, 1.0);
+    float top_pool = exp(-dot(p_top, p_top) * 3.6);
 
     vec3 col = c_base;
     if (light_mode > 0.5) {
-        col += vec3(0.045) * deck_pool - vec3(0.025) * (1.0 - uv.y);
+        col += vec3(0.038) * deck_pool - vec3(0.022) * (1.0 - uv.y);
+        col += c_pri * deck_pool * (0.015 * pulse + 0.012 * energy) * fx;
     } else {
-        col += mix(c_sec, c_pri, 0.30 + 0.45 * energy) * deck_pool * (0.095 + 0.06 * energy + 0.045 * pulse) * fx;
-        col += c_sec * top_pool * 0.04 * fx;
+        col += mix(c_sec, c_pri, 0.25 + 0.45 * energy) * deck_pool * (0.075 + 0.045 * energy + 0.032 * pulse) * fx;
+        col += c_sec * top_pool * 0.028 * fx;
     }
 
-    // 2. Precision CAD / Aerospace Perspective Floor Plane in lower 48% (ultra-fine hairline)
-    float horizon = 0.46;
-    if (uv.y < horizon && fx > 0.02) {
-        float depth = max(horizon - uv.y, 0.008);
-        float z = 0.72 / depth;
+    // 2. Ultra-quiet recessed perspective floor plane BELOW the 3D deck (no center split-gap line!)
+    float horizon = 0.28;
+    if (uv.y < horizon && fx > 0.04) {
+        float depth = max(horizon - uv.y, 0.012);
+        float z = 0.68 / depth;
         float x = (uv.x - 0.5) * aspect * z;
-        float gz = z - u_time * (0.35 + 2.2 * energy);
+        float gz = z - u_time * (0.18 + 0.85 * energy);
 
-        vec2 cell = abs(fract(vec2(x * 0.5, gz * 0.5)) - 0.5);
-        float fw = max(0.008, 0.0055 * z);
+        // Shift x by +0.5 so grid lines straddle screen center cleanly instead of slicing split keyboards
+        vec2 cell = abs(fract(vec2(x * 0.5 + 0.5, gz * 0.5)) - 0.5);
+        float fw = max(0.007, 0.0045 * z);
         float grid = max(smoothstep(0.5 - fw, 0.5, cell.x), smoothstep(0.5 - fw, 0.5, cell.y));
-        float fade = exp(-z * 0.17) * smoothstep(0.0, 0.05, depth);
+        // Attenuate radially right behind the 3D deck center so hardware floats on a clean studio stage
+        float center_clear = smoothstep(0.14, 0.52, deck_dist);
+        float fade = exp(-z * 0.20) * smoothstep(0.0, 0.06, depth) * center_clear;
 
-        // Subtle radar sweep ring expanding gently with typing cadence
-        float ring_r = fract(u_time * 0.28) * 10.0;
-        float sweep = exp(-abs(z - ring_r) * 1.1) * (0.18 + 0.55 * pulse + 0.35 * energy);
-
-        vec3 line_col = mix(c_sec, c_pri, clamp(sweep, 0.0, 1.0));
+        vec3 line_col = mix(c_sec, c_pri, 0.35 * energy);
         if (light_mode > 0.5) {
-            col -= vec3(0.055) * grid * fade * fx;
+            col -= vec3(0.035) * grid * fade * fx;
         } else {
-            col += line_col * grid * fade * (0.18 + 0.28 * sweep) * fx;
+            col += line_col * grid * fade * (0.085 + 0.05 * pulse) * fx;
         }
     }
 
-    // 3. Hairline precision optical dot matrix in upper telemetry field (subtle industrial texture)
-    if (uv.y >= horizon && fx > 0.05) {
-        vec2 px = uv * u_resolution;
-        vec2 m = abs(mod(px, 32.0) - 16.0);
-        float dot_mask = step(max(m.x, m.y), 0.75);
-        if (light_mode > 0.5) {
-            col -= vec3(0.03) * dot_mask * fx;
-        } else {
-            col += vec3(0.11, 0.14, 0.19) * dot_mask * 0.45 * fx;
-        }
-    }
-
-    // 4. Razor-sharp subtle horizon instrument datum line
-    float h_line = exp(-abs(uv.y - horizon) * 380.0);
-    if (light_mode < 0.5) {
-        col += mix(c_sec, c_pri, 0.35 + 0.4 * pulse) * h_line * (0.18 + 0.25 * pulse) * fx;
-    }
-
-    // 5. Controlled peripheral tactical crimson alert glow on typo (zero text shake)
+    // 3. Soft peripheral crimson alert wash on error (calm, never harsh)
     if (err > 0.01) {
         float edge = dot((uv - 0.5) * 1.35, (uv - 0.5) * 1.35);
-        col += vec3(0.45, 0.02, 0.06) * err * clamp(edge, 0.0, 1.0) * fx;
+        col += vec3(0.18, 0.015, 0.035) * err * clamp(edge, 0.0, 1.0) * fx;
     }
 
     // Clean subtle edge vignette
-    float vig = 1.0 - dot((uv - 0.5) * 0.95, (uv - 0.5) * 0.95) * 0.42;
-    col *= mix(1.0, clamp(vig, 0.65, 1.0), 1.0 - light_mode * 0.8);
+    float vig = 1.0 - dot((uv - 0.5) * 0.92, (uv - 0.5) * 0.92) * 0.38;
+    col *= mix(1.0, clamp(vig, 0.68, 1.0), 1.0 - light_mode * 0.8);
 
     frag_color = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

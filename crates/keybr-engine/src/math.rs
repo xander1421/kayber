@@ -42,6 +42,19 @@ impl EmaFilter {
         }
         self.value
     }
+
+    /// Fast-start adaptive EMA: uses higher initial gain `2 / (count + 1)` floored at `self.alpha`
+    /// so a slow first-lesson key hunt does not anchor the learner for 30+ lessons.
+    pub fn push_adaptive(&mut self, sample: f64) -> f64 {
+        self.count += 1;
+        if self.count == 1 {
+            self.value = sample;
+        } else {
+            let eff_alpha = (2.0 / ((self.count + 1) as f64)).max(self.alpha).min(0.65);
+            self.value = eff_alpha * sample + (1.0 - eff_alpha) * self.value;
+        }
+        self.value
+    }
 }
 
 /// Real-valued polynomial `c[0] + c[1]*x + c[2]*x^2 + ...`.

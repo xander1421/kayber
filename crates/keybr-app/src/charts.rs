@@ -15,29 +15,27 @@ pub fn paint_progress_chart(
     palette: CyberPalette,
     height: f32,
 ) {
-    let (rect, _) = ui.allocate_exact_size(
+    let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(260.0), height),
         Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, with_alpha(palette.bg_void, 175));
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, palette.panel_border), egui::StrokeKind::Inside);
 
     if results.is_empty() {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             "Complete lessons in Practice or Typing Test to plot speed & accuracy telemetry.",
-            FontId::proportional(13.0),
+            FontId::monospace(12.0),
             palette.text_secondary,
         );
         return;
     }
 
-    let pad_l = 44.0;
-    let pad_r = 16.0;
-    let pad_t = 18.0;
-    let pad_b = 26.0;
+    let pad_l = 40.0;
+    let pad_r = 38.0;
+    let pad_t = 22.0;
+    let pad_b = 20.0;
     let plot = Rect::from_min_max(
         Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
         Pos2::new(rect.right() - pad_r, rect.bottom() - pad_b),
@@ -50,14 +48,14 @@ pub fn paint_progress_chart(
         * 1.15;
     let n = results.len();
 
-    // Horizontal grid lines
+    // Horizontal grid lines (subtle semantic border + dual left WPM / right Accuracy % axis)
     for i in 0..=4 {
         let frac = (i as f32) / 4.0;
         let y = plot.bottom() - frac * plot.height();
         let val = max_wpm * (frac as f64);
         painter.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(0.8, with_alpha(palette.panel_border, 70)),
+            Stroke::new(0.8, palette.border_subtle()),
         );
         painter.text(
             Pos2::new(plot.left() - 6.0, y),
@@ -65,6 +63,13 @@ pub fn paint_progress_chart(
             format!("{val:.0}"),
             FontId::monospace(10.0),
             palette.text_muted,
+        );
+        painter.text(
+            Pos2::new(plot.right() + 6.0, y),
+            Align2::LEFT_CENTER,
+            format!("{}%", (frac * 100.0).round() as i32),
+            FontId::monospace(10.0),
+            with_alpha(palette.success, 145),
         );
     }
 
@@ -130,14 +135,54 @@ pub fn paint_progress_chart(
         painter.add(Shape::line(ema_pts, Stroke::new(2.2, palette.accent_secondary)));
     }
 
-    // Legend top-left
+    // Color-coded legend top-left
     painter.text(
-        Pos2::new(plot.left() + 6.0, rect.top() + 5.0),
+        Pos2::new(plot.left(), rect.top() + 3.0),
         Align2::LEFT_TOP,
-        "■ WPM (EMA)   ■ ACCURACY %   — TARGET",
-        FontId::monospace(10.0),
-        palette.text_secondary,
+        "● WPM (EMA)",
+        FontId::monospace(10.5),
+        palette.accent_secondary,
     );
+    painter.text(
+        Pos2::new(plot.left() + 92.0, rect.top() + 3.0),
+        Align2::LEFT_TOP,
+        "● ACCURACY %",
+        FontId::monospace(10.5),
+        palette.success,
+    );
+    painter.text(
+        Pos2::new(plot.left() + 194.0, rect.top() + 3.0),
+        Align2::LEFT_TOP,
+        "— TARGET",
+        FontId::monospace(10.5),
+        palette.accent_primary,
+    );
+
+    // Interactive hover readout on nearest lesson point
+    if let Some(hp) = response.hover_pos() {
+        if plot.contains(hp) && n > 0 {
+            let frac = ((hp.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            let idx = ((frac * ((n - 1) as f32)).round() as usize).min(n - 1);
+            let r = &results[idx];
+            let px = raw_pts[idx].x;
+            painter.line_segment(
+                [Pos2::new(px, plot.top()), Pos2::new(px, plot.bottom())],
+                Stroke::new(1.0, with_alpha(palette.text_muted, 110)),
+            );
+            painter.text(
+                Pos2::new(plot.right(), rect.top() + 3.0),
+                Align2::RIGHT_TOP,
+                format!(
+                    "#{} · {:.1} WPM · {:.1}% ACC",
+                    idx + 1,
+                    r.wpm(),
+                    r.accuracy * 100.0
+                ),
+                FontId::monospace(10.5),
+                palette.text_primary,
+            );
+        }
+    }
 }
 
 /// Per-key speed & confidence bar chart across the alphabet.
@@ -154,8 +199,6 @@ pub fn paint_key_speed_bars(
         Sense::click(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, with_alpha(palette.bg_void, 175));
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, palette.panel_border), egui::StrokeKind::Inside);
 
     let keys = &lesson_keys.keys;
     if keys.is_empty() {
@@ -263,8 +306,6 @@ pub fn paint_learning_rate_chart(
         Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, with_alpha(palette.bg_void, 175));
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, palette.panel_border), egui::StrokeKind::Inside);
 
     let Some(lr) = lr else {
         painter.text(
@@ -274,7 +315,7 @@ pub fn paint_learning_rate_chart(
                 "Key '{}' needs at least 3 lesson samples to fit polynomial learning curve.",
                 ch.to_ascii_uppercase()
             ),
-            FontId::proportional(12.5),
+            FontId::monospace(12.0),
             palette.text_secondary,
         );
         return;
@@ -364,8 +405,6 @@ pub fn paint_latency_histogram(
         Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, with_alpha(palette.bg_void, 175));
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, palette.panel_border), egui::StrokeKind::Inside);
 
     const BUCKETS: usize = 16; // 40ms..520ms (30ms each)
     let mut counts = [0u32; BUCKETS];
@@ -384,7 +423,7 @@ pub fn paint_latency_histogram(
             rect.center(),
             Align2::CENTER_CENTER,
             "No latency distribution recorded yet.",
-            FontId::proportional(12.5),
+            FontId::monospace(12.0),
             palette.text_secondary,
         );
         return;
@@ -430,61 +469,103 @@ pub fn paint_latency_histogram(
     );
 }
 
-/// Compact 12-week daily practice activity calendar heatmap.
+/// Goal-aware 14-week daily practice activity calendar filling its column cleanly with hover readout.
 pub fn paint_daily_calendar(
     ui: &mut egui::Ui,
     buckets: &[DailyBucket],
+    daily_goal_minutes: u32,
     now_unix_ms: i64,
+    tz_offset_ms: i64,
     palette: CyberPalette,
+    height: f32,
 ) {
     let weeks = 14usize;
-    let cell = 13.0;
-    let gap = 3.0;
-    let total_w = (weeks as f32) * (cell + gap) + 12.0;
-    let total_h = 7.0 * (cell + gap) + 26.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    let avail_w = ui.available_width().max(240.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.text(
-        Pos2::new(rect.left() + 4.0, rect.top() + 2.0),
-        Align2::LEFT_TOP,
-        "DAILY PRACTICE ACTIVITY (98 DAYS)",
-        FontId::monospace(10.0),
-        palette.text_secondary,
-    );
+    let gap = 3.0;
+    let max_cell_w = ((avail_w - 8.0) / (weeks as f32) - gap).floor();
+    let max_cell_h = (((height - 28.0) / 7.0) - gap).floor();
+    let cell = max_cell_w.min(max_cell_h).clamp(11.0, 20.0);
+    let grid_w = (weeks as f32) * (cell + gap) - gap;
+    let grid_h = 7.0 * (cell + gap) - gap;
+    let origin_x = rect.center().x - grid_w * 0.5;
+    let origin_y = rect.top() + 22.0 + ((height - 24.0 - grid_h) * 0.5).max(0.0);
 
-    let today = now_unix_ms.div_euclid(86_400_000);
+    let today = (now_unix_ms + tz_offset_ms).div_euclid(86_400_000);
     let start_day = today - ((weeks * 7 - 1) as i64);
+    let goal_ms = (daily_goal_minutes.max(1) as u64) * 60_000;
+    let hover = response.hover_pos();
+    let mut hover_note: Option<String> = None;
 
     for w in 0..weeks {
         for d in 0..7 {
             let day = start_day + ((w * 7 + d) as i64);
-            let lessons = buckets
-                .iter()
-                .find(|b| b.day_index == day)
-                .map(|b| b.lessons)
-                .unwrap_or(0);
-            let col = match lessons {
-                0 => with_alpha(palette.key_locked, 180),
-                1..=3 => with_alpha(palette.accent_secondary, 115),
-                4..=9 => with_alpha(palette.accent_secondary, 195),
-                _ => palette.success,
+            let bucket = buckets.iter().find(|b| b.day_index == day);
+            let time_ms = bucket.map(|b| b.total_time_ms).unwrap_or(0);
+            let ratio = (time_ms as f64) / (goal_ms as f64);
+            let col = if time_ms == 0 {
+                with_alpha(palette.key_locked, 185)
+            } else if ratio < 0.5 {
+                with_alpha(palette.accent_secondary, 110)
+            } else if ratio < 1.0 {
+                with_alpha(palette.accent_secondary, 195)
+            } else {
+                palette.success
             };
             let pos = Pos2::new(
-                rect.left() + 4.0 + (w as f32) * (cell + gap),
-                rect.top() + 20.0 + (d as f32) * (cell + gap),
+                origin_x + (w as f32) * (cell + gap),
+                origin_y + (d as f32) * (cell + gap),
             );
             let r = Rect::from_min_size(pos, Vec2::splat(cell));
-            painter.rect_filled(r, 2.5, col);
+            painter.rect_filled(r, 3.0, col);
             if day == today {
                 painter.rect_stroke(
                     r,
-                    2.5,
+                    3.0,
                     Stroke::new(1.2, palette.accent_primary),
                     egui::StrokeKind::Outside,
                 );
             }
+            if let Some(hp) = hover {
+                if r.contains(hp) {
+                    let days_ago = today - day;
+                    let when = if days_ago == 0 {
+                        "TODAY".to_string()
+                    } else {
+                        format!("-{days_ago}d")
+                    };
+                    if let Some(b) = bucket {
+                        hover_note = Some(format!(
+                            "{when}: {}m ({} lessons · {:.0} WPM)",
+                            (b.total_time_ms / 60_000).max(1),
+                            b.lessons,
+                            b.avg_wpm
+                        ));
+                    } else {
+                        hover_note = Some(format!("{when}: rest day"));
+                    }
+                }
+            }
         }
+    }
+
+    painter.text(
+        Pos2::new(origin_x, rect.top() + 2.0),
+        Align2::LEFT_TOP,
+        "DAILY GOAL HEATMAP (98 DAYS)",
+        FontId::monospace(10.5),
+        palette.text_secondary,
+    );
+    if let Some(note) = hover_note {
+        painter.text(
+            Pos2::new(origin_x + grid_w, rect.top() + 2.0),
+            Align2::RIGHT_TOP,
+            note,
+            FontId::monospace(10.5),
+            palette.accent_primary,
+        );
     }
 }
 
@@ -513,13 +594,13 @@ pub fn paint_neon_bar(
         let bar_w = (ui.available_width() - 78.0).max(60.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 12.0), Sense::hover());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 3.0, with_alpha(palette.key_locked, 200));
+        p.rect_filled(rect, 4.0, with_alpha(palette.key_locked, 200));
         let fill_rect = Rect::from_min_size(
             rect.min,
             Vec2::new(rect.width() * fraction.clamp(0.0, 1.0), rect.height()),
         );
-        p.rect_filled(fill_rect, 3.0, color);
-        p.rect_stroke(rect, 3.0, Stroke::new(0.8, palette.panel_border), egui::StrokeKind::Inside);
+        p.rect_filled(fill_rect, 4.0, color);
+        p.rect_stroke(rect, 4.0, Stroke::new(0.8, palette.border_subtle()), egui::StrokeKind::Inside);
 
         ui.label(
             egui::RichText::new(value_text)

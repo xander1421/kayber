@@ -91,22 +91,25 @@ impl CameraPreset {
 pub struct LessonSettings {
     pub layout: LayoutId,
     pub lesson_type: LessonType,
-    /// Target speed in WPM (`default = 35.0`, matching keybr.com).
+    /// Target speed in WPM (`default = 35.0`, or auto-calibrated when `auto_target = true`).
     pub target_wpm: f64,
+    /// Auto-calibrate target WPM to ~110% of current median unlocked speed (optimal flow tension).
+    #[serde(default = "default_true")]
+    pub auto_target: bool,
     /// Additional unlocked keys fraction in `[0.0, 1.0]`.
     pub alphabet_size: f64,
     /// Require keys to stay above target speed before unlocking next key.
     pub recover_keys: bool,
     /// Weight letter unlock order by home-row proximity on active layout.
     pub keyboard_order: bool,
-    /// Prefer dictionary words over phonetic pseudo-words in Guided mode.
+    /// Prefer real English words over phonetic pseudo-words in Guided mode (stronger motor chunk transfer).
     pub natural_words: bool,
-    /// Lesson length factor in `[0.0, 2.0]` (`100 + factor * 100` chars).
+    /// Lesson length factor in `[0.0, 2.0]` (calibrates ~20-55s WPM-scaled acquisition bursts).
     pub length_factor: f64,
     pub repeat_words: usize,
     pub capitals_ratio: f64,
     pub punctuation_ratio: f64,
-    /// Daily practice goal in minutes.
+    /// Daily practice goal in minutes (default 15m: optimal daily motor-consolidation dose).
     pub daily_goal_minutes: u32,
     pub wordlist_size: usize,
     pub book_index: usize,
@@ -117,21 +120,26 @@ pub struct LessonSettings {
     pub custom_repeat: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for LessonSettings {
     fn default() -> Self {
         Self {
             layout: LayoutId::QwertyUs,
             lesson_type: LessonType::Guided,
             target_wpm: 35.0,
+            auto_target: true,
             alphabet_size: 0.0,
             recover_keys: true,
             keyboard_order: false,
-            natural_words: false,
+            natural_words: true,
             length_factor: 0.5,
             repeat_words: 1,
             capitals_ratio: 0.0,
             punctuation_ratio: 0.0,
-            daily_goal_minutes: 30,
+            daily_goal_minutes: 15,
             wordlist_size: 400,
             book_index: 0,
             code_language: CodeLanguage::Rust,
@@ -225,22 +233,44 @@ impl DeckModelId {
     pub const fn unlock_requirement_text(self) -> &'static str {
         match self {
             Self::TotemSplit38 | Self::Corne42 | Self::Slab60 => "Starter Deck (Unlocked)",
-            Self::Sweep34 => "Unlock: 2 lessons or 35+ WPM",
-            Self::Ortho48 => "Unlock: 4 lessons or 45+ WPM",
-            Self::Sofle58 => "Unlock: 6 lessons or 55+ WPM",
-            Self::AliceErgo => "Unlock: 10 lessons or 65+ WPM",
-            Self::Dactyl2077 => "Unlock: 15 lessons or 80+ WPM",
+            Self::Sweep34 => "4 clean lessons (>=94%) or 40+ WPM x2",
+            Self::Ortho48 => "10 clean lessons, 52+ WPM x4, or 9 keys",
+            Self::Sofle58 => "20 clean lessons, 60+ WPM (2d), or 13 keys",
+            Self::AliceErgo => "35 clean lessons, 70+ WPM (4d), or 18 keys",
+            Self::Dactyl2077 => "60 clean lessons, 82+ WPM (7d), or 24 keys",
         }
     }
 
-    pub fn meets_milestone(self, lessons: usize, best_wpm: f64, unlocked_keys: usize) -> bool {
+    pub fn meets_milestone(
+        self,
+        clean_lessons: usize,
+        best_clean_wpm: f64,
+        unlocked_keys: usize,
+        active_days: usize,
+    ) -> bool {
         match self {
             Self::TotemSplit38 | Self::Corne42 | Self::Slab60 => true,
-            Self::Sweep34 => lessons >= 2 || best_wpm >= 35.0,
-            Self::Ortho48 => lessons >= 4 || best_wpm >= 45.0,
-            Self::Sofle58 => lessons >= 6 || best_wpm >= 55.0 || unlocked_keys >= 9,
-            Self::AliceErgo => lessons >= 10 || best_wpm >= 65.0 || unlocked_keys >= 13,
-            Self::Dactyl2077 => lessons >= 15 || best_wpm >= 80.0 || unlocked_keys >= 17,
+            Self::Sweep34 => clean_lessons >= 4 || (clean_lessons >= 2 && best_clean_wpm >= 40.0),
+            Self::Ortho48 => {
+                clean_lessons >= 10
+                    || (clean_lessons >= 4 && best_clean_wpm >= 52.0)
+                    || unlocked_keys >= 9
+            }
+            Self::Sofle58 => {
+                clean_lessons >= 20
+                    || (active_days >= 2 && best_clean_wpm >= 60.0)
+                    || unlocked_keys >= 13
+            }
+            Self::AliceErgo => {
+                clean_lessons >= 35
+                    || (active_days >= 4 && best_clean_wpm >= 70.0)
+                    || unlocked_keys >= 18
+            }
+            Self::Dactyl2077 => {
+                clean_lessons >= 60
+                    || (active_days >= 7 && best_clean_wpm >= 82.0)
+                    || unlocked_keys >= 24
+            }
         }
     }
 }
@@ -381,6 +411,18 @@ pub struct CyberFxSettings {
     pub deck_model: DeckModelId,
     #[serde(default)]
     pub deck_colors: DeckColors,
+    /// Calmly dim peripheral chrome & freeze flickering metrics while actively typing.
+    #[serde(default = "default_true")]
+    pub flight_focus: bool,
+    /// Show optional 10s wakeful micro-consolidation rest ring after lessons (instant Space/Enter skip).
+    #[serde(default = "default_true")]
+    pub post_lesson_rest: bool,
+    /// Fade target reticle/glow as key confidence climbs (anti-crutch proprioceptive training).
+    #[serde(default = "default_true")]
+    pub adaptive_scaffolding: bool,
+    /// Fade legends on mastered keys into stealth blank caps (snaps back on error).
+    #[serde(default)]
+    pub mastery_blank_caps: bool,
 }
 
 fn default_deck_model() -> DeckModelId {
@@ -391,17 +433,21 @@ impl Default for CyberFxSettings {
     fn default() -> Self {
         Self {
             gpu_shader_bg: true,
-            fx_intensity: 0.85,
-            particles: true,
-            shockwaves: true,
-            camera_recoil: true,
-            error_glitch: true,
+            fx_intensity: 0.72,
+            particles: false,
+            shockwaves: false,
+            camera_recoil: false,
+            error_glitch: false,
             finger_guides: true,
             show_heatmap_on_deck: false,
             sound_enabled: true,
             camera_preset: CameraPreset::CyberdeckIso,
             deck_model: DeckModelId::TotemSplit38,
             deck_colors: DeckColors::totem_teal_coral(),
+            flight_focus: true,
+            post_lesson_rest: true,
+            adaptive_scaffolding: true,
+            mastery_blank_caps: false,
         }
     }
 }
