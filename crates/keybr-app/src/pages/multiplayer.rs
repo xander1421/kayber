@@ -6,7 +6,7 @@ use egui::{Align2, Color32, FontId, Pos2, RichText, Sense, Shape, Stroke, Vec2};
 use keybr_engine::race::RacePhase;
 
 use crate::app::KeybrApp;
-use crate::pages::practice::{metric_pill, paint_typing_ribbon};
+use crate::pages::practice::{metric_pill, paint_typing_ribbon_cached};
 use crate::theme::{CyberPalette, with_alpha};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
@@ -98,7 +98,14 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             }
             RacePhase::Racing => {}
         }
-        paint_typing_ribbon(ui, &app.race_input, app.clock, palette, 108.0);
+        paint_typing_ribbon_cached(
+            ui,
+            &app.race_input,
+            &mut app.race_ribbon_cache,
+            app.clock,
+            palette,
+            106.0,
+        );
     });
 
     ui.add_space(8.0);

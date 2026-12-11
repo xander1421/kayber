@@ -29,12 +29,12 @@ impl ThemeId {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Cyberpunk2077 => "Cyberpunk 2077",
-            Self::ArasakaCrimson => "Arasaka Crimson",
-            Self::NetrunnerMatrix => "Netrunner Matrix",
+            Self::Cyberpunk2077 => "Obsidian 2077",
+            Self::ArasakaCrimson => "Arasaka Tactical",
+            Self::NetrunnerMatrix => "Netrunner Green",
             Self::Synthwave84 => "Synthwave '84",
-            Self::KeybrDark => "Keybr Dark",
-            Self::KeybrLight => "Keybr Light",
+            Self::KeybrDark => "Studio Dark",
+            Self::KeybrLight => "Studio Light",
         }
     }
 }
@@ -153,6 +153,8 @@ pub struct AdSlotSettings {
     pub left_slot_id: String,
     pub provider_script_url: String,
     pub show_placeholder_in_local_mode: bool,
+    #[serde(default)]
+    pub show_desktop_preview: bool,
 }
 
 impl Default for AdSlotSettings {
@@ -165,7 +167,201 @@ impl Default for AdSlotSettings {
             left_slot_id: "keybr_160x600_Left".to_string(),
             provider_script_url: String::new(),
             show_placeholder_in_local_mode: true,
+            show_desktop_preview: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeckModelId {
+    TotemSplit38,
+    Corne42,
+    Slab60,
+    Sweep34,
+    Ortho48,
+    Sofle58,
+    AliceErgo,
+    Dactyl2077,
+}
+
+impl DeckModelId {
+    pub const ALL: [Self; 8] = [
+        Self::TotemSplit38,
+        Self::Corne42,
+        Self::Slab60,
+        Self::Sweep34,
+        Self::Ortho48,
+        Self::Sofle58,
+        Self::AliceErgo,
+        Self::Dactyl2077,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TotemSplit38 => "Totem Split 38",
+            Self::Corne42 => "Corne CRKBD 42",
+            Self::Slab60 => "MK-IV Slab 60%",
+            Self::Sweep34 => "Ferris Sweep 34",
+            Self::Ortho48 => "Planck Ortho 48",
+            Self::Sofle58 => "Sofle RGB 58",
+            Self::AliceErgo => "Alice Ergo 65",
+            Self::Dactyl2077 => "Dactyl Keywell 2077",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::TotemSplit38 => "38-Key Splayed Split + Thumb Arc + TRRS",
+            Self::Corne42 => "42-Key Split + Dual OLED Screens",
+            Self::Slab60 => "CNC Anodized Titanium 60% Monolith",
+            Self::Sweep34 => "34-Key Ultralight Frameless Split",
+            Self::Ortho48 => "12x4 Ortholinear Matrix + Hex Bolts",
+            Self::Sofle58 => "58-Key Split + Dual Rotary Encoder Knobs",
+            Self::AliceErgo => "Angled Gull-Wing Ergonomic Unibody",
+            Self::Dactyl2077 => "3D Tented Concave Keywell Cyberdeck",
+        }
+    }
+
+    pub const fn unlock_requirement_text(self) -> &'static str {
+        match self {
+            Self::TotemSplit38 | Self::Corne42 | Self::Slab60 => "Starter Deck (Unlocked)",
+            Self::Sweep34 => "Unlock: 2 lessons or 35+ WPM",
+            Self::Ortho48 => "Unlock: 4 lessons or 45+ WPM",
+            Self::Sofle58 => "Unlock: 6 lessons or 55+ WPM",
+            Self::AliceErgo => "Unlock: 10 lessons or 65+ WPM",
+            Self::Dactyl2077 => "Unlock: 15 lessons or 80+ WPM",
+        }
+    }
+
+    pub fn meets_milestone(self, lessons: usize, best_wpm: f64, unlocked_keys: usize) -> bool {
+        match self {
+            Self::TotemSplit38 | Self::Corne42 | Self::Slab60 => true,
+            Self::Sweep34 => lessons >= 2 || best_wpm >= 35.0,
+            Self::Ortho48 => lessons >= 4 || best_wpm >= 45.0,
+            Self::Sofle58 => lessons >= 6 || best_wpm >= 55.0 || unlocked_keys >= 9,
+            Self::AliceErgo => lessons >= 10 || best_wpm >= 65.0 || unlocked_keys >= 13,
+            Self::Dactyl2077 => lessons >= 15 || best_wpm >= 80.0 || unlocked_keys >= 17,
+        }
+    }
+}
+
+/// User-customizable per-zone RGB colors for the 3D hardware keyboard.
+/// Default matches the user's real GEIGEIGEIST Totem colorway (Charcoal Case + Dusty Teal Alphas
+/// + Smoky Plum-Slate Modifiers + Blazing Coral-Red Center Thumb + Dark/Coral Legends).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckColors {
+    pub preset_name: String,
+    pub use_custom_colors: bool,
+    pub case_rgb: [u8; 3],
+    pub alpha_rgb: [u8; 3],
+    pub modifier_rgb: [u8; 3],
+    pub accent_key_rgb: [u8; 3],
+    pub alpha_legend_rgb: [u8; 3],
+    pub mod_legend_rgb: [u8; 3],
+    pub led_rgb: [u8; 3],
+}
+
+impl DeckColors {
+    /// Default preset modeled directly from the user's real Totem split keyboard photo.
+    pub fn totem_teal_coral() -> Self {
+        Self {
+            preset_name: "Totem Teal & Coral".to_string(),
+            use_custom_colors: true,
+            case_rgb: [28, 30, 35],          // Textured matte charcoal
+            alpha_rgb: [66, 134, 138],       // Dusty cyberpunk slate-teal
+            modifier_rgb: [76, 68, 92],      // Smoky plum-violet
+            accent_key_rgb: [255, 58, 48],   // Blazing neon coral-red primary thumb
+            alpha_legend_rgb: [16, 20, 24],  // Crisp obsidian dark legends on teal
+            mod_legend_rgb: [255, 86, 68],   // Coral-orange legends on plum mods
+            led_rgb: [255, 52, 48],          // Crimson hardware LEDs
+        }
+    }
+
+    pub fn stealth_carbon() -> Self {
+        Self {
+            preset_name: "Stealth Carbon".to_string(),
+            use_custom_colors: true,
+            case_rgb: [16, 19, 25],
+            alpha_rgb: [28, 32, 41],
+            modifier_rgb: [20, 23, 30],
+            accent_key_rgb: [255, 107, 26],
+            alpha_legend_rgb: [232, 238, 248],
+            mod_legend_rgb: [255, 130, 56],
+            led_rgb: [56, 232, 255],
+        }
+    }
+
+    pub fn gmk_laser() -> Self {
+        Self {
+            preset_name: "GMK Laser 2077".to_string(),
+            use_custom_colors: true,
+            case_rgb: [22, 18, 42],
+            alpha_rgb: [44, 34, 92],
+            modifier_rgb: [30, 22, 68],
+            accent_key_rgb: [255, 42, 128],
+            alpha_legend_rgb: [54, 240, 255],
+            mod_legend_rgb: [255, 68, 152],
+            led_rgb: [255, 42, 128],
+        }
+    }
+
+    pub fn dolch_industrial() -> Self {
+        Self {
+            preset_name: "Dolch Industrial".to_string(),
+            use_custom_colors: true,
+            case_rgb: [32, 35, 40],
+            alpha_rgb: [82, 86, 94],
+            modifier_rgb: [46, 50, 56],
+            accent_key_rgb: [242, 114, 24],
+            alpha_legend_rgb: [240, 243, 248],
+            mod_legend_rgb: [242, 140, 52],
+            led_rgb: [242, 114, 24],
+        }
+    }
+
+    pub fn botanical_slate() -> Self {
+        Self {
+            preset_name: "Botanical Slate".to_string(),
+            use_custom_colors: true,
+            case_rgb: [26, 36, 32],
+            alpha_rgb: [198, 208, 196],
+            modifier_rgb: [64, 94, 82],
+            accent_key_rgb: [118, 166, 134],
+            alpha_legend_rgb: [28, 44, 38],
+            mod_legend_rgb: [220, 232, 220],
+            led_rgb: [118, 220, 156],
+        }
+    }
+
+    pub fn matrix_phosphor() -> Self {
+        Self {
+            preset_name: "Matrix Phosphor".to_string(),
+            use_custom_colors: true,
+            case_rgb: [10, 18, 14],
+            alpha_rgb: [18, 30, 24],
+            modifier_rgb: [14, 24, 18],
+            accent_key_rgb: [16, 228, 126],
+            alpha_legend_rgb: [42, 255, 148],
+            mod_legend_rgb: [140, 255, 196],
+            led_rgb: [16, 238, 132],
+        }
+    }
+
+    pub fn all_presets() -> [Self; 6] {
+        [
+            Self::totem_teal_coral(),
+            Self::stealth_carbon(),
+            Self::gmk_laser(),
+            Self::dolch_industrial(),
+            Self::botanical_slate(),
+            Self::matrix_phosphor(),
+        ]
+    }
+}
+
+impl Default for DeckColors {
+    fn default() -> Self {
+        Self::totem_teal_coral()
     }
 }
 
@@ -181,6 +377,14 @@ pub struct CyberFxSettings {
     pub show_heatmap_on_deck: bool,
     pub sound_enabled: bool,
     pub camera_preset: CameraPreset,
+    #[serde(default = "default_deck_model")]
+    pub deck_model: DeckModelId,
+    #[serde(default)]
+    pub deck_colors: DeckColors,
+}
+
+fn default_deck_model() -> DeckModelId {
+    DeckModelId::TotemSplit38
 }
 
 impl Default for CyberFxSettings {
@@ -193,9 +397,11 @@ impl Default for CyberFxSettings {
             camera_recoil: true,
             error_glitch: true,
             finger_guides: true,
-            show_heatmap_on_deck: true,
+            show_heatmap_on_deck: false,
             sound_enabled: true,
             camera_preset: CameraPreset::CyberdeckIso,
+            deck_model: DeckModelId::TotemSplit38,
+            deck_colors: DeckColors::totem_teal_coral(),
         }
     }
 }

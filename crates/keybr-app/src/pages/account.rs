@@ -3,7 +3,7 @@
 
 use egui::RichText;
 use keybr_engine::result::{decode_results_binary, encode_results_binary};
-use keybr_engine::settings::{CameraPreset, SpeedUnit, ThemeId};
+use keybr_engine::settings::{CameraPreset, DeckModelId, SpeedUnit, ThemeId};
 use keybr_engine::storage::ProfileState;
 
 use crate::app::KeybrApp;
@@ -73,6 +73,27 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         ui.selectable_value(&mut fx.camera_preset, preset, preset.label());
                     }
                 });
+                let unlocked_keys = app.lesson_keys.unlocked_count();
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("3D Hardware Deck:");
+                    for deck in DeckModelId::ALL {
+                        let ok = app.profile.is_deck_unlocked(deck, unlocked_keys);
+                        ui.add_enabled_ui(ok, |ui| {
+                            ui.selectable_value(&mut app.profile.settings.cyber_fx.deck_model, deck, deck.label());
+                        });
+                    }
+                });
+                ui.checkbox(
+                    &mut app.profile.sandbox_unlock_all_decks,
+                    "Sandbox Mode: Unlock all 8 3D hardware decks immediately",
+                );
+                ui.add_space(6.0);
+                crate::pages::practice::show_deck_color_studio(
+                    ui,
+                    &mut app.profile.settings.cyber_fx,
+                    palette,
+                );
             });
 
             // Right Column: Configurable Web Ad Banner Slots (matching keybr.com)
@@ -104,9 +125,13 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     ads_changed |= ui
                         .checkbox(
                             &mut ads.show_placeholder_in_local_mode,
-                            "Show local preview banner when no ad network script is configured",
+                            "Show web preview banner when no ad network script is configured",
                         )
                         .changed();
+                    ui.checkbox(
+                        &mut ads.show_desktop_preview,
+                        "Preview ad slots inside native Desktop window",
+                    );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("Top Slot ID:");

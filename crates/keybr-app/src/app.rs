@@ -88,7 +88,10 @@ pub struct KeybrApp {
 
     // Practice state
     pub practice_input: TextInput,
+    pub practice_ribbon_cache: pages::practice::RibbonRenderCache,
     pub show_lesson_settings: bool,
+    pub show_deck_armory: bool,
+    pub unlock_toast: Option<(String, f32)>,
     pub inspected_key_cp: Option<u32>,
     pub last_lesson_speed_cpm: f64,
     pub last_lesson_score: f64,
@@ -98,6 +101,7 @@ pub struct KeybrApp {
     pub test_punctuation: bool,
     pub test_numbers: bool,
     pub test_input: TextInput,
+    pub test_ribbon_cache: pages::practice::RibbonRenderCache,
     pub test_finished: bool,
     pub test_final_wpm: f64,
     pub test_final_acc: f64,
@@ -108,6 +112,7 @@ pub struct KeybrApp {
     // Cyber-Race state
     pub race: CyberRace,
     pub race_input: TextInput,
+    pub race_ribbon_cache: pages::practice::RibbonRenderCache,
     race_recorded: bool,
 
     // Profile / Layouts / High Scores / Help / Account UI state
@@ -132,6 +137,7 @@ pub struct KeybrApp {
     pub keystroke_pulse: f32,
     pub error_glitch: f32,
     pub last_frame_ms: f32,
+    pub cpu_frame_us: f32,
     last_applied_theme: Option<ThemeId>,
 }
 
@@ -196,7 +202,11 @@ impl KeybrApp {
         let last_lesson_speed_cpm = layout_results.last().map(|r| r.speed_cpm).unwrap_or(0.0);
         let last_lesson_score = layout_results.last().map(|r| r.score).unwrap_or(0.0);
 
-        let keyboard_3d = CyberKeyboard3D::new(cc.gl.as_deref(), &layout);
+        let keyboard_3d = CyberKeyboard3D::new(
+            cc.gl.as_deref(),
+            &layout,
+            profile.settings.cyber_fx.deck_model,
+        );
         let mut app = Self {
             page: Page::Practice,
             layout_preview_id: profile.settings.lesson.layout,
@@ -206,7 +216,10 @@ impl KeybrApp {
             key_stats,
             lesson_keys,
             practice_input,
+            practice_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             show_lesson_settings: false,
+            show_deck_armory: false,
+            unlock_toast: None,
             inspected_key_cp: None,
             last_lesson_speed_cpm,
             last_lesson_score,
@@ -214,6 +227,7 @@ impl KeybrApp {
             test_punctuation: false,
             test_numbers: false,
             test_input,
+            test_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             test_finished: false,
             test_final_wpm: 0.0,
             test_final_acc: 1.0,
@@ -222,6 +236,7 @@ impl KeybrApp {
             test_last_sample_sec: 0.0,
             race,
             race_input,
+            race_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             race_recorded: false,
             profile_selected_cp: None,
             layout_compare_text: String::new(),
@@ -241,6 +256,7 @@ impl KeybrApp {
             keystroke_pulse: 0.0,
             error_glitch: 0.0,
             last_frame_ms: 8.0,
+            cpu_frame_us: 250.0,
             last_applied_theme: None,
         };
         app.profile.book_word_cursor = book_cursor;
@@ -484,7 +500,25 @@ impl KeybrApp {
             self.audio
                 .play_unlock(self.profile.settings.cyber_fx.sound_enabled);
         }
+        self.check_hardware_unlocks();
         self.regenerate_practice_lesson();
+    }
+
+    pub fn check_hardware_unlocks(&mut self) {
+        let unlocked_keys = self.lesson_keys.unlocked_count();
+        let newly = self.profile.evaluate_deck_unlocks(unlocked_keys);
+        if let Some(first) = newly.first() {
+            self.unlock_toast = Some((
+                format!(
+                    "NEW 3D HARDWARE UNLOCKED: {} ({})",
+                    first.label().to_uppercase(),
+                    first.subtitle()
+                ),
+                7.0,
+            ));
+            self.audio
+                .play_unlock(self.profile.settings.cyber_fx.sound_enabled);
+        }
     }
 
     fn finish_typing_test(&mut self) {
@@ -523,6 +557,7 @@ impl KeybrApp {
         ) {
             if res.is_valid() {
                 self.profile.record_result(res);
+                self.check_hardware_unlocks();
             }
         }
         self.audio
@@ -563,6 +598,7 @@ impl KeybrApp {
         ) {
             if res.is_valid() {
                 self.profile.record_result(res);
+                self.check_hardware_unlocks();
             }
         }
         self.audio
@@ -571,6 +607,12 @@ impl KeybrApp {
 
     fn tick_realtime(&mut self, dt: f32) {
         self.clock += dt;
+        if let Some((_, ref mut ttl)) = self.unlock_toast {
+            *ttl -= dt;
+            if *ttl <= 0.0 {
+                self.unlock_toast = None;
+            }
+        }
         self.keystroke_pulse = (self.keystroke_pulse - dt * 3.8).max(0.0);
         self.error_glitch = (self.error_glitch - dt * 4.2).max(0.0);
 
@@ -617,10 +659,13 @@ impl KeybrApp {
 
 impl eframe::App for KeybrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
-        self.last_frame = now;
-        self.last_frame_ms = self.last_frame_ms * 0.85 + (dt * 1000.0) * 0.15;
+        let frame_start = Instant::now();
+        let dt = frame_start
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.0002, 0.05);
+        self.last_frame = frame_start;
+        self.last_frame_ms = self.last_frame_ms * 0.90 + (dt * 1000.0) * 0.10;
 
         let palette = CyberPalette::for_theme(self.profile.settings.theme);
         if self.last_applied_theme != Some(self.profile.settings.theme) {
@@ -660,14 +705,14 @@ impl eframe::App for KeybrApp {
         #[cfg(not(target_arch = "wasm32"))]
         let show_desktop_top_ad = self.profile.settings.ads.enabled
             && self.profile.settings.ads.top_banner_970x90
-            && self.profile.settings.ads.show_placeholder_in_local_mode;
+            && self.profile.settings.ads.show_desktop_preview;
         #[cfg(target_arch = "wasm32")]
         let show_desktop_top_ad = false;
 
         #[cfg(not(target_arch = "wasm32"))]
         let show_desktop_left_ad = self.profile.settings.ads.enabled
             && self.profile.settings.ads.left_sidebar_160x600
-            && self.profile.settings.ads.show_placeholder_in_local_mode;
+            && self.profile.settings.ads.show_desktop_preview;
         #[cfg(target_arch = "wasm32")]
         let show_desktop_left_ad = false;
 
@@ -685,59 +730,81 @@ impl eframe::App for KeybrApp {
                 });
         }
 
-        // 5. Sleek Top Navigation Chrome Bar
+        // 5. Precision Hardware Instrument Top Bar (hairline typographic tabs, zero bubbly buttons)
         egui::Panel::top("top_nav_bar")
-            .exact_size(48.0)
+            .exact_size(42.0)
             .frame(
                 egui::Frame::new()
-                    .fill(with_alpha(palette.panel_bg_elevated, 232))
+                    .fill(with_alpha(palette.panel_bg_elevated, 244))
                     .stroke(Stroke::new(1.0, palette.panel_border))
-                    .inner_margin(Margin::symmetric(14, 8)),
+                    .inner_margin(Margin::symmetric(16, 6)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Cyberdeck Wordmark
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    // Hardware status LED + precision wordmark
+                    let (led_r, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
+                    ui.painter().circle_filled(led_r.center(), 3.2, palette.accent_primary);
                     ui.label(
-                        RichText::new("KEYBR//2077")
+                        RichText::new("KEYBR // MK-IV")
                             .monospace()
                             .strong()
-                            .size(16.0)
-                            .color(palette.accent_primary),
+                            .size(13.5)
+                            .color(palette.text_primary),
                     );
                     ui.add_space(10.0);
 
                     for p in Page::ALL {
                         let active = self.page == p;
-                        let txt = RichText::new(p.label())
+                        let txt = RichText::new(p.label().to_uppercase())
                             .monospace()
-                            .size(12.0)
+                            .size(11.0)
                             .color(if active {
-                                palette.accent_primary
+                                palette.text_primary
                             } else {
-                                palette.text_secondary
+                                palette.text_muted
                             });
-                        let resp = ui.selectable_label(active, txt);
+                        let resp = ui.add(egui::Label::new(txt).sense(egui::Sense::click()));
+                        if resp.hovered() && !active {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(resp.rect.left(), resp.rect.bottom() + 4.0),
+                                    Pos2::new(resp.rect.right(), resp.rect.bottom() + 4.0),
+                                ],
+                                Stroke::new(1.0, with_alpha(palette.text_secondary, 120)),
+                            );
+                        }
+                        if active {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(resp.rect.left(), resp.rect.bottom() + 4.0),
+                                    Pos2::new(resp.rect.right(), resp.rect.bottom() + 4.0),
+                                ],
+                                Stroke::new(2.0, palette.accent_primary),
+                            );
+                        }
                         if resp.clicked() {
                             self.page = p;
                         }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Frame latency telemetry readout
-                        let fps = (1000.0 / self.last_frame_ms.max(1.0)).round();
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let fps = (1000.0 / self.last_frame_ms.max(0.1)).round();
                         ui.label(
-                            RichText::new(format!("{fps:.0} FPS · {:.1}ms", self.last_frame_ms))
-                                .monospace()
-                                .size(10.5)
-                                .color(palette.success),
+                            RichText::new(format!(
+                                "CPU {:.0}us · {fps:.0} FPS",
+                                self.cpu_frame_us
+                            ))
+                            .monospace()
+                            .size(10.0)
+                            .color(palette.success),
                         );
-                        ui.separator();
-                        // Quick theme cycle
                         if ui
                             .button(
-                                RichText::new(self.profile.settings.theme.label())
+                                RichText::new(self.profile.settings.theme.label().to_uppercase())
                                     .monospace()
-                                    .size(10.5),
+                                    .size(10.0),
                             )
                             .clicked()
                         {
@@ -779,6 +846,10 @@ impl eframe::App for KeybrApp {
                 Page::Help => pages::help::show(self, ui, palette),
                 Page::Account => pages::account::show(self, ui, palette),
             });
+
+        // Measure true CPU ui+layout+physics frame time in microseconds!
+        let cpu_us = frame_start.elapsed().as_secs_f32() * 1_000_000.0;
+        self.cpu_frame_us = self.cpu_frame_us * 0.90 + cpu_us * 0.10;
 
         // Continuous low-latency animation loop for GPU shader & 3D cyberdeck springs
         ui.ctx().request_repaint();

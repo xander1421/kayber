@@ -5,7 +5,7 @@
 use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 
 use crate::app::{KeybrApp, TestMode};
-use crate::pages::practice::{metric_pill, paint_typing_ribbon};
+use crate::pages::practice::{metric_pill, paint_typing_ribbon_cached};
 use crate::theme::{CyberPalette, with_alpha};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
@@ -117,7 +117,14 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         });
     } else {
         palette.hud_frame_accent().show(ui, |ui| {
-            paint_typing_ribbon(ui, &app.test_input, app.clock, palette, 152.0);
+            paint_typing_ribbon_cached(
+                ui,
+                &app.test_input,
+                &mut app.test_ribbon_cache,
+                app.clock,
+                palette,
+                148.0,
+            );
         });
     }
 

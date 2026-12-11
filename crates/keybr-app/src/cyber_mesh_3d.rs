@@ -1,25 +1,25 @@
-//! Real-time hardware-depth-buffered 3D GPU Polyhedral Mesh Engine (OpenGL 3.3 Core + WebGL2 300 es).
+//! Real-time hardware-depth-buffered 3D GPU Polyhedral Mesh Engine (OpenGL 3.3 / GLES 3.0 / WebGL2).
 //!
-//! Procedurally generates watertight 3D beveled CAD-style meshes in pure Rust (inspired by
-//! pure-Rust polyhedral modeling engines):
-//! - Chamfered brushed-titanium Cyberpunk 2077 cyberdeck enclosure with angled wrist lip,
-//!   recessed matte switch plate, and glowing neon accent conduits
-//! - 61 individually articulated 3D sculpted mechanical keycaps with tapered lower skirts,
-//!   4-way chamfered top bevels, concave sculpted top dish, and glowing under-switch diffuser collars
-//! - Single-draw-call hardware GPU rendering with real Z-buffer (`GL_DEPTH_TEST`), per-vertex 3D normals,
-//!   Blinn-Phong metallic specular + Fresnel neon rim lighting, and real-time dynamic 3D point lights
-//!   that physically illuminate neighboring keycaps on every keystroke!
+//! Supports 8 distinct procedural 3D hardware keyboards hot-swappable at runtime (<0.3ms VBO upload):
+//! 1. `TotemSplit38` — Low-profile split column-staggered ergonomic keyboard (angled split halves,
+//!                     splayed pinky column & wing keys, curved 3-key thumb arcs, copper case screws,
+//!                     glowing corner status LEDs, silver TRRS jacks, arched braided cable, USB-C)
+//! 2. `Corne42`      — Iconic 42-key CRKBD split with dual tinted OLED screens & TRRS bridge
+//! 3. `Slab60`       — CNC-milled anodized titanium 60% monolith with sculpted spherical-dish keycaps
+//! 4. `Sweep34`      — 34-key ultralight frameless Ferris Sweep wireless split
+//! 5. `Ortho48`      — Precision 12x4 ortholinear CNC grid with exposed silver corner hex bolts
+//! 6. `Sofle58`      — 58-key split with number row, dual OLED screens & 3D brushed-silver rotary knobs
+//! 7. `AliceErgo`    — Angled gull-wing ergonomic unibody with split alpha clusters & LED spine
+//! 8. `Dactyl2077`   — 3D tented concave curved keywell cyberdeck with sculpted suspended thumb pods
 
 use std::sync::{Arc, Mutex};
 
 use glow::HasContext;
 use keybr_engine::keyboard::KeyboardLayout;
+use keybr_engine::settings::DeckModelId;
 
-/// Packed GPU vertex (`9 floats = 36 bytes`):
-/// `pos (3)`, `normal (3)`, `part_meta (3)` where:
-/// - `part_meta.x` = `key_index` (`0..63` for keycaps, `-1.0` chassis metal, `-2.0` recessed PCB plate, `-3.0` neon rail)
-/// - `part_meta.y` = `surface_flag` (`0.0` skirt, `1.0` chamfer bevel, `2.0` sculpted top dish, `3.0` RGB diffuser collar)
-/// - `part_meta.z` = `material_roughness`
+/// Packed GPU vertex (`9 floats = 36 bytes`).
+/// `meta.x`: key_index (`0..63`), `-1` chassis, `-2` carbon plate/cable, `-3` optical LED/lightpipe, `-4` brushed silver metal.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct MeshVertex {
@@ -28,7 +28,613 @@ struct MeshVertex {
     meta: [f32; 3],
 }
 
-/// Per-frame GPU uniform bundle driving all 61 3D articulated keycaps + dynamic 3D point lights.
+/// Keycap visual role for per-zone custom user colorways (Alpha / Modifier / Accent Thumb).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRole {
+    Alpha,
+    Modifier,
+    Accent,
+}
+
+/// Exact 3D spatial pose of one physical keycap inside a `DeckGeometry`.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyTransform3D {
+    pub key_index: usize,
+    pub center: [f32; 3],
+    /// Local Euler angles `(pitch_x, yaw_y, roll_z)` in radians.
+    pub rot_xyz: [f32; 3],
+    pub width: f32,
+    pub depth: f32,
+    pub cap_height: f32,
+    pub low_profile: bool,
+    pub role: KeyRole,
+}
+
+impl KeyTransform3D {
+    /// Transform a point from key-local coordinates `(x, y, z)` to world coordinates.
+    pub fn transform_point(&self, local: [f32; 3]) -> [f32; 3] {
+        let r = rotate_euler(local, self.rot_xyz);
+        [
+            self.center[0] + r[0],
+            self.center[1] + r[1],
+            self.center[2] + r[2],
+        ]
+    }
+
+    pub fn transform_normal(&self, local_n: [f32; 3]) -> [f32; 3] {
+        normalize3(rotate_euler(local_n, self.rot_xyz))
+    }
+
+    /// World-space center of the sculpted keycap top dish at given spring depression `[0..1]`.
+    pub fn top_world(&self, depression: f32) -> [f32; 3] {
+        let y = self.cap_height - depression.clamp(-0.05, 1.15) * 0.22;
+        self.transform_point([0.0, y, 0.0])
+    }
+}
+
+/// Resolved 3D key transforms for the currently active physical hardware deck.
+#[derive(Debug, Clone)]
+pub struct DeckGeometry {
+    pub model: DeckModelId,
+    /// Sparse table indexed by `KeyboardLayout::keys` index (`None` if key omitted on compact split deck).
+    pub keys: Vec<Option<KeyTransform3D>>,
+}
+
+impl DeckGeometry {
+    pub fn build(model: DeckModelId, layout: &KeyboardLayout) -> Self {
+        let mut keys = vec![None; layout.keys.len()];
+        let find_code = |code: &str| layout.keys.iter().position(|k| k.code == code);
+
+        match model {
+            DeckModelId::Slab60 => {
+                for k in &layout.keys {
+                    let (cx, cy) = k.center();
+                    let role = if matches!(k.code, "Enter" | "Space" | "Escape") {
+                        KeyRole::Accent
+                    } else if k.is_modifier {
+                        KeyRole::Modifier
+                    } else {
+                        KeyRole::Alpha
+                    };
+                    keys[k.index] = Some(KeyTransform3D {
+                        key_index: k.index,
+                        center: [cx - 7.5, 0.0, cy - 2.5],
+                        rot_xyz: [0.0, 0.0, 0.0],
+                        width: k.width - 0.12,
+                        depth: k.height - 0.12,
+                        cap_height: 0.42,
+                        low_profile: false,
+                        role,
+                    });
+                }
+            }
+            DeckModelId::TotemSplit38 => {
+                // Exact GEIGEIGEIST Totem 38 geometry matching user's photo:
+                // Splayed pinky column (~10 deg), stepped column stagger (E tallest),
+                // outer splayed pinky wing tucked beside A/Z, curved 3-key thumb fan
+                // with blazing accent middle thumb key, generous split desk gap!
+                let left_cols: [[&str; 3]; 5] = [
+                    ["KeyQ", "KeyA", "KeyZ"],
+                    ["KeyW", "KeyS", "KeyX"],
+                    ["KeyE", "KeyD", "KeyC"],
+                    ["KeyR", "KeyF", "KeyV"],
+                    ["KeyT", "KeyG", "KeyB"],
+                ];
+                let right_cols: [[&str; 3]; 5] = [
+                    ["KeyY", "KeyH", "KeyN"],
+                    ["KeyU", "KeyJ", "KeyM"],
+                    ["KeyI", "KeyK", "Comma"],
+                    ["KeyO", "KeyL", "Period"],
+                    ["KeyP", "Semicolon", "Slash"],
+                ];
+                let stagger_left = [0.68f32, 0.16, -0.22, 0.10, 0.28];
+                let stagger_right = [0.28f32, 0.10, -0.22, 0.16, 0.68];
+
+                let half_gap_x = 4.35;
+                let splay = 0.19f32;
+
+                let place_half = |lx: f32, lz: f32, side: f32, extra_yaw: f32| -> ([f32; 3], [f32; 3]) {
+                    let yaw = -side * splay + extra_yaw;
+                    let c = (side * splay).cos();
+                    let s = (side * splay).sin();
+                    let rx = lx * c - lz * s;
+                    let rz = lx * s + lz * c;
+                    ([side * half_gap_x + rx, 0.0, rz - 0.20], [0.0, yaw, 0.0])
+                };
+
+                for col in 0..5 {
+                    let pinky_yaw = if col == 0 { 0.17 } else { 0.0 };
+                    for row in 0..3 {
+                        let row_off = row as f32 - 1.0;
+                        let pinky_extra_x = if col == 0 { -0.18 + row_off * 0.17 } else { 0.0 };
+                        let lx = (col as f32 - 2.0) * 1.02 + pinky_extra_x;
+                        let lz = row_off * 1.02 + stagger_left[col];
+                        if let Some(idx) = find_code(left_cols[col][row]) {
+                            let (pos, rot) = place_half(lx, lz, -1.0, pinky_yaw);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx,
+                                center: pos,
+                                rot_xyz: rot,
+                                width: 0.90,
+                                depth: 0.90,
+                                cap_height: 0.25,
+                                low_profile: true,
+                                role: KeyRole::Alpha,
+                            });
+                        }
+                    }
+                }
+                for col in 0..5 {
+                    let pinky_yaw = if col == 4 { -0.17 } else { 0.0 };
+                    for row in 0..3 {
+                        let row_off = row as f32 - 1.0;
+                        let pinky_extra_x = if col == 4 { 0.18 - row_off * 0.17 } else { 0.0 };
+                        let lx = (col as f32 - 2.0) * 1.02 + pinky_extra_x;
+                        let lz = row_off * 1.02 + stagger_right[col];
+                        if let Some(idx) = find_code(right_cols[col][row]) {
+                            let (pos, rot) = place_half(lx, lz, 1.0, pinky_yaw);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx,
+                                center: pos,
+                                rot_xyz: rot,
+                                width: 0.90,
+                                depth: 0.90,
+                                cap_height: 0.25,
+                                low_profile: true,
+                                role: KeyRole::Alpha,
+                            });
+                        }
+                    }
+                }
+
+                // Splayed outer pinky wing keys (ShiftLeft & Quote — plum modifier colorway!)
+                if let Some(idx) = find_code("ShiftLeft") {
+                    let (pos, rot) = place_half(-3.16, 1.48, -1.0, 0.18);
+                    keys[idx] = Some(KeyTransform3D {
+                        key_index: idx,
+                        center: pos,
+                        rot_xyz: rot,
+                        width: 0.90,
+                        depth: 0.90,
+                        cap_height: 0.25,
+                        low_profile: true,
+                        role: KeyRole::Modifier,
+                    });
+                }
+                if let Some(idx) = find_code("Quote") {
+                    let (pos, rot) = place_half(3.16, 1.48, 1.0, -0.18);
+                    keys[idx] = Some(KeyTransform3D {
+                        key_index: idx,
+                        center: pos,
+                        rot_xyz: rot,
+                        width: 0.90,
+                        depth: 0.90,
+                        cap_height: 0.25,
+                        low_profile: true,
+                        role: KeyRole::Modifier,
+                    });
+                }
+
+                // 3-key curved thumb arcs: outer plum mods flanking blazing Coral-Red middle thumb (SPACE & BKSP)!
+                let left_thumbs = [
+                    ("AltLeft", 0.52f32, 2.28f32, -0.02f32, KeyRole::Modifier),
+                    ("Space", 1.56, 2.46, -0.24, KeyRole::Accent),
+                    ("Tab", 2.58, 2.86, -0.48, KeyRole::Modifier),
+                ];
+                for (code, lx, lz, ey, role) in left_thumbs {
+                    if let Some(idx) = find_code(code) {
+                        let (pos, rot) = place_half(lx, lz, -1.0, ey);
+                        keys[idx] = Some(KeyTransform3D {
+                            key_index: idx,
+                            center: pos,
+                            rot_xyz: rot,
+                            width: 0.92,
+                            depth: 0.96,
+                            cap_height: 0.25,
+                            low_profile: true,
+                            role,
+                        });
+                    }
+                }
+                let right_thumbs = [
+                    ("Enter", -2.58f32, 2.86f32, 0.48f32, KeyRole::Modifier),
+                    ("Backspace", -1.56, 2.46, 0.24, KeyRole::Accent),
+                    ("ShiftRight", -0.52, 2.28, 0.02, KeyRole::Modifier),
+                ];
+                for (code, lx, lz, ey, role) in right_thumbs {
+                    if let Some(idx) = find_code(code) {
+                        let (pos, rot) = place_half(lx, lz, 1.0, ey);
+                        keys[idx] = Some(KeyTransform3D {
+                            key_index: idx,
+                            center: pos,
+                            rot_xyz: rot,
+                            width: 0.92,
+                            depth: 0.96,
+                            cap_height: 0.25,
+                            low_profile: true,
+                            role,
+                        });
+                    }
+                }
+            }
+            DeckModelId::Corne42 => {
+                // Iconic 42-key CRKBD Corne Split (6 columns x 3 rows + 3 thumb keys per half + OLED screens!)
+                let left_cols: [[&str; 3]; 6] = [
+                    ["Tab", "CapsLock", "ShiftLeft"],
+                    ["KeyQ", "KeyA", "KeyZ"],
+                    ["KeyW", "KeyS", "KeyX"],
+                    ["KeyE", "KeyD", "KeyC"],
+                    ["KeyR", "KeyF", "KeyV"],
+                    ["KeyT", "KeyG", "KeyB"],
+                ];
+                let right_cols: [[&str; 3]; 6] = [
+                    ["KeyY", "KeyH", "KeyN"],
+                    ["KeyU", "KeyJ", "KeyM"],
+                    ["KeyI", "KeyK", "Comma"],
+                    ["KeyO", "KeyL", "Period"],
+                    ["KeyP", "Semicolon", "Slash"],
+                    ["Backspace", "Quote", "ShiftRight"],
+                ];
+                let stag_l = [0.32f32, 0.30, 0.12, -0.14, 0.06, 0.22];
+                let stag_r = [0.22f32, 0.06, -0.14, 0.12, 0.30, 0.32];
+                let gap = 4.65;
+                let splay = 0.12f32;
+                let place = |lx: f32, lz: f32, side: f32, ey: f32| {
+                    let yaw = -side * splay + ey;
+                    let c = (side * splay).cos();
+                    let s = (side * splay).sin();
+                    ([side * gap + (lx * c - lz * s), 0.0, (lx * s + lz * c) - 0.15], [0.0, yaw, 0.0])
+                };
+                for col in 0..6 {
+                    let lx = (col as f32 - 2.5) * 1.02;
+                    for row in 0..3 {
+                        if let Some(idx) = find_code(left_cols[col][row]) {
+                            let (pos, rot) = place(lx, (row as f32 - 1.0) * 1.02 + stag_l[col], -1.0, 0.0);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx,
+                                center: pos,
+                                rot_xyz: rot,
+                                width: 0.90,
+                                depth: 0.90,
+                                cap_height: 0.26,
+                                low_profile: true,
+                                role: if col == 0 { KeyRole::Modifier } else { KeyRole::Alpha },
+                            });
+                        }
+                        if let Some(idx) = find_code(right_cols[col][row]) {
+                            let (pos, rot) = place(lx, (row as f32 - 1.0) * 1.02 + stag_r[col], 1.0, 0.0);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx,
+                                center: pos,
+                                rot_xyz: rot,
+                                width: 0.90,
+                                depth: 0.90,
+                                cap_height: 0.26,
+                                low_profile: true,
+                                role: if col == 5 { KeyRole::Modifier } else { KeyRole::Alpha },
+                            });
+                        }
+                    }
+                }
+                for (code, lx, lz, side, ey, role) in [
+                    ("ControlLeft", 1.15f32, 2.28f32, -1.0f32, 0.0f32, KeyRole::Modifier),
+                    ("AltLeft", 2.20, 2.38, -1.0, -0.18, KeyRole::Modifier),
+                    ("Space", 3.30, 2.62, -1.0, -0.35, KeyRole::Accent),
+                    ("Enter", -3.30, 2.62, 1.0, 0.35, KeyRole::Accent),
+                    ("AltRight", -2.20, 2.38, 1.0, 0.18, KeyRole::Modifier),
+                    ("ControlRight", -1.15, 2.28, 1.0, 0.0, KeyRole::Modifier),
+                ] {
+                    if let Some(idx) = find_code(code) {
+                        let (pos, rot) = place(lx, lz, side, ey);
+                        keys[idx] = Some(KeyTransform3D {
+                            key_index: idx,
+                            center: pos,
+                            rot_xyz: rot,
+                            width: 0.92,
+                            depth: if matches!(code, "Space" | "Enter") { 1.28 } else { 0.92 },
+                            cap_height: 0.26,
+                            low_profile: true,
+                            role,
+                        });
+                    }
+                }
+            }
+            DeckModelId::Sweep34 => {
+                // Ultralight 34-key Ferris Sweep split (5x3 + 2 curved thumb keys, aggressive pinky drop!)
+                let left_cols: [[&str; 3]; 5] = [
+                    ["KeyQ", "KeyA", "KeyZ"],
+                    ["KeyW", "KeyS", "KeyX"],
+                    ["KeyE", "KeyD", "KeyC"],
+                    ["KeyR", "KeyF", "KeyV"],
+                    ["KeyT", "KeyG", "KeyB"],
+                ];
+                let right_cols: [[&str; 3]; 5] = [
+                    ["KeyY", "KeyH", "KeyN"],
+                    ["KeyU", "KeyJ", "KeyM"],
+                    ["KeyI", "KeyK", "Comma"],
+                    ["KeyO", "KeyL", "Period"],
+                    ["KeyP", "Semicolon", "Slash"],
+                ];
+                let stag_l = [0.85f32, 0.24, -0.18, 0.14, 0.34];
+                let stag_r = [0.34f32, 0.14, -0.18, 0.24, 0.85];
+                let gap = 3.95;
+                let splay = 0.24f32;
+                let place = |lx: f32, lz: f32, side: f32, ey: f32| {
+                    let yaw = -side * splay + ey;
+                    let c = (side * splay).cos();
+                    let s = (side * splay).sin();
+                    ([side * gap + (lx * c - lz * s), 0.0, (lx * s + lz * c) - 0.15], [0.0, yaw, 0.0])
+                };
+                for col in 0..5 {
+                    let lx = (col as f32 - 2.0) * 1.00;
+                    for row in 0..3 {
+                        if let Some(idx) = find_code(left_cols[col][row]) {
+                            let (pos, rot) = place(lx, (row as f32 - 1.0) * 1.00 + stag_l[col], -1.0, 0.0);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx, center: pos, rot_xyz: rot,
+                                width: 0.88, depth: 0.88, cap_height: 0.22, low_profile: true, role: KeyRole::Alpha,
+                            });
+                        }
+                        if let Some(idx) = find_code(right_cols[col][row]) {
+                            let (pos, rot) = place(lx, (row as f32 - 1.0) * 1.00 + stag_r[col], 1.0, 0.0);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx, center: pos, rot_xyz: rot,
+                                width: 0.88, depth: 0.88, cap_height: 0.22, low_profile: true, role: KeyRole::Alpha,
+                            });
+                        }
+                    }
+                }
+                for (code, lx, lz, side, ey, role) in [
+                    ("ShiftLeft", 1.38f32, 2.30f32, -1.0f32, -0.16f32, KeyRole::Modifier),
+                    ("Space", 2.48, 2.55, -1.0, -0.34, KeyRole::Accent),
+                    ("Backspace", -2.48, 2.55, 1.0, 0.34, KeyRole::Accent),
+                    ("Enter", -1.38, 2.30, 1.0, 0.16, KeyRole::Modifier),
+                ] {
+                    if let Some(idx) = find_code(code) {
+                        let (pos, rot) = place(lx, lz, side, ey);
+                        keys[idx] = Some(KeyTransform3D {
+                            key_index: idx, center: pos, rot_xyz: rot,
+                            width: 0.90, depth: 0.96, cap_height: 0.22, low_profile: true, role,
+                        });
+                    }
+                }
+            }
+            DeckModelId::Ortho48 => {
+                let grid_rows: [[&str; 12]; 4] = [
+                    ["Tab", "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP", "Backspace"],
+                    ["CapsLock", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon", "Quote"],
+                    ["ShiftLeft", "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "Enter"],
+                    ["ControlLeft", "MetaLeft", "AltLeft", "Minus", "Equal", "Space", "Space", "BracketLeft", "BracketRight", "Backslash", "AltRight", "ShiftRight"],
+                ];
+                for (r, row) in grid_rows.iter().enumerate() {
+                    for (c, &code) in row.iter().enumerate() {
+                        if code == "Space" && c == 6 {
+                            continue;
+                        }
+                        if let Some(idx) = find_code(code) {
+                            let w = if code == "Space" { 1.88 } else { 0.88 };
+                            let cx = if code == "Space" { 0.0 } else { (c as f32 - 5.5) * 1.02 };
+                            let cz = (r as f32 - 1.5) * 1.02;
+                            let role = if matches!(code, "Space" | "Enter") {
+                                KeyRole::Accent
+                            } else if c == 0 || c == 11 || r == 3 {
+                                KeyRole::Modifier
+                            } else {
+                                KeyRole::Alpha
+                            };
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx,
+                                center: [cx, 0.0, cz],
+                                rot_xyz: [0.0, 0.0, 0.0],
+                                width: w,
+                                depth: 0.88,
+                                cap_height: 0.36,
+                                low_profile: false,
+                                role,
+                            });
+                        }
+                    }
+                }
+            }
+            DeckModelId::Sofle58 => {
+                // Full 58-key Sofle RGB split: 6x4 main grid + number row + 5 thumb keys + rotary encoder knobs!
+                let left_cols: [[&str; 4]; 6] = [
+                    ["Backquote", "Tab", "CapsLock", "ShiftLeft"],
+                    ["Digit1", "KeyQ", "KeyA", "KeyZ"],
+                    ["Digit2", "KeyW", "KeyS", "KeyX"],
+                    ["Digit3", "KeyE", "KeyD", "KeyC"],
+                    ["Digit4", "KeyR", "KeyF", "KeyV"],
+                    ["Digit5", "KeyT", "KeyG", "KeyB"],
+                ];
+                let right_cols: [[&str; 4]; 6] = [
+                    ["Digit6", "KeyY", "KeyH", "KeyN"],
+                    ["Digit7", "KeyU", "KeyJ", "KeyM"],
+                    ["Digit8", "KeyI", "KeyK", "Comma"],
+                    ["Digit9", "KeyO", "KeyL", "Period"],
+                    ["Digit0", "KeyP", "Semicolon", "Slash"],
+                    ["Backspace", "BracketLeft", "Quote", "ShiftRight"],
+                ];
+                let stag_l = [0.30f32, 0.28, 0.10, -0.14, 0.06, 0.20];
+                let stag_r = [0.20f32, 0.06, -0.14, 0.10, 0.28, 0.30];
+                let gap = 4.75;
+                let splay = 0.11f32;
+                let place = |lx: f32, lz: f32, side: f32, ey: f32| {
+                    let yaw = -side * splay + ey;
+                    let c = (side * splay).cos();
+                    let s = (side * splay).sin();
+                    ([side * gap + (lx * c - lz * s), 0.0, (lx * s + lz * c) - 0.10], [0.0, yaw, 0.0])
+                };
+                for col in 0..6 {
+                    let lx = (col as f32 - 2.5) * 1.00;
+                    for row in 0..4 {
+                        if let Some(idx) = find_code(left_cols[col][row]) {
+                            let (pos, rot) = place(lx, (row as f32 - 1.5) * 1.00 + stag_l[col], -1.0, 0.0);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx, center: pos, rot_xyz: rot,
+                                width: 0.88, depth: 0.88, cap_height: 0.34, low_profile: false,
+                                role: if col == 0 { KeyRole::Modifier } else { KeyRole::Alpha },
+                            });
+                        }
+                        if let Some(idx) = find_code(right_cols[col][row]) {
+                            let (pos, rot) = place(lx, (row as f32 - 1.5) * 1.00 + stag_r[col], 1.0, 0.0);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx, center: pos, rot_xyz: rot,
+                                width: 0.88, depth: 0.88, cap_height: 0.34, low_profile: false,
+                                role: if col == 5 { KeyRole::Modifier } else { KeyRole::Alpha },
+                            });
+                        }
+                    }
+                }
+                for (code, lx, lz, side, ey, role) in [
+                    ("ControlLeft", 0.30f32, 2.65f32, -1.0f32, 0.0f32, KeyRole::Modifier),
+                    ("MetaLeft", 1.32, 2.70, -1.0, -0.08, KeyRole::Modifier),
+                    ("AltLeft", 2.34, 2.82, -1.0, -0.18, KeyRole::Modifier),
+                    ("Space", 3.42, 3.04, -1.0, -0.34, KeyRole::Accent),
+                    ("Enter", -3.42, 3.04, 1.0, 0.34, KeyRole::Accent),
+                    ("AltRight", -2.34, 2.82, 1.0, 0.18, KeyRole::Modifier),
+                    ("MetaRight", -1.32, 2.70, 1.0, 0.08, KeyRole::Modifier),
+                    ("ControlRight", -0.30, 2.65, 1.0, 0.0, KeyRole::Modifier),
+                ] {
+                    if let Some(idx) = find_code(code) {
+                        let (pos, rot) = place(lx, lz, side, ey);
+                        keys[idx] = Some(KeyTransform3D {
+                            key_index: idx, center: pos, rot_xyz: rot,
+                            width: 0.90, depth: if matches!(code, "Space" | "Enter") { 1.24 } else { 0.90 },
+                            cap_height: 0.34, low_profile: false, role,
+                        });
+                    }
+                }
+            }
+            DeckModelId::AliceErgo => {
+                let angle = 0.19f32;
+                for k in &layout.keys {
+                    let (cx_raw, cy_raw) = k.center();
+                    let is_left = k.finger.hand() == keybr_engine::keyboard::Hand::Left
+                        && k.code != "Space";
+                    let is_space = k.code == "Space";
+                    let side = if is_left { -1.0f32 } else { 1.0f32 };
+                    let role = if matches!(k.code, "Space" | "Enter") {
+                        KeyRole::Accent
+                    } else if k.is_modifier {
+                        KeyRole::Modifier
+                    } else {
+                        KeyRole::Alpha
+                    };
+                    if is_space {
+                        keys[k.index] = Some(KeyTransform3D {
+                            key_index: k.index,
+                            center: [0.0, 0.0, 2.25],
+                            rot_xyz: [0.0, 0.0, 0.0],
+                            width: 4.8,
+                            depth: 0.88,
+                            cap_height: 0.40,
+                            low_profile: false,
+                            role,
+                        });
+                        continue;
+                    }
+                    let pivot_x = side * 3.8;
+                    let lx = (cx_raw - 7.5) - pivot_x + side * 0.48;
+                    let lz = cy_raw - 2.5;
+                    let c = (side * angle).cos();
+                    let s = (side * angle).sin();
+                    let rx = lx * c - lz * s;
+                    let rz = lx * s + lz * c;
+                    keys[k.index] = Some(KeyTransform3D {
+                        key_index: k.index,
+                        center: [pivot_x + rx, 0.0, rz],
+                        rot_xyz: [0.0, -side * angle, 0.0],
+                        width: (k.width - 0.13).max(0.75),
+                        depth: 0.87,
+                        cap_height: 0.40,
+                        low_profile: false,
+                        role,
+                    });
+                }
+            }
+            DeckModelId::Dactyl2077 => {
+                let left_cols: [[&str; 4]; 5] = [
+                    ["Digit1", "KeyQ", "KeyA", "KeyZ"],
+                    ["Digit2", "KeyW", "KeyS", "KeyX"],
+                    ["Digit3", "KeyE", "KeyD", "KeyC"],
+                    ["Digit4", "KeyR", "KeyF", "KeyV"],
+                    ["Digit5", "KeyT", "KeyG", "KeyB"],
+                ];
+                let right_cols: [[&str; 4]; 5] = [
+                    ["Digit6", "KeyY", "KeyH", "KeyN"],
+                    ["Digit7", "KeyU", "KeyJ", "KeyM"],
+                    ["Digit8", "KeyI", "KeyK", "Comma"],
+                    ["Digit9", "KeyO", "KeyL", "Period"],
+                    ["Digit0", "KeyP", "Semicolon", "Slash"],
+                ];
+                let tent_roll = 0.28f32;
+                let yaw_splay = 0.18f32;
+
+                let place_well = |col: usize, row: usize, side: f32| -> ([f32; 3], [f32; 3]) {
+                    let c_off = col as f32 - 2.0;
+                    let r_off = row as f32 - 1.5;
+                    let bowl_y = 0.18 * r_off * r_off + 0.055 * c_off * c_off;
+                    let row_pitch = -r_off * 0.22;
+                    let lx = c_off * 1.00;
+                    let lz = r_off * 0.96;
+                    let tr = -side * tent_roll;
+                    let tx = lx * tr.cos() - bowl_y * tr.sin();
+                    let ty = lx * tr.sin() + bowl_y * tr.cos() + 0.72;
+                    let ys = side * yaw_splay;
+                    let sx = tx * ys.cos() - lz * ys.sin();
+                    let sz = tx * ys.sin() + lz * ys.cos();
+                    (
+                        [side * 3.95 + sx, ty, sz - 0.25],
+                        [row_pitch, -side * yaw_splay, tr],
+                    )
+                };
+
+                for col in 0..5 {
+                    for row in 0..4 {
+                        if let Some(idx) = find_code(left_cols[col][row]) {
+                            let (pos, rot) = place_well(col, row, -1.0);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx, center: pos, rot_xyz: rot,
+                                width: 0.88, depth: 0.88, cap_height: 0.36, low_profile: false,
+                                role: KeyRole::Alpha,
+                            });
+                        }
+                        if let Some(idx) = find_code(right_cols[col][row]) {
+                            let (pos, rot) = place_well(col, row, 1.0);
+                            keys[idx] = Some(KeyTransform3D {
+                                key_index: idx, center: pos, rot_xyz: rot,
+                                width: 0.88, depth: 0.88, cap_height: 0.36, low_profile: false,
+                                role: KeyRole::Alpha,
+                            });
+                        }
+                    }
+                }
+                let thumbs = [
+                    ("ShiftLeft", -2.25f32, 0.38f32, 2.25f32, -0.22f32, 0.30f32, 0.22f32, KeyRole::Modifier),
+                    ("Space", -1.20, 0.32, 2.48, -0.24, 0.42, 0.26, KeyRole::Accent),
+                    ("Enter", 1.20, 0.32, 2.48, -0.24, -0.42, -0.26, KeyRole::Accent),
+                    ("Backspace", 2.25, 0.38, 2.25, -0.22, -0.30, -0.22, KeyRole::Modifier),
+                ];
+                for (code, x, y, z, px, ry, rz, role) in thumbs {
+                    if let Some(idx) = find_code(code) {
+                        keys[idx] = Some(KeyTransform3D {
+                            key_index: idx, center: [x, y, z], rot_xyz: [px, ry, rz],
+                            width: 0.94, depth: 1.02, cap_height: 0.36, low_profile: false, role,
+                        });
+                    }
+                }
+            }
+        }
+
+        Self { model, keys }
+    }
+
+    pub fn key_pose(&self, key_index: usize) -> Option<&KeyTransform3D> {
+        self.keys.get(key_index).and_then(|o| o.as_ref())
+    }
+}
+
+/// Per-frame GPU uniform bundle driving all articulated keycaps + dynamic 3D lights.
 #[derive(Debug, Clone)]
 pub struct DeckMeshUniforms {
     pub mvp: [f32; 16],
@@ -41,16 +647,11 @@ pub struct DeckMeshUniforms {
     pub accent_pri: [f32; 3],
     pub accent_sec: [f32; 3],
     pub accent_ter: [f32; 3],
-    /// Active dynamic 3D point light over target/struck key: `(x, y, z, intensity)`
     pub dyn_light_pos: [f32; 4],
     pub dyn_light_col: [f32; 3],
-    /// Expanding 3D shockwave ring: `(origin_x, origin_z, radius, alpha)`
     pub shockwave: [f32; 4],
-    /// Per-key physical depression `[0.0..1.0]`
     pub key_depth: [f32; 64],
-    /// Per-key emissive glow intensity `[0.0..1.5]`
     pub key_glow: [f32; 64],
-    /// Per-key RGB tint packed as `[r, g, b, 0]` (`vec4[64]`)
     pub key_tint: [[f32; 4]; 64],
 }
 
@@ -63,16 +664,16 @@ impl Default for DeckMeshUniforms {
             wpm_energy: 0.0,
             fx_intensity: 0.85,
             is_light: 0.0,
-            chassis_col: [0.06, 0.08, 0.14],
-            accent_pri: [0.99, 0.93, 0.04],
-            accent_sec: [0.0, 0.94, 1.0],
-            accent_ter: [1.0, 0.16, 0.43],
-            dyn_light_pos: [0.0, 1.6, 0.0, 0.0],
-            dyn_light_col: [0.0, 0.94, 1.0],
+            chassis_col: [0.06, 0.08, 0.12],
+            accent_pri: [1.0, 0.42, 0.10],
+            accent_sec: [0.22, 0.91, 1.0],
+            accent_ter: [1.0, 0.16, 0.30],
+            dyn_light_pos: [0.0, 1.5, 0.0, 0.0],
+            dyn_light_col: [1.0, 0.42, 0.10],
             shockwave: [0.0, 0.0, 0.0, 0.0],
             key_depth: [0.0; 64],
             key_glow: [0.0; 64],
-            key_tint: [[0.14, 0.19, 0.30, 1.0]; 64],
+            key_tint: [[0.14, 0.18, 0.25, 1.0]; 64],
         }
     }
 }
@@ -82,6 +683,7 @@ pub struct CyberMesh3DRenderer {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     vertex_count: i32,
+    current_model: DeckModelId,
     u_mvp: Option<glow::UniformLocation>,
     u_eye_pos: Option<glow::UniformLocation>,
     u_time: Option<glow::UniformLocation>,
@@ -115,9 +717,8 @@ out vec3 v_meta;
 void main() {
     vec3 p = a_pos;
     int kid = int(floor(a_meta.x + 0.5));
-    // Articulate mechanical keycap parts (skirt, bevel, dish) on GPU; diffuser collar stays seated on PCB
     if (kid >= 0 && kid < 64 && a_meta.y < 2.5) {
-        p.y -= clamp(u_key_depth[kid], -0.05, 1.15) * 0.25;
+        p.y -= clamp(u_key_depth[kid], -0.05, 1.15) * 0.22;
     }
     v_world_pos = p;
     v_normal = normalize(a_normal);
@@ -148,125 +749,154 @@ uniform vec4 u_shockwave;
 uniform float u_key_glow[64];
 uniform vec4 u_key_tint[64];
 
+float ggx_spec(vec3 N, vec3 V, vec3 L, float rough) {
+    vec3 H = normalize(L + V);
+    float NoH = max(dot(N, H), 0.0);
+    float a = rough * rough;
+    float a2 = a * a;
+    float denom = NoH * NoH * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159 * denom * denom, 0.001);
+}
+
 void main() {
     vec3 N = normalize(v_normal);
     vec3 V = normalize(u_eye_pos - v_world_pos);
+    float NoV = max(dot(N, V), 0.0);
     float fx = clamp(u_fx_intensity, 0.0, 1.0);
 
     int kid = int(floor(v_meta.x + 0.5));
     float part = v_meta.y;
-    float rough = clamp(v_meta.z, 0.08, 0.95);
+    float rough = clamp(v_meta.z, 0.10, 0.92);
 
     vec3 albedo = u_chassis_col;
     vec3 emissive = vec3(0.0);
-    float metallic = 0.35;
+    float metallic = 0.72;
+    float ao = 1.0;
 
     if (kid == -1) {
-        // Chamfered brushed-titanium cyberdeck chassis with subtle micro-grain
-        float grain = sin(v_world_pos.x * 58.0 + sin(v_world_pos.z * 9.0)) * 0.015;
-        albedo = u_chassis_col + vec3(grain);
-        metallic = 0.62;
-        // Subtle glowing bezel edge highlight
-        if (part > 0.5) {
-            emissive += mix(u_accent_sec, u_accent_pri, u_wpm_energy * 0.45) * 0.18 * fx;
-        }
+        // CNC anodized metal or textured matte powder-coat polymer case
+        float grain = sin(v_world_pos.x * 92.0 + sin(v_world_pos.z * 7.0) * 1.5) * 0.008;
+        albedo = u_chassis_col * (1.0 - 0.18 * step(0.5, -N.y)) + vec3(grain);
+        rough = (part > 0.5) ? 0.16 : rough;
+        metallic = mix(0.78, 0.26, smoothstep(0.35, 0.45, rough));
     } else if (kid == -2) {
-        // Recessed matte carbon PCB plate under switches
-        albedo = u_chassis_col * 0.45;
+        // Stealth matte carbon PCB switch plate / braided TRRS cable jacket
+        albedo = u_chassis_col * 0.28;
         metallic = 0.15;
-        // Subtle cyber circuit grid etched into the switch plate
-        vec2 g = abs(fract(v_world_pos.xz * 2.0) - 0.5);
-        float trace = smoothstep(0.46, 0.5, max(g.x, g.y));
-        emissive += u_accent_sec * trace * 0.10 * fx;
+        rough = 0.78;
+        if (part < 0.5) {
+            vec2 g = abs(fract(v_world_pos.xz * 2.0) - 0.5);
+            float trace = smoothstep(0.475, 0.5, max(g.x, g.y));
+            emissive += u_accent_sec * trace * 0.055 * fx;
+        }
     } else if (kid == -3) {
-        // Glowing neon chassis lightbars & side capacitor strips
-        float pulse = 0.72 + 0.28 * sin(u_time * (3.2 + u_wpm_energy * 5.0) + v_world_pos.x * 0.6);
-        vec3 rail = (part > 0.5) ? u_accent_pri : mix(u_accent_sec, u_accent_pri, u_wpm_energy);
-        frag_color = vec4(rail * (0.95 + 0.45 * pulse), 1.0);
+        // Optical lightpipe & hardware status LED indicators (live customizable RGB!)
+        float breath = 0.82 + 0.18 * sin(u_time * (2.6 + u_wpm_energy * 4.5) + v_world_pos.x * 0.35);
+        vec3 pipe;
+        if (part > 1.5) {
+            pipe = u_accent_ter * (1.10 + 0.30 * sin(u_time * 3.5));
+        } else if (part > 0.5) {
+            pipe = u_accent_pri * (0.90 + 0.35 * breath);
+        } else {
+            pipe = mix(u_accent_sec, u_accent_pri, u_wpm_energy) * (0.90 + 0.35 * breath);
+        }
+        frag_color = vec4(clamp(pipe, 0.0, 1.0), 1.0);
         return;
+    } else if (kid == -4) {
+        // Machined brushed aluminum/silver connectors (TRRS barrels, knobs, hex standoffs)
+        albedo = vec3(0.76, 0.79, 0.84);
+        metallic = 0.94;
+        rough = 0.18;
+    } else if (kid == -5) {
+        // Warm copper/brass Phillips case screws (matching user's Totem photo!)
+        albedo = vec3(0.72, 0.44, 0.18);
+        metallic = 0.92;
+        rough = 0.22;
+    } else if (kid == -6) {
+        // Glossy tinted OLED cover glass (Corne & Sofle inner display modules!)
+        albedo = vec3(0.03, 0.04, 0.06);
+        metallic = 0.45;
+        rough = 0.08;
+        float scan = smoothstep(0.42, 0.5, abs(fract(v_world_pos.z * 7.0) - 0.5));
+        emissive += u_accent_sec * (0.14 + 0.14 * scan) * fx;
     } else if (kid >= 0 && kid < 64) {
         vec3 ktint = u_key_tint[kid].rgb;
         float kglow = u_key_glow[kid];
+        ao = mix(0.48, 1.0, smoothstep(0.05, 0.30, v_world_pos.y));
         if (part > 2.5) {
-            // Translucent under-switch RGB polycarbonate diffuser collar
-            float ring_e = 0.16 + kglow * 1.15;
-            vec3 collar = mix(ktint, u_accent_sec, 0.25) * ring_e;
-            frag_color = vec4(collar, 1.0);
+            float ring_e = 0.12 + kglow * 1.35;
+            vec3 collar = mix(ktint, u_accent_sec, 0.22) * ring_e;
+            frag_color = vec4(clamp(collar, 0.0, 1.0), 1.0);
             return;
         } else if (part > 1.5) {
-            // Concave sculpted top dish of mechanical keycap
             albedo = ktint;
-            metallic = 0.22;
-            emissive += ktint * (kglow * 0.34 * fx);
+            metallic = 0.14;
+            rough = 0.38;
+            emissive += ktint * (kglow * 0.24 * fx);
         } else if (part > 0.5) {
-            // 4-way chamfered bevel rim (catches crisp studio & neon specular!)
-            albedo = mix(ktint, u_accent_sec, 0.12);
-            metallic = 0.52;
-            emissive += mix(ktint, u_accent_sec, 0.35) * (0.08 + kglow * 0.52) * fx;
+            albedo = mix(ktint, vec3(0.85, 0.90, 0.98), 0.10);
+            metallic = 0.68;
+            rough = 0.15;
+            emissive += mix(ktint, u_accent_pri, 0.25) * (0.04 + kglow * 0.45) * fx;
         } else {
-            // Tapered lower mechanical skirt
-            albedo = ktint * 0.62;
-            metallic = 0.28;
-            emissive += ktint * (kglow * 0.22 * fx);
+            albedo = ktint * 0.52;
+            metallic = 0.22;
+            rough = 0.54;
+            emissive += ktint * (kglow * 0.18 * fx);
         }
     }
 
-    // Dual-key studio + cyberpunk neon directional lighting
-    vec3 L_key = normalize(vec3(-0.45, 0.85, 0.55));
-    vec3 L_rim = normalize(vec3(0.65, 0.48, -0.75));
-    vec3 C_key = (u_is_light > 0.5) ? vec3(1.0, 0.99, 0.96) : vec3(0.86, 0.94, 1.0);
-    vec3 C_rim = mix(u_accent_ter, u_accent_sec, 0.55) * (0.65 + 0.45 * fx);
+    vec3 L_key = normalize(vec3(-0.38, 0.90, 0.48));
+    vec3 L_rim = normalize(vec3(0.55, 0.42, -0.82));
+    vec3 C_key = (u_is_light > 0.5) ? vec3(1.0, 0.99, 0.97) : vec3(0.92, 0.95, 1.00);
+    vec3 C_rim = mix(u_accent_sec, vec3(0.85, 0.92, 1.0), 0.45) * (0.48 + 0.30 * fx);
 
     float diff_key = max(dot(N, L_key), 0.0);
     float diff_rim = max(dot(N, L_rim), 0.0);
 
-    vec3 H_key = normalize(L_key + V);
-    vec3 H_rim = normalize(L_rim + V);
-    float shininess = mix(96.0, 14.0, rough);
-    float spec_key = pow(max(dot(N, H_key), 0.0), shininess) * mix(0.28, 0.85, metallic);
-    float spec_rim = pow(max(dot(N, H_rim), 0.0), shininess * 0.6) * 0.55;
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - NoV, 5.0);
 
-    // Fresnel metallic grazing edge sheen
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-    vec3 rim_fresnel = mix(u_accent_sec, u_accent_pri, u_wpm_energy * 0.5) * fresnel * (0.38 * fx) * (1.0 - u_is_light * 0.75);
+    float D_key = ggx_spec(N, V, L_key, rough);
+    float D_rim = ggx_spec(N, V, L_rim, max(rough, 0.22));
+    vec3 spec_key = C_key * F * (D_key * 0.26 * diff_key);
+    vec3 spec_rim = C_rim * F * (D_rim * 0.22 * diff_rim) * (1.0 - u_is_light * 0.65);
 
-    // Dynamic 3D Point Light hovering above active/struck key!
+    vec3 env_rim = mix(vec3(0.32, 0.44, 0.62), u_accent_sec, 0.35 * fx) * F * (0.28 * (1.0 - u_is_light * 0.75));
+
     vec3 dyn_contrib = vec3(0.0);
     if (u_dyn_light_pos.w > 0.01) {
         vec3 to_l = u_dyn_light_pos.xyz - v_world_pos;
-        float dist = length(to_l);
-        vec3 L_dyn = to_l / max(dist, 0.001);
-        float atten = u_dyn_light_pos.w / (1.0 + 0.28 * dist * dist);
+        float dist2 = dot(to_l, to_l);
+        vec3 L_dyn = to_l * inversesqrt(max(dist2, 0.0001));
+        float atten = u_dyn_light_pos.w / (1.0 + 0.36 * dist2);
         float d_dyn = max(dot(N, L_dyn), 0.0);
-        vec3 H_dyn = normalize(L_dyn + V);
-        float s_dyn = pow(max(dot(N, H_dyn), 0.0), 36.0) * 0.75;
-        dyn_contrib = u_dyn_light_col * (albedo * d_dyn * 1.45 + vec3(s_dyn)) * atten;
+        float s_dyn = ggx_spec(N, V, L_dyn, max(rough, 0.20)) * 0.22;
+        dyn_contrib = u_dyn_light_col * (albedo * d_dyn * 1.25 + vec3(s_dyn)) * atten;
     }
 
-    // Expanding 3D energy shockwave sweeping across real 3D geometry
     if (u_shockwave.w > 0.01 && fx > 0.05) {
         float d_wave = abs(length(v_world_pos.xz - u_shockwave.xy) - u_shockwave.z);
-        float ring = smoothstep(0.65, 0.0, d_wave) * u_shockwave.w * fx;
-        emissive += mix(u_accent_sec, u_accent_pri, 0.5) * ring * 0.65;
+        float ring = smoothstep(0.55, 0.0, d_wave) * u_shockwave.w * fx;
+        emissive += mix(u_accent_sec, u_accent_pri, 0.45) * ring * 0.55;
     }
 
-    vec3 ambient = albedo * ((u_is_light > 0.5) ? 0.58 : 0.34);
+    vec3 ambient = albedo * ao * ((u_is_light > 0.5) ? 0.56 : 0.24);
     vec3 col = ambient
-        + albedo * (C_key * diff_key * 0.92 + C_rim * diff_rim * 0.42)
-        + C_key * spec_key
-        + C_rim * spec_rim * (1.0 - u_is_light * 0.65)
-        + rim_fresnel
+        + albedo * ao * (1.0 - metallic * 0.55) * (C_key * diff_key * 0.88 + C_rim * diff_rim * 0.34)
+        + spec_key
+        + spec_rim
+        + env_rim * ao
         + dyn_contrib
         + emissive;
 
-    // Gentle Reinhard filmic highlight compression so bright neon stays crisp
-    col = col / (col + vec3(0.45)) * 1.38;
+    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
     frag_color = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 "#;
 
 impl CyberMesh3DRenderer {
-    pub fn new(gl: &glow::Context, layout: &KeyboardLayout) -> Result<Self, String> {
+    pub fn new(gl: &glow::Context, geom: &DeckGeometry) -> Result<Self, String> {
         let header = if cfg!(target_arch = "wasm32") || gl.version().is_embedded {
             "#version 300 es\nprecision highp float;\n"
         } else {
@@ -274,8 +904,7 @@ impl CyberMesh3DRenderer {
         };
         let vert_src = format!("{header}{MESH_VERT_BODY}");
         let frag_src = format!("{header}{MESH_FRAG_BODY}");
-
-        let vertices = build_cyberdeck_polyhedral_mesh(layout);
+        let vertices = build_deck_mesh(geom);
 
         unsafe {
             let program = gl.create_program().map_err(|e| format!("mesh create_program: {e}"))?;
@@ -301,12 +930,7 @@ impl CyberMesh3DRenderer {
 
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-
-            let raw_bytes = core::slice::from_raw_parts(
-                vertices.as_ptr() as *const u8,
-                vertices.len() * core::mem::size_of::<MeshVertex>(),
-            );
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STATIC_DRAW);
+            upload_verts(gl, &vertices);
 
             let stride = core::mem::size_of::<MeshVertex>() as i32;
             gl.enable_vertex_attrib_array(0);
@@ -340,11 +964,27 @@ impl CyberMesh3DRenderer {
                 vao,
                 vbo,
                 vertex_count: vertices.len() as i32,
+                current_model: geom.model,
             })
         }
     }
 
-    pub fn paint(&self, gl: &glow::Context, u: &DeckMeshUniforms) {
+    pub fn ensure_model(&mut self, gl: &glow::Context, geom: &DeckGeometry) {
+        if self.current_model == geom.model {
+            return;
+        }
+        let vertices = build_deck_mesh(geom);
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            upload_verts(gl, &vertices);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+        self.vertex_count = vertices.len() as i32;
+        self.current_model = geom.model;
+    }
+
+    pub fn paint(&mut self, gl: &glow::Context, geom: &DeckGeometry, u: &DeckMeshUniforms) {
+        self.ensure_model(gl, geom);
         unsafe {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LESS);
@@ -402,7 +1042,8 @@ impl CyberMesh3DRenderer {
                 gl.uniform_1_f32_slice(Some(loc), &u.key_glow);
             }
             if let Some(loc) = &self.u_key_tint {
-                let flat: &[f32] = core::slice::from_raw_parts(u.key_tint.as_ptr() as *const f32, 64 * 4);
+                let flat: &[f32] =
+                    core::slice::from_raw_parts(u.key_tint.as_ptr() as *const f32, 64 * 4);
                 gl.uniform_4_f32_slice(Some(loc), flat);
             }
 
@@ -411,7 +1052,6 @@ impl CyberMesh3DRenderer {
             gl.bind_vertex_array(None);
             gl.use_program(None);
 
-            // Restore clean egui_glow state
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
             gl.enable(glow::BLEND);
@@ -424,6 +1064,16 @@ impl CyberMesh3DRenderer {
             gl.delete_buffer(self.vbo);
             gl.delete_vertex_array(self.vao);
         }
+    }
+}
+
+unsafe fn upload_verts(gl: &glow::Context, vertices: &[MeshVertex]) {
+    unsafe {
+        let raw_bytes = core::slice::from_raw_parts(
+            vertices.as_ptr() as *const u8,
+            vertices.len() * core::mem::size_of::<MeshVertex>(),
+        );
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STATIC_DRAW);
     }
 }
 
@@ -445,18 +1095,18 @@ unsafe fn compile_mesh_shader(
     }
 }
 
-/// Schedule the real 3D hardware-depth-buffered cyberdeck mesh pass inside `rect`.
 pub fn paint_cyber_mesh_3d(
     painter: &egui::Painter,
     rect: egui::Rect,
     renderer: &Arc<Mutex<Option<CyberMesh3DRenderer>>>,
+    geom: Arc<DeckGeometry>,
     uniforms: DeckMeshUniforms,
 ) {
     let renderer_ref = Arc::clone(renderer);
     let callback = egui_glow::CallbackFn::new(move |_info, painter| {
-        if let Ok(guard) = renderer_ref.lock() {
-            if let Some(ref mesh) = *guard {
-                mesh.paint(painter.gl(), &uniforms);
+        if let Ok(mut guard) = renderer_ref.lock() {
+            if let Some(ref mut mesh) = *guard {
+                mesh.paint(painter.gl(), &geom, &uniforms);
             }
         }
     });
@@ -467,173 +1117,493 @@ pub fn paint_cyber_mesh_3d(
 }
 
 // -----------------------------------------------------------------------------
-// Pure-Rust Procedural Polyhedral 3D Mesh Builder (Beveled CAD Geometry!)
+// Procedural 3D Hardware Geometry Generators for ALL 8 Unlockable Decks!
 // -----------------------------------------------------------------------------
 
-fn build_cyberdeck_polyhedral_mesh(layout: &KeyboardLayout) -> Vec<MeshVertex> {
-    let mut verts = Vec::with_capacity(28_000);
+fn build_deck_mesh(geom: &DeckGeometry) -> Vec<MeshVertex> {
+    let mut verts = Vec::with_capacity(30_000);
 
-    // 1. Chamfered brushed-titanium Cyberpunk 2077 cyberdeck outer frame
-    // Main lower deck body (-7.96..7.96, y: -0.56..-0.02, z: -2.92..2.94)
-    push_chamfered_prism(
-        &mut verts,
-        -7.96, 7.96,
-        -0.56, -0.02,
-        -2.92, 2.94,
-        0.16, 0.12,
-        [-1.0, 0.0, 0.32],
-        [-1.0, 1.0, 0.18],
-    );
+    // 1. Custom Physical Enclosure per Deck Model
+    match geom.model {
+        DeckModelId::Slab60 => build_slab60_chassis(&mut verts),
+        DeckModelId::TotemSplit38 => build_totem_split_chassis(&mut verts),
+        DeckModelId::Corne42 => build_corne42_chassis(&mut verts),
+        DeckModelId::Sweep34 => build_sweep34_chassis(&mut verts),
+        DeckModelId::Ortho48 => build_ortho48_chassis(&mut verts),
+        DeckModelId::Sofle58 => build_sofle58_chassis(&mut verts),
+        DeckModelId::AliceErgo => build_alice_chassis(&mut verts),
+        DeckModelId::Dactyl2077 => build_dactyl_chassis(&mut verts),
+    }
 
-    // Four raised perimeter bezel rails forming a real recessed mechanical switch cavity!
-    // Back bezel rail
-    push_chamfered_prism(
-        &mut verts,
-        -7.92, 7.92, -0.04, 0.18, -2.90, -2.54, 0.06, 0.05,
-        [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16],
-    );
-    // Front wrist-lip bezel rail (slightly lower angled profile)
-    push_chamfered_prism(
-        &mut verts,
-        -7.92, 7.92, -0.04, 0.12, 2.54, 2.92, 0.06, 0.05,
-        [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16],
-    );
-    // Left wing bezel rail
-    push_chamfered_prism(
-        &mut verts,
-        -7.92, -7.54, -0.04, 0.16, -2.56, 2.56, 0.05, 0.05,
-        [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16],
-    );
-    // Right wing bezel rail
-    push_chamfered_prism(
-        &mut verts,
-        7.54, 7.92, -0.04, 0.16, -2.56, 2.56, 0.05, 0.05,
-        [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16],
-    );
-
-    // 2. Recessed matte carbon PCB switch plate sitting inside the bezel well
-    push_box(
-        &mut verts,
-        -7.55, 7.55,
-        -0.06, 0.01,
-        -2.55, 2.55,
-        [-2.0, 0.0, 0.85],
-    );
-
-    // 3. Glowing neon front lightbar & dual side energy capacitor conduits
-    push_box(
-        &mut verts,
-        -7.55, 7.55,
-        -0.32, -0.22,
-        2.92, 2.99,
-        [-3.0, 0.0, 0.1],
-    );
-    push_box(
-        &mut verts,
-        -8.02, -7.95,
-        -0.28, -0.18,
-        -2.20, 2.20,
-        [-3.0, 1.0, 0.1],
-    );
-    push_box(
-        &mut verts,
-        7.95, 8.02,
-        -0.28, -0.18,
-        -2.20, 2.20,
-        [-3.0, 1.0, 0.1],
-    );
-
-    // 4. All 61 individually articulated 3D Sculpted Beveled Mechanical Keycaps!
-    for key in &layout.keys {
-        let kid = key.index as f32;
-        let gap = 0.068;
-        let x0 = key.x - 7.5 + gap;
-        let x1 = key.x + key.width - 7.5 - gap;
-        let z0 = key.y - 2.5 + gap;
-        let z1 = key.y + key.height - 2.5 - gap;
-
-        // Translucent RGB under-switch diffuser collar seated on PCB plate
-        push_box(
-            &mut verts,
-            x0 + 0.03, x1 - 0.03,
-            0.01, 0.085,
-            z0 + 0.03, z1 - 0.03,
-            [kid, 3.0, 0.25],
-        );
-
-        // Sculpted mechanical keycap:
-        // Tier A: Tapered lower skirt (`y: 0.07 -> 0.34`, inset `0.0 -> 0.075`)
-        // Tier B: 4-way chamfered top bevel (`y: 0.34 -> 0.42`, inset `0.075 -> 0.125`)
-        // Tier C: Concave spherical-dish sculpted top surface (4-quad recessed center at `y = 0.395`!)
-        push_sculpted_keycap(&mut verts, x0, x1, z0, z1, kid);
+    // 2. Sculpted Articulated 3D Mechanical Keycaps transformed into each deck's 3D pose!
+    for opt in &geom.keys {
+        if let Some(pose) = opt {
+            push_keycap_with_pose(&mut verts, pose);
+        }
     }
 
     verts
 }
 
-/// Build one sculpted mechanical keycap with tapered skirt, 4-way bevel rim, and concave finger dish.
-fn push_sculpted_keycap(verts: &mut Vec<MeshVertex>, x0: f32, x1: f32, z0: f32, z1: f32, kid: f32) {
-    let y_bot = 0.075;
-    let y_mid = 0.345;
-    let y_top = 0.425;
-    let y_dish = 0.392; // Subtle ergonomic spherical finger dish
+fn build_slab60_chassis(verts: &mut Vec<MeshVertex>) {
+    push_chamfered_prism(
+        verts, -7.96, 7.96, -0.56, -0.02, -2.92, 2.94, 0.16, 0.12,
+        [-1.0, 0.0, 0.32], [-1.0, 1.0, 0.18],
+    );
+    push_chamfered_prism(verts, -7.92, 7.92, -0.04, 0.18, -2.90, -2.54, 0.06, 0.05, [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16]);
+    push_chamfered_prism(verts, -7.92, 7.92, -0.04, 0.12, 2.54, 2.92, 0.06, 0.05, [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16]);
+    push_chamfered_prism(verts, -7.92, -7.54, -0.04, 0.16, -2.56, 2.56, 0.05, 0.05, [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16]);
+    push_chamfered_prism(verts, 7.54, 7.92, -0.04, 0.16, -2.56, 2.56, 0.05, 0.05, [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16]);
+    push_box(verts, -7.55, 7.55, -0.06, 0.01, -2.55, 2.55, [-2.0, 0.0, 0.85]);
+    push_box(verts, -7.55, 7.55, -0.32, -0.22, 2.92, 2.99, [-3.0, 0.0, 0.1]);
+    push_box(verts, -8.02, -7.95, -0.28, -0.18, -2.20, 2.20, [-3.0, 1.0, 0.1]);
+    push_box(verts, 7.95, 8.02, -0.28, -0.18, -2.20, 2.20, [-3.0, 1.0, 0.1]);
+}
 
-    let ins_mid = 0.072;
-    let ins_top = 0.122;
+/// Low-Profile Split Column-Staggered Ergonomic Hardware Enclosure (directly inspired by user's photo!):
+/// Two angled stealth matte-black halves, splayed pinky wings, curved thumb wings,
+/// dual crimson corner status LEDs, brushed silver TRRS jacks, arched braided interconnect cable,
+/// and left-flank USB-C connector!
+fn build_totem_split_chassis(verts: &mut Vec<MeshVertex>) {
+    let half_gap_x = 4.35f32;
+    let splay = 0.19f32;
+
+    for side in [-1.0f32, 1.0f32] {
+        let yaw = -side * splay;
+        let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+            let c = (side * splay).cos();
+            let s = (side * splay).sin();
+            [side * half_gap_x + (lx * c - lz * s), ly, (lx * s + lz * c) - 0.20]
+        };
+
+        // Main low-profile textured charcoal stepped split case (matches user's Totem photo!)
+        push_transformed_box(
+            verts,
+            -2.88, 2.75, -0.26, 0.02, -1.85, 2.02,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.44],
+        );
+        // Sculpted curved thumb-cluster extension plate (seats all 3 curved thumb keys cleanly)
+        let thumb_x0 = if side < 0.0 { 0.02 } else { -3.38 };
+        let thumb_x1 = if side < 0.0 { 3.38 } else { -0.02 };
+        push_transformed_box(
+            verts,
+            thumb_x0, thumb_x1, -0.26, 0.02, 1.70, 3.48,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.44],
+        );
+        // Outer splayed pinky wing housing tucked beside A/Z
+        let wing_x = side * 3.16;
+        push_transformed_box(
+            verts,
+            -0.62, 0.62, -0.26, 0.02, -0.62, 0.62,
+            to_world(wing_x, 0.0, 1.48), [0.0, yaw - side * 0.18, 0.0],
+            [-1.0, 0.0, 0.44],
+        );
+        // Warm copper/brass top Phillips screws (visible on top rim of user's real Totem!)
+        for sx in [-1.05f32, 2.02] {
+            let screw_x = if side < 0.0 { sx } else { -sx };
+            push_transformed_box(
+                verts,
+                -0.13, 0.13, 0.01, 0.07, -0.13, 0.13,
+                to_world(screw_x, 0.0, -1.62), [0.0, yaw, 0.0],
+                [-5.0, 0.0, 0.22],
+            );
+        }
+        // Iconic glowing crimson hardware LED pip in outer top corner
+        push_transformed_box(
+            verts,
+            -0.13, 0.13, 0.01, 0.06, -0.13, 0.13,
+            to_world(side * 2.48, 0.0, -1.42), [0.0, yaw, 0.0],
+            [-3.0, 2.0, 0.1],
+        );
+        // Subtle front accent strip
+        push_transformed_box(
+            verts,
+            -2.55, 2.55, -0.18, -0.11, 2.01, 2.06,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-3.0, 0.0, 0.1],
+        );
+        // Brushed silver TRRS jack plug protruding from top inner edge
+        let jack_x = -side * 1.92;
+        push_transformed_box(
+            verts,
+            -0.13, 0.13, -0.18, -0.02, -0.78, 0.0,
+            to_world(jack_x, 0.0, -1.85), [0.0, yaw, 0.0],
+            [-4.0, 0.0, 0.18],
+        );
+    }
+
+    // Left-flank USB-C plug housing
+    let left_usb_pos = {
+        let c = (-splay).cos();
+        let s = (-splay).sin();
+        [-half_gap_x + (-2.88 * c - (-1.05) * s), -0.12, (-2.88 * s + (-1.05) * c) - 0.20]
+    };
+    push_transformed_box(
+        verts,
+        -0.95, 0.0, -0.13, 0.13, -0.19, 0.19,
+        left_usb_pos, [0.0, splay, 0.0],
+        [-2.0, 1.0, 0.55],
+    );
+
+    // 3D Curved Braided TRRS Interconnect Cable arching naturally between split halves
+    let p_start = {
+        let c = (-splay).cos();
+        let s = (-splay).sin();
+        [-half_gap_x + (1.92 * c - (-2.62) * s), -0.10, (1.92 * s + (-2.62) * c) - 0.20]
+    };
+    let p_end = {
+        let c = splay.cos();
+        let s = splay.sin();
+        [half_gap_x + (-1.92 * c - (-2.62) * s), -0.10, (-1.92 * s + (-2.62) * c) - 0.20]
+    };
+    let segs = 14usize;
+    let mut prev = p_start;
+    for i in 1..=segs {
+        let t = (i as f32) / (segs as f32);
+        let x = p_start[0] + (p_end[0] - p_start[0]) * t;
+        let z = p_start[2] - (t * std::f32::consts::PI).sin() * 1.45;
+        let y = -0.10 + (t * std::f32::consts::PI).sin() * 0.08;
+        let cur = [x, y, z];
+        push_cable_segment(verts, prev, cur, 0.075, [-2.0, 1.0, 0.72]);
+        prev = cur;
+    }
+}
+
+fn build_corne42_chassis(verts: &mut Vec<MeshVertex>) {
+    let gap = 4.65f32;
+    let splay = 0.12f32;
+    for side in [-1.0f32, 1.0f32] {
+        let yaw = -side * splay;
+        let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+            let c = (side * splay).cos();
+            let s = (side * splay).sin();
+            [side * gap + (lx * c - lz * s), ly, (lx * s + lz * c) - 0.15]
+        };
+        // Main 6-col Corne plate + inner OLED microcontroller deck
+        let (x0, x1) = if side < 0.0 { (-3.45, 3.95) } else { (-3.95, 3.45) };
+        push_transformed_box(
+            verts, x0, x1, -0.32, 0.02, -1.78, 2.02,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.34],
+        );
+        // Thumb deck wing
+        let tx0 = if side < 0.0 { 0.45 } else { -3.95 };
+        let tx1 = if side < 0.0 { 3.95 } else { -0.45 };
+        push_transformed_box(
+            verts, tx0, tx1, -0.32, 0.02, 1.65, 3.30,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.34],
+        );
+        // Glossy tinted OLED screen glass on inner edge of each Corne half!
+        let oled_x = -side * 3.42;
+        push_transformed_box(
+            verts, -0.42, 0.42, 0.02, 0.16, -1.25, 0.55,
+            to_world(oled_x, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-6.0, 0.0, 0.08],
+        );
+        // Underglow diffuser strip
+        push_transformed_box(
+            verts, -3.2, 3.2, -0.26, -0.18, 2.01, 2.08,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-3.0, 0.0, 0.1],
+        );
+    }
+    // Braided TRRS bridge
+    let mut prev = [-1.40, -0.12, -1.85];
+    for i in 1..=12 {
+        let t = (i as f32) / 12.0;
+        let cur = [-1.40 + 2.80 * t, -0.12, -1.85 - (t * std::f32::consts::PI).sin() * 1.15];
+        push_cable_segment(verts, prev, cur, 0.072, [-2.0, 1.0, 0.72]);
+        prev = cur;
+    }
+}
+
+fn build_sweep34_chassis(verts: &mut Vec<MeshVertex>) {
+    let gap = 3.95f32;
+    let splay = 0.24f32;
+    for side in [-1.0f32, 1.0f32] {
+        let yaw = -side * splay;
+        let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+            let c = (side * splay).cos();
+            let s = (side * splay).sin();
+            [side * gap + (lx * c - lz * s), ly, (lx * s + lz * c) - 0.15]
+        };
+        // Ultra-thin 3mm frameless Sweep PCB plate
+        push_transformed_box(
+            verts, -2.58, 2.58, -0.16, 0.02, -1.70, 2.15,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.36],
+        );
+        let tx0 = if side < 0.0 { 0.75 } else { -3.05 };
+        let tx1 = if side < 0.0 { 3.05 } else { -0.75 };
+        push_transformed_box(
+            verts, tx0, tx1, -0.16, 0.02, 1.75, 3.05,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.36],
+        );
+        // Tiny amber wireless status LED
+        push_transformed_box(
+            verts, -0.10, 0.10, 0.01, 0.05, -0.10, 0.10,
+            to_world(-side * 2.1, 0.0, -1.35), [0.0, yaw, 0.0],
+            [-3.0, 1.0, 0.1],
+        );
+    }
+}
+
+fn build_sofle58_chassis(verts: &mut Vec<MeshVertex>) {
+    let gap = 4.75f32;
+    let splay = 0.11f32;
+    for side in [-1.0f32, 1.0f32] {
+        let yaw = -side * splay;
+        let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+            let c = (side * splay).cos();
+            let s = (side * splay).sin();
+            [side * gap + (lx * c - lz * s), ly, (lx * s + lz * c) - 0.10]
+        };
+        let (x0, x1) = if side < 0.0 { (-3.35, 3.98) } else { (-3.98, 3.35) };
+        push_transformed_box(
+            verts, x0, x1, -0.36, 0.02, -2.35, 2.42,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.32],
+        );
+        let tx0 = if side < 0.0 { -0.25 } else { -4.05 };
+        let tx1 = if side < 0.0 { 4.05 } else { 0.25 };
+        push_transformed_box(
+            verts, tx0, tx1, -0.36, 0.02, 2.10, 3.65,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.32],
+        );
+        // OLED cover glass on inner upper corner
+        let oled_x = -side * 3.45;
+        push_transformed_box(
+            verts, -0.40, 0.40, 0.02, 0.18, -1.95, -0.15,
+            to_world(oled_x, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-6.0, 0.0, 0.08],
+        );
+        // REAL 3D Machined Brushed-Silver Cylindrical Rotary Encoder Knob!
+        let knob_base = to_world(-side * 3.48, 0.02, 1.25);
+        let knob_top = [knob_base[0], knob_base[1] + 0.56, knob_base[2]];
+        push_cable_segment(verts, knob_base, knob_top, 0.34, [-4.0, 0.0, 0.16]);
+        push_transformed_box(
+            verts, -0.26, 0.26, 0.54, 0.60, -0.26, 0.26,
+            knob_base, [0.0, yaw, 0.0],
+            [-4.0, 0.0, 0.16],
+        );
+        push_transformed_box(
+            verts, -3.1, 3.1, -0.26, -0.18, 2.41, 2.48,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-3.0, 0.0, 0.1],
+        );
+    }
+    let mut prev = [-1.40, -0.14, -2.35];
+    for i in 1..=12 {
+        let t = (i as f32) / 12.0;
+        let cur = [-1.40 + 2.80 * t, -0.14, -2.35 - (t * std::f32::consts::PI).sin() * 1.1];
+        push_cable_segment(verts, prev, cur, 0.075, [-2.0, 1.0, 0.72]);
+        prev = cur;
+    }
+}
+
+fn build_ortho48_chassis(verts: &mut Vec<MeshVertex>) {
+    push_chamfered_prism(
+        verts, -6.58, 6.58, -0.48, -0.02, -2.42, 2.42, 0.14, 0.10,
+        [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16],
+    );
+    push_box(verts, -6.22, 6.22, -0.05, 0.01, -2.10, 2.10, [-2.0, 0.0, 0.85]);
+    // 4 machined silver corner hex standoffs
+    for (sx, sz) in [(-6.34, -2.18), (6.34, -2.18), (-6.34, 2.18), (6.34, 2.18)] {
+        push_box(verts, sx - 0.12, sx + 0.12, -0.02, 0.10, sz - 0.12, sz + 0.12, [-4.0, 0.0, 0.18]);
+    }
+    push_box(verts, -6.10, 6.10, -0.28, -0.20, 2.41, 2.48, [-3.0, 1.0, 0.1]);
+}
+
+fn build_alice_chassis(verts: &mut Vec<MeshVertex>) {
+    let angle = 0.19f32;
+    for side in [-1.0f32, 1.0f32] {
+        let yaw = -side * angle;
+        push_transformed_box(
+            verts,
+            -4.15, 4.15, -0.50, 0.02, -2.85, 2.85,
+            [side * 3.85, 0.0, 0.0], [0.0, yaw, 0.0],
+            [-1.0, 0.0, 0.30],
+        );
+    }
+    // Central angled bridge & glowing LED telemetry spine
+    push_chamfered_prism(
+        verts, -2.8, 2.8, -0.50, 0.02, -2.65, 2.95, 0.12, 0.08,
+        [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16],
+    );
+    push_box(verts, -0.10, 0.10, 0.02, 0.08, -2.20, 1.45, [-3.0, 1.0, 0.1]);
+    push_box(verts, -2.6, 2.6, -0.30, -0.22, 2.94, 3.01, [-3.0, 0.0, 0.1]);
+}
+
+fn build_dactyl_chassis(verts: &mut Vec<MeshVertex>) {
+    let tent_roll = 0.28f32;
+    let yaw_splay = 0.18f32;
+    for side in [-1.0f32, 1.0f32] {
+        // Sculpted tented dark titanium keywell base shell
+        push_transformed_box(
+            verts,
+            -2.95, 2.95, -0.45, 0.05, -2.35, 2.35,
+            [side * 3.85, 0.56, -0.25], [0.0, -side * yaw_splay, -side * tent_roll],
+            [-1.0, 0.0, 0.32],
+        );
+        // Under-shell glowing neural conduit rail
+        push_transformed_box(
+            verts,
+            -2.65, 2.65, -0.50, -0.42, 2.32, 2.40,
+            [side * 3.85, 0.56, -0.25], [0.0, -side * yaw_splay, -side * tent_roll],
+            [-3.0, 0.0, 0.1],
+        );
+        // Suspended thumb cluster pod housing
+        push_transformed_box(
+            verts,
+            -1.25, 1.25, -0.32, 0.02, -0.75, 0.75,
+            [side * 1.62, 0.22, 2.38], [-0.22, -side * 0.36, -side * 0.24],
+            [-1.0, 0.0, 0.32],
+        );
+    }
+    // Braided dark optical bridge cable linking left & right Dactyl shells
+    let mut prev = [-1.45f32, 0.28, -2.15];
+    for i in 1..=10 {
+        let t = (i as f32) / 10.0;
+        let cur = [
+            -1.45 + 2.90 * t,
+            0.28 - (t * std::f32::consts::PI).sin() * 0.12,
+            -2.15 - (t * std::f32::consts::PI).sin() * 0.85,
+        ];
+        push_cable_segment(verts, prev, cur, 0.08, [-2.0, 1.0, 0.65]);
+        prev = cur;
+    }
+}
+
+fn push_keycap_with_pose(verts: &mut Vec<MeshVertex>, pose: &KeyTransform3D) {
+    let kid = pose.key_index as f32;
+    let hw = pose.width * 0.5;
+    let hd = pose.depth * 0.5;
+
+    // Diffuser collar seated right below keycap
+    push_transformed_box(
+        verts,
+        -hw + 0.03, hw - 0.03, 0.01, 0.075, -hd + 0.03, hd - 0.03,
+        pose.center, pose.rot_xyz,
+        [kid, 3.0, 0.25],
+    );
+
+    let y_bot = 0.065;
+    let y_mid = if pose.low_profile { pose.cap_height * 0.72 } else { pose.cap_height * 0.80 };
+    let y_top = pose.cap_height;
+    let y_dish = if pose.low_profile { pose.cap_height - 0.014 } else { pose.cap_height - 0.032 };
+    let ins_mid = if pose.low_profile { 0.035 } else { 0.068 };
+    let ins_top = if pose.low_profile { 0.070 } else { 0.118 };
+
+    let xf = |p: [f32; 3]| pose.transform_point(p);
 
     let b = [
-        [x0, y_bot, z0],
-        [x1, y_bot, z0],
-        [x1, y_bot, z1],
-        [x0, y_bot, z1],
+        xf([-hw, y_bot, -hd]),
+        xf([hw, y_bot, -hd]),
+        xf([hw, y_bot, hd]),
+        xf([-hw, y_bot, hd]),
     ];
     let m = [
-        [x0 + ins_mid, y_mid, z0 + ins_mid],
-        [x1 - ins_mid, y_mid, z0 + ins_mid],
-        [x1 - ins_mid, y_mid, z1 - ins_mid],
-        [x0 + ins_mid, y_mid, z1 - ins_mid],
+        xf([-hw + ins_mid, y_mid, -hd + ins_mid]),
+        xf([hw - ins_mid, y_mid, -hd + ins_mid]),
+        xf([hw - ins_mid, y_mid, hd - ins_mid]),
+        xf([-hw + ins_mid, y_mid, hd - ins_mid]),
     ];
     let t = [
-        [x0 + ins_top, y_top, z0 + ins_top],
-        [x1 - ins_top, y_top, z0 + ins_top],
-        [x1 - ins_top, y_top, z1 - ins_top],
-        [x0 + ins_top, y_top, z1 - ins_top],
+        xf([-hw + ins_top, y_top, -hd + ins_top]),
+        xf([hw - ins_top, y_top, -hd + ins_top]),
+        xf([hw - ins_top, y_top, hd - ins_top]),
+        xf([-hw + ins_top, y_top, hd - ins_top]),
     ];
-    let center = [(x0 + x1) * 0.5, y_dish, (z0 + z1) * 0.5];
+    let center = xf([0.0, y_dish, 0.0]);
 
     let meta_skirt = [kid, 0.0, 0.52];
-    let meta_bevel = [kid, 1.0, 0.18];
-    let meta_dish = [kid, 2.0, 0.34];
+    let meta_bevel = [kid, 1.0, 0.16];
+    let meta_dish = [kid, 2.0, 0.36];
 
-    // 4 tapered lower skirt faces (outward CCW winding!)
-    // Back (-Z): b[1], b[0], m[0], m[1]
+    // Skirt
     push_quad_flat(verts, b[1], b[0], m[0], m[1], meta_skirt);
-    // Right (+X): b[2], b[1], m[1], m[2]
     push_quad_flat(verts, b[2], b[1], m[1], m[2], meta_skirt);
-    // Front (+Z): b[3], b[2], m[2], m[3]
     push_quad_flat(verts, b[3], b[2], m[2], m[3], meta_skirt);
-    // Left (-X): b[0], b[3], m[3], m[0]
     push_quad_flat(verts, b[0], b[3], m[3], m[0], meta_skirt);
-
-    // 4 crisp chamfer bevel faces connecting skirt to top rim
+    // 4-way chamfer bevels
     push_quad_flat(verts, m[1], m[0], t[0], t[1], meta_bevel);
     push_quad_flat(verts, m[2], m[1], t[1], t[2], meta_bevel);
     push_quad_flat(verts, m[3], m[2], t[2], t[3], meta_bevel);
     push_quad_flat(verts, m[0], m[3], t[3], t[0], meta_bevel);
-
-    // Sculpted concave finger dish (4 triangles meeting at gently recessed center with smooth normals!)
-    // Smooth outward normals tilt slightly inward toward the dish center for rich specular roll-off
-    let n_c = [0.0, 1.0, 0.0];
-    let n0 = normalize3([0.14, 0.98, 0.14]);
-    let n1 = normalize3([-0.14, 0.98, 0.14]);
-    let n2 = normalize3([-0.14, 0.98, -0.14]);
-    let n3 = normalize3([0.14, 0.98, -0.14]);
-
-    // Top view CCW around +Y: t[0](-x,-z) -> t[3](-x,+z) -> t[2](+x,+z) -> t[1](+x,-z)
+    // Sculpted dish with transformed smooth normals
+    let n_c = pose.transform_normal([0.0, 1.0, 0.0]);
+    let n0 = pose.transform_normal([0.13, 0.98, 0.13]);
+    let n1 = pose.transform_normal([-0.13, 0.98, 0.13]);
+    let n2 = pose.transform_normal([-0.13, 0.98, -0.13]);
+    let n3 = pose.transform_normal([0.13, 0.98, -0.13]);
     push_tri_smooth(verts, t[0], t[3], center, n0, n3, n_c, meta_dish);
     push_tri_smooth(verts, t[3], t[2], center, n3, n2, n_c, meta_dish);
     push_tri_smooth(verts, t[2], t[1], center, n2, n1, n_c, meta_dish);
     push_tri_smooth(verts, t[1], t[0], center, n1, n0, n_c, meta_dish);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_transformed_box(
+    verts: &mut Vec<MeshVertex>,
+    x0: f32, x1: f32,
+    y0: f32, y1: f32,
+    z0: f32, z1: f32,
+    origin: [f32; 3],
+    rot_xyz: [f32; 3],
+    meta: [f32; 3],
+) {
+    let xf = |p: [f32; 3]| {
+        let r = rotate_euler(p, rot_xyz);
+        [origin[0] + r[0], origin[1] + r[1], origin[2] + r[2]]
+    };
+    let b = [xf([x0, y0, z0]), xf([x1, y0, z0]), xf([x1, y0, z1]), xf([x0, y0, z1])];
+    let t = [xf([x0, y1, z0]), xf([x1, y1, z0]), xf([x1, y1, z1]), xf([x0, y1, z1])];
+    push_quad_flat(verts, b[1], b[0], t[0], t[1], meta);
+    push_quad_flat(verts, b[2], b[1], t[1], t[2], meta);
+    push_quad_flat(verts, b[3], b[2], t[2], t[3], meta);
+    push_quad_flat(verts, b[0], b[3], t[3], t[0], meta);
+    push_quad_flat(verts, t[0], t[3], t[2], t[1], meta);
+    push_quad_flat(verts, b[0], b[1], b[2], b[3], meta);
+}
+
+fn push_cable_segment(
+    verts: &mut Vec<MeshVertex>,
+    a: [f32; 3],
+    b: [f32; 3],
+    radius: f32,
+    meta: [f32; 3],
+) {
+    let dir = normalize3(sub3(b, a));
+    let up = if dir[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let right = normalize3(cross3(dir, up));
+    let real_up = normalize3(cross3(right, dir));
+
+    let sides = 6usize;
+    let ring = |center: [f32; 3]| -> [[f32; 3]; 6] {
+        let mut pts = [[0.0; 3]; 6];
+        for i in 0..sides {
+            let ang = (i as f32) / (sides as f32) * std::f32::consts::TAU;
+            let ca = ang.cos() * radius;
+            let sa = ang.sin() * radius;
+            pts[i] = [
+                center[0] + right[0] * ca + real_up[0] * sa,
+                center[1] + right[1] * ca + real_up[1] * sa,
+                center[2] + right[2] * ca + real_up[2] * sa,
+            ];
+        }
+        pts
+    };
+    let ra = ring(a);
+    let rb = ring(b);
+    for i in 0..sides {
+        let j = (i + 1) % sides;
+        push_quad_flat(verts, ra[i], rb[i], rb[j], ra[j], meta);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -655,19 +1625,15 @@ fn push_chamfered_prism(
         [x1 - bev_xz, y1, z1 - bev_xz],
         [x0 + bev_xz, y1, z1 - bev_xz],
     ];
-    // Sides
     push_quad_flat(verts, b[1], b[0], m[0], m[1], meta_body);
     push_quad_flat(verts, b[2], b[1], m[1], m[2], meta_body);
     push_quad_flat(verts, b[3], b[2], m[2], m[3], meta_body);
     push_quad_flat(verts, b[0], b[3], m[3], m[0], meta_body);
-    // Bevels
     push_quad_flat(verts, m[1], m[0], t[0], t[1], meta_bevel);
     push_quad_flat(verts, m[2], m[1], t[1], t[2], meta_bevel);
     push_quad_flat(verts, m[3], m[2], t[2], t[3], meta_bevel);
     push_quad_flat(verts, m[0], m[3], t[3], t[0], meta_bevel);
-    // Top face (+Y)
     push_quad_flat(verts, t[0], t[3], t[2], t[1], meta_body);
-    // Bottom face (-Y)
     push_quad_flat(verts, b[0], b[1], b[2], b[3], meta_body);
 }
 
@@ -681,12 +1647,12 @@ fn push_box(
 ) {
     let b = [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]];
     let t = [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]];
-    push_quad_flat(verts, b[1], b[0], t[0], t[1], meta); // -Z
-    push_quad_flat(verts, b[2], b[1], t[1], t[2], meta); // +X
-    push_quad_flat(verts, b[3], b[2], t[2], t[3], meta); // +Z
-    push_quad_flat(verts, b[0], b[3], t[3], t[0], meta); // -X
-    push_quad_flat(verts, t[0], t[3], t[2], t[1], meta); // +Y
-    push_quad_flat(verts, b[0], b[1], b[2], b[3], meta); // -Y
+    push_quad_flat(verts, b[1], b[0], t[0], t[1], meta);
+    push_quad_flat(verts, b[2], b[1], t[1], t[2], meta);
+    push_quad_flat(verts, b[3], b[2], t[2], t[3], meta);
+    push_quad_flat(verts, b[0], b[3], t[3], t[0], meta);
+    push_quad_flat(verts, t[0], t[3], t[2], t[1], meta);
+    push_quad_flat(verts, b[0], b[1], b[2], b[3], meta);
 }
 
 fn push_quad_flat(
@@ -724,8 +1690,26 @@ fn push_tri_smooth(
     verts.push(MeshVertex { pos: p2, normal: n2, meta });
 }
 
+fn rotate_euler(p: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
+    // Rotate X (pitch), then Z (roll), then Y (yaw)
+    let (sx, cx) = rot[0].sin_cos();
+    let y1 = p[1] * cx - p[2] * sx;
+    let z1 = p[1] * sx + p[2] * cx;
+    let x1 = p[0];
+
+    let (sz, cz) = rot[2].sin_cos();
+    let x2 = x1 * cz - y1 * sz;
+    let y2 = x1 * sz + y1 * cz;
+    let z2 = z1;
+
+    let (sy, cy) = rot[1].sin_cos();
+    let x3 = x2 * cy + z2 * sy;
+    let z3 = -x2 * sy + z2 * cy;
+    [x3, y2, z3]
+}
+
 // -----------------------------------------------------------------------------
-// Exact Column-Major OpenGL 4x4 Matrix Math (shared by GPU shader & 2D HUD overlay!)
+// Column-Major OpenGL 4x4 Matrix Math
 // -----------------------------------------------------------------------------
 
 pub fn mat4_identity() -> [f32; 16] {
@@ -774,7 +1758,6 @@ pub fn mat4_look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [f32; 16] 
     ]
 }
 
-/// Project a world-space 3D point into `egui::Pos2` using the EXACT same OpenGL `mvp` matrix!
 pub fn project_world_to_rect(mvp: &[f32; 16], p: [f32; 3], rect: egui::Rect) -> Option<(egui::Pos2, f32)> {
     let x = mvp[0] * p[0] + mvp[4] * p[1] + mvp[8] * p[2] + mvp[12];
     let y = mvp[1] * p[0] + mvp[5] * p[1] + mvp[9] * p[2] + mvp[13];
@@ -813,5 +1796,32 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
         [v[0] / len, v[1] / len, v[2] / len]
     } else {
         [0.0, 1.0, 0.0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keybr_engine::keyboard::LayoutId;
+
+    #[test]
+    fn all_eight_decks_build_valid_finite_3d_meshes() {
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        for deck in DeckModelId::ALL {
+            let geom = DeckGeometry::build(deck, &layout);
+            let placed_keys = geom.keys.iter().filter(|k| k.is_some()).count();
+            assert!(
+                placed_keys >= 34,
+                "{deck:?} placed only {placed_keys} keys (expected >= 34)"
+            );
+            let verts = build_deck_mesh(&geom);
+            assert!(!verts.is_empty(), "{deck:?} produced empty mesh");
+            assert_eq!(verts.len() % 3, 0, "{deck:?} vertex count not multiple of 3");
+            for v in &verts {
+                for c in v.pos.iter().chain(v.normal.iter()).chain(v.meta.iter()) {
+                    assert!(c.is_finite(), "{deck:?} contains non-finite vertex component");
+                }
+            }
+        }
     }
 }
