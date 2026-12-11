@@ -547,11 +547,11 @@ pub fn generate_lesson_text_adaptive(
                              dict: &[(&'static str, f64)],
                              rng: &mut Rng|
              -> String {
-                if settings.natural_words && dict.len() >= 10 {
+                if settings.natural_words && dict.len() >= 4 {
                     if let Some(&(w, _)) = rng.weighted_choose(dict, |&(_, s)| s) {
                         return w.to_string();
                     }
-                } else if settings.natural_words && !dict.is_empty() && rng.next_f64() < 0.65 {
+                } else if settings.natural_words && !dict.is_empty() && rng.next_f64() < 0.75 {
                     if let Some(&(w, _)) = rng.weighted_choose(dict, |&(_, s)| s) {
                         return w.to_string();
                     }
@@ -1076,5 +1076,32 @@ mod tests {
         cfg.code_language = CodeLanguage::Rust;
         let code_text = generate_lesson_text(&model, &lk, &cfg, &mut bc, &mut cc, &mut rng);
         assert!(code_text.len() > 40);
+    }
+
+    #[test]
+    fn real_words_guided_mode_never_leaks_pseudo_words_on_initial_six_keys() {
+        let model = test_model();
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        let stats = KeyStatsMap::build(&model.letters, &[]);
+        let cfg = LessonSettings::default(); // natural_words = true
+        let mut lk = compute_lesson_keys(&model, &layout, &stats, &cfg);
+        let dict: std::collections::HashSet<&str> = english_word_lexicon().iter().copied().collect();
+        let mut rng = Rng::from_seed(42);
+        let mut bc = 0;
+        let mut cc = 0;
+
+        // Test every one of the 6 starter keys as focus key — must emit 100% real English words!
+        for focus_idx in 0..6 {
+            for (i, k) in lk.keys.iter_mut().enumerate() {
+                k.is_focused = i == focus_idx;
+            }
+            let text = generate_lesson_text(&model, &lk, &cfg, &mut bc, &mut cc, &mut rng);
+            for w in text.split_whitespace() {
+                assert!(
+                    dict.contains(w),
+                    "focus idx {focus_idx} leaked non-dictionary pseudo-word '{w}' in: {text}"
+                );
+            }
+        }
     }
 }
