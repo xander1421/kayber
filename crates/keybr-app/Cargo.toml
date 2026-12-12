@@ -26,6 +26,10 @@ web-time = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tinyaudio = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
+libc = "0.2"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2.126"
 wasm-bindgen-futures = "0.4"

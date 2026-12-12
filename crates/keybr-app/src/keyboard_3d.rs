@@ -82,6 +82,10 @@ pub struct CyberKeyboard3D {
     rng_state: u32,
     last_preset: CameraPreset,
     focus_dim: f32,
+    /// Optional highlighted physical matrix slot for the interactive ZMK Studio editor.
+    pub studio_selected_pos: Option<usize>,
+    /// Key index clicked on the last frame (clean click without orbit drag).
+    pub last_clicked_key: Option<usize>,
 }
 
 impl CyberKeyboard3D {
@@ -118,6 +122,8 @@ impl CyberKeyboard3D {
             rng_state: 0xC7B3_2077,
             last_preset: CameraPreset::CyberdeckIso,
             focus_dim: 0.0,
+            studio_selected_pos: None,
+            last_clicked_key: None,
         }
     }
 
@@ -458,6 +464,7 @@ impl CyberKeyboard3D {
         layer_override: Option<usize>,
     ) -> Option<usize> {
         self.ensure_geometry(fx.deck_model, layout);
+        self.last_clicked_key = None;
 
         let active_km = custom_keymap.filter(|km| {
             !km.layers.is_empty()
@@ -537,7 +544,21 @@ impl CyberKeyboard3D {
             0
         };
 
-        let (expected_idx, hold_indices): (Option<usize>, Vec<usize>) = if let Some(km) = active_km {
+        let selected_idx = self
+            .studio_selected_pos
+            .and_then(|p| self.geometry.slot_key_index(p));
+        let (expected_idx, hold_indices): (Option<usize>, Vec<usize>) = if let Some(sel) = selected_idx {
+            let holds = active_km
+                .zip(layer_override)
+                .map(|(km, ov)| {
+                    km.layer_triggers(ov)
+                        .into_iter()
+                        .filter_map(|p| self.geometry.slot_key_index(p))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (Some(sel), holds)
+        } else if let Some(km) = active_km {
             if let Some(ov) = layer_override.filter(|&i| i < km.layers.len()) {
                 // When inspecting a specific layer manually, highlight its trigger thumb(s)
                 let holds = km
@@ -768,7 +789,11 @@ impl CyberKeyboard3D {
         let font_mod = FontId::monospace(mod_font);
         let font_sub = FontId::monospace(sub_font);
 
-        let hover_pos = if focus_dim < 0.30 { response.hover_pos() } else { None };
+        let hover_pos = if focus_dim < 0.30 {
+            response.hover_pos().or_else(|| response.interact_pointer_pos())
+        } else {
+            None
+        };
         let mut hovered_key: Option<usize> = None;
         let mut legend_queue: Vec<(f32, Pos2, String, Option<String>, FontId, Color32, Color32)> =
             Vec::with_capacity(layout.keys.len());
@@ -1132,6 +1157,9 @@ impl CyberKeyboard3D {
             );
         }
 
+        if response.clicked() {
+            self.last_clicked_key = hovered_key;
+        }
         hovered_key
     }
 }

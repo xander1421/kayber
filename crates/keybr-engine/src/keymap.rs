@@ -490,6 +490,78 @@ layers:
             format!("POS #{pos} · {}", parts.join("  |  "))
         }
     }
+
+    /// Export this keymap to `keymap-drawer` YAML (`keymap.yaml`) so external tools like
+    /// `TotemOverlay.sh` stay in sync after live ZMK Studio edits.
+    pub fn to_keymap_drawer_yaml(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Exported live from ZMK Studio by keybr-rs\n");
+        if let Some(ref hint) = self.keyboard_hint {
+            out.push_str(&format!("layout: {{zmk_keyboard: {hint}}}\n"));
+        }
+        out.push_str("layers:\n");
+        let row_splits: &[usize] = match self.key_count() {
+            38 => &[10, 10, 12, 6],
+            42 => &[12, 12, 12, 6],
+            34 => &[10, 10, 10, 4],
+            _ => &[10],
+        };
+        for layer in &self.layers {
+            out.push_str(&format!("  {}:\n", layer.name));
+            let mut offset = 0usize;
+            let mut split_idx = 0usize;
+            while offset < layer.keys.len() {
+                let take = row_splits
+                    .get(split_idx)
+                    .copied()
+                    .unwrap_or(10)
+                    .min(layer.keys.len() - offset);
+                split_idx += 1;
+                let items: Vec<String> = layer.keys[offset..offset + take]
+                    .iter()
+                    .map(format_yaml_binding)
+                    .collect();
+                out.push_str(&format!("    - [{}]\n", items.join(", ")));
+                offset += take;
+            }
+        }
+        out
+    }
+}
+
+fn format_yaml_binding(b: &KeymapBinding) -> String {
+    match b.kind {
+        BindingKind::Trans => "{type: trans}".into(),
+        BindingKind::Held => "{type: held}".into(),
+        BindingKind::None => "{type: none}".into(),
+        BindingKind::Normal => {
+            if let Some(ref h) = b.hold {
+                format!("{{t: {}, h: {}}}", yaml_quote(&b.tap), yaml_quote(h))
+            } else {
+                yaml_quote(&b.tap)
+            }
+        }
+    }
+}
+
+fn yaml_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "\"\"".into();
+    }
+    let needs_quote = s.chars().any(|c| {
+        matches!(
+            c,
+            '!' | '@' | '#' | '%' | '^' | '&' | '*' | '{' | '}' | '[' | ']' | ',' | ':' | '"' | '\'' | '\\' | '?' | '=' | '|' | '>' | '<' | '`' | '~'
+        )
+    });
+    if !needs_quote {
+        return s.to_string();
+    }
+    if s == "\"" {
+        return "'\"'".into();
+    }
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 /// Approximate left/right half classification for common split matrix sizes (34, 38, 42, 58).

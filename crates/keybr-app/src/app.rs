@@ -37,6 +37,7 @@ pub enum Page {
     Profile,
     TypingTest,
     Layouts,
+    Studio,
     Multiplayer,
     HighScores,
     Help,
@@ -44,11 +45,12 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Practice,
         Self::Profile,
         Self::TypingTest,
         Self::Layouts,
+        Self::Studio,
         Self::Multiplayer,
         Self::HighScores,
         Self::Help,
@@ -61,6 +63,7 @@ impl Page {
             Self::Profile => "Profile",
             Self::TypingTest => "Test",
             Self::Layouts => "Layouts",
+            Self::Studio => "Studio",
             Self::Multiplayer => "Race",
             Self::HighScores => "Scores",
             Self::Help => "Help",
@@ -177,6 +180,7 @@ pub struct KeybrApp {
     pub keymap_paste_buffer: String,
     pub show_keymap_paste: bool,
     pub keymap_status: String,
+    pub studio: pages::studio::StudioState,
     pub hs_filter_layout: Option<LayoutId>,
     pub hs_filter_mode: Option<TextKind>,
     pub hs_sort_by_wpm: bool,
@@ -402,6 +406,7 @@ impl KeybrApp {
             keymap_paste_buffer: String::new(),
             show_keymap_paste: false,
             keymap_status,
+            studio: pages::studio::StudioState::new(),
             hs_filter_layout: None,
             hs_filter_mode: None,
             hs_sort_by_wpm: false,
@@ -1271,6 +1276,9 @@ impl eframe::App for KeybrApp {
         // 1. Capture raw keystrokes FIRST for minimum keystroke-to-pixel latency!
         self.process_raw_typing_events(ui.ctx(), palette);
 
+        // 1b. Non-blocking poll of live ZMK Studio BLE/USB events (<0.2µs when idle)
+        pages::studio::poll_studio_events(self);
+
         // 2. Step 3D physics, particles, shockwaves, race cars, replay, and timers
         self.tick_realtime(dt, palette);
 
@@ -1359,7 +1367,7 @@ impl eframe::App for KeybrApp {
 
                         // Center zone: balanced single-word navigation tabs
                         let remaining = (ui.available_width() - 230.0).max(0.0);
-                        let est_tabs_w = 456.0;
+                        let est_tabs_w = 518.0;
                         let center_pad = ((remaining - est_tabs_w) * 0.5).max(12.0);
                         ui.add_space(center_pad);
 
@@ -1539,6 +1547,7 @@ impl eframe::App for KeybrApp {
                     Page::Profile => pages::profile::show(self, ui, palette),
                     Page::TypingTest => pages::typing_test::show(self, ui, palette),
                     Page::Layouts => pages::layouts::show(self, ui, palette),
+                    Page::Studio => pages::studio::show(self, ui, palette),
                     Page::Multiplayer => pages::multiplayer::show(self, ui, palette),
                     Page::HighScores => pages::high_scores::show(self, ui, palette),
                     Page::Help => pages::help::show(self, ui, palette),
@@ -1567,6 +1576,9 @@ impl eframe::App for KeybrApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.studio
+            .client
+            .send(crate::zmk_transport::StudioCommand::Disconnect);
         if let Some(gl) = gl {
             self.keyboard_3d.destroy(gl);
             if let Ok(mut guard) = self.shader.lock() {

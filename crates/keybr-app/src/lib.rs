@@ -8,6 +8,7 @@ pub mod cyber_shader;
 pub mod keyboard_3d;
 pub mod pages;
 pub mod theme;
+pub mod zmk_transport;
 
 pub use app::KeybrApp;
 

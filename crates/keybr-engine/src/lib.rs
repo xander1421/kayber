@@ -21,6 +21,7 @@ pub mod rng;
 pub mod settings;
 pub mod storage;
 pub mod text_input;
+pub mod zmk_studio;
 
 use corpus::{LanguageId, word_lexicon};
 use keyboard::KeyboardLayout;
