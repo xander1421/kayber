@@ -12,9 +12,9 @@ use crate::app::KeybrApp;
 use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, paint_identicon};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
+    #[cfg(target_arch = "wasm32")]
     let mut ads_changed = false;
     let mut preview_sound = false;
-    let unlocked_keys = app.lesson_keys.unlocked_count();
 
     centered_scroll_page(ui, SHELL_MAX_W, |ui| {
         // Rebalanced 2-column layout (matched heights, aligned egui::Grid forms)
@@ -149,24 +149,13 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for deck in DeckModelId::ALL {
-                            let ok = app.profile.is_deck_unlocked(deck, unlocked_keys);
-                            let resp = ui.add_enabled_ui(ok, |ui| {
-                                ui.selectable_value(
-                                    &mut app.profile.settings.cyber_fx.deck_model,
-                                    deck,
-                                    deck.label(),
-                                )
-                            });
-                            if !ok {
-                                resp.response
-                                    .on_disabled_hover_text(deck.unlock_requirement_text());
-                            }
+                            ui.selectable_value(
+                                &mut app.profile.settings.cyber_fx.deck_model,
+                                deck,
+                                deck.label(),
+                            );
                         }
                     });
-                    ui.checkbox(
-                        &mut app.profile.sandbox_unlock_all_decks,
-                        "Sandbox Mode: Unlock all 8 3D hardware decks immediately",
-                    );
                     ui.add_space(6.0);
                     crate::pages::practice::show_deck_color_studio(
                         ui,
@@ -177,9 +166,10 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
                 ui.add_space(10.0);
 
+                #[cfg(target_arch = "wasm32")]
                 card_frame(ui, palette.hud_frame(), |ui| {
                     ui.label(
-                        RichText::new("WEB AD SLOTS CONFIG (KEYBR.COM LAYOUT)")
+                        RichText::new("WEB AD SLOTS CONFIG")
                             .monospace()
                             .strong()
                             .size(12.5)
@@ -187,7 +177,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Pluggable 970×90 top + 160×600 left slots on WebAssembly; toggleable locally anytime.")
+                        RichText::new("Optional 970×90 top + 160×600 left slots on WebAssembly; off by default.")
                             .size(11.0)
                             .color(palette.text_secondary),
                     );
@@ -206,7 +196,6 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                             ads_changed |= ui
                                 .checkbox(&mut ads.show_placeholder_in_local_mode, "Web local preview")
                                 .changed();
-                            ui.checkbox(&mut ads.show_desktop_preview, "Desktop preview");
                         });
                         ui.add_space(4.0);
                         egui::Grid::new("account_ads_grid")
@@ -235,6 +224,39 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                     .changed();
                                 ui.end_row();
                             });
+                    });
+                });
+
+                #[cfg(not(target_arch = "wasm32"))]
+                card_frame(ui, palette.hud_frame(), |ui| {
+                    ui.label(
+                        RichText::new("RENDER & ENGINE DIAGNOSTICS")
+                            .monospace()
+                            .strong()
+                            .size(12.5)
+                            .color(palette.accent_secondary),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        ui.label(
+                            RichText::new(format!("CPU UI frame: {:.0} us", app.display_cpu_us))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("Frame rate: {:.0} fps", app.display_fps))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!("Recorded runs: {}", app.profile.results.len()))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
                     });
                 });
             });
@@ -307,23 +329,41 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         app.io_status = "Paste valid JSON (starting with '{') or .kbr hex payload.".into();
                     }
                 }
-                if ui
+                if app.pending_reset_confirm {
+                    ui.label(
+                        RichText::new("Erase all local history?")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.danger),
+                    );
+                    if ui
+                        .button(RichText::new("Confirm Reset").color(palette.danger))
+                        .clicked()
+                    {
+                        app.pending_reset_confirm = false;
+                        app.last_deleted_result = None;
+                        app.profile.results.clear();
+                        app.profile.high_scores.clear();
+                        app.profile.best_ghost = None;
+                        app.profile.unlocked_decks.clear();
+                        app.last_lesson_summary = None;
+                        app.remediation_words.clear();
+                        app.active_drill_chars.clear();
+                        app.session_streak = 0;
+                        app.session_best_streak = 0;
+                        app.rest_remaining_sec = 0.0;
+                        app.recompute_curriculum();
+                        app.regenerate_practice_lesson();
+                        app.io_status = "All local results, unlocks, and history cleared.".into();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        app.pending_reset_confirm = false;
+                    }
+                } else if ui
                     .button(RichText::new("Reset All Progress").color(palette.danger))
                     .clicked()
                 {
-                    app.profile.results.clear();
-                    app.profile.high_scores.clear();
-                    app.profile.best_ghost = None;
-                    app.profile.unlocked_decks.clear();
-                    app.last_lesson_summary = None;
-                    app.remediation_words.clear();
-                    app.active_drill_chars.clear();
-                    app.session_streak = 0;
-                    app.session_best_streak = 0;
-                    app.rest_remaining_sec = 0.0;
-                    app.recompute_curriculum();
-                    app.regenerate_practice_lesson();
-                    app.io_status = "All local results, unlocks, and history cleared.".into();
+                    app.pending_reset_confirm = true;
                 }
             });
 
@@ -343,6 +383,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         });
     });
 
+    #[cfg(target_arch = "wasm32")]
     if ads_changed {
         app.sync_web_ads_bridge();
     }

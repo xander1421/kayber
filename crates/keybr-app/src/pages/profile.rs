@@ -33,6 +33,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let streaks = AccuracyStreaks::from_results(&layout_results);
     let mut launch_drill: Option<Vec<char>> = None;
     let mut delete_ts: Option<i64> = None;
+    let mut undo_delete = false;
 
     centered_scroll_page(ui, SHELL_MAX_W, |ui| {
         // 1. Summary Telemetry Header (identicon + borderless readouts matching Practice!)
@@ -411,6 +412,32 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 },
             );
             ui.add_space(8.0);
+            if let Some((_, ref removed, ttl)) = app.last_deleted_result {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Removed {:.1} WPM session ({:.0}s to undo)",
+                            removed.wpm(),
+                            ttl.ceil()
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.warning),
+                    );
+                    if ui
+                        .button(
+                            RichText::new("UNDO DELETE")
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.accent_primary),
+                        )
+                        .clicked()
+                    {
+                        undo_delete = true;
+                    }
+                });
+                ui.add_space(6.0);
+            }
             if layout_results.is_empty() {
                 ui.label(
                     RichText::new("No recorded sessions yet on this layout.")
@@ -463,8 +490,15 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         });
     });
 
+    if undo_delete {
+        if let Some((idx, removed, _)) = app.last_deleted_result.take() {
+            app.profile.restore_deleted_result(idx, removed);
+            app.recompute_curriculum();
+        }
+    }
     if let Some(ts) = delete_ts {
-        if app.profile.delete_result_by_timestamp(ts) {
+        if let Some((idx, removed)) = app.profile.take_result_by_timestamp(ts) {
+            app.last_deleted_result = Some((idx, removed, 6.0));
             app.recompute_curriculum();
         }
     }

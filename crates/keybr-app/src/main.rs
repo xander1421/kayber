@@ -6,11 +6,11 @@
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("KEYBR // 2077 — Cyberpunk 3D Touch Typing Engine")
-            .with_inner_size([1420.0, 900.0])
-            .with_min_inner_size([960.0, 640.0]),
+            .with_title("KEYBR — Precision Typing & ZMK Hardware Studio")
+            .with_inner_size([1380.0, 880.0])
+            .with_min_inner_size([720.0, 560.0]),
         depth_buffer: 24,
-        multisampling: 0,
+        multisampling: 4,
         ..Default::default()
     };
 

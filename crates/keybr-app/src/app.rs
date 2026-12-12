@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use egui::{Align2, FontId, Key, Margin, Pos2, RichText, Stroke, Vec2};
+use egui::{Key, Margin, Pos2, RichText, Stroke, Vec2};
 use keybr_engine::build_model_for_language;
 use keybr_engine::corpus::{LanguageId, typing_quotes};
 use keybr_engine::keyboard::{Finger, KeyboardLayout, LayoutId};
@@ -26,7 +26,8 @@ use crate::cyber_shader::{CyberShaderRenderer, ShaderUniforms, paint_cyber_backd
 use crate::keyboard_3d::CyberKeyboard3D;
 use crate::pages;
 use crate::theme::{
-    CyberPalette, SHELL_MAX_W, centered_column, paint_identicon, scale_alpha, with_alpha,
+    CyberPalette, SHELL_MAX_W, centered_column, ghost_pill_button, mono_medium, paint_identicon,
+    scale_alpha, ui_medium, ui_semibold, with_alpha,
 };
 
 const STORAGE_KEY: &str = "keybr_rs_profile_v1";
@@ -45,12 +46,15 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 9] = [
+    pub const PRIMARY: [Self; 5] = [
         Self::Practice,
-        Self::Profile,
         Self::TypingTest,
-        Self::Layouts,
         Self::Studio,
+        Self::Profile,
+        Self::Layouts,
+    ];
+
+    pub const SECONDARY: [Self; 4] = [
         Self::Multiplayer,
         Self::HighScores,
         Self::Help,
@@ -60,14 +64,14 @@ impl Page {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Practice => "Practice",
-            Self::Profile => "Profile",
+            Self::Profile => "Analytics",
             Self::TypingTest => "Test",
             Self::Layouts => "Layouts",
             Self::Studio => "Studio",
             Self::Multiplayer => "Race",
             Self::HighScores => "Scores",
             Self::Help => "Help",
-            Self::Account => "Account",
+            Self::Account => "Settings",
         }
     }
 }
@@ -125,6 +129,9 @@ pub struct KeybrApp {
     pub practice_ribbon_cache: pages::practice::RibbonRenderCache,
     pub show_lesson_settings: bool,
     pub show_deck_armory: bool,
+    pub config_tab: u8,
+    pub pending_reset_confirm: bool,
+    pub last_deleted_result: Option<(usize, TypingResult, f32)>,
     pub unlock_banner: Option<UnlockBanner>,
     pub inspected_key_cp: Option<u32>,
     pub last_lesson_speed_cpm: f64,
@@ -212,6 +219,7 @@ pub struct KeybrApp {
 
 impl KeybrApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::theme::install_fonts(&cc.egui_ctx);
         #[allow(unused_mut)]
         let mut profile: ProfileState = cc
             .storage
@@ -362,6 +370,9 @@ impl KeybrApp {
             practice_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             show_lesson_settings: false,
             show_deck_armory: false,
+            config_tab: 0,
+            pending_reset_confirm: false,
+            last_deleted_result: None,
             unlock_banner: None,
             inspected_key_cp: None,
             last_lesson_speed_cpm,
@@ -668,7 +679,46 @@ impl KeybrApp {
     }
 
     fn process_raw_typing_events(&mut self, ctx: &egui::Context, palette: CyberPalette) {
-        if ctx.egui_wants_keyboard_input() {
+        // Global Escape closes open overlays/drawers/confirmations on any page (never traps user!)
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.show_lesson_settings
+                || self.show_deck_armory
+                || self.show_keymap_paste
+                || self.inspected_key_cp.is_some()
+                || self.pending_reset_confirm
+                || self.studio.pending_remove_layer.is_some()
+                || self.studio.pending_discard_confirm
+            {
+                self.show_lesson_settings = false;
+                self.show_deck_armory = false;
+                self.show_keymap_paste = false;
+                self.inspected_key_cp = None;
+                self.pending_reset_confirm = false;
+                self.studio.pending_remove_layer = None;
+                self.studio.pending_discard_confirm = false;
+                return;
+            }
+            if self.rest_remaining_sec > 0.0 {
+                self.rest_remaining_sec = 0.0;
+                self.rest_guard_sec = 0.0;
+                return;
+            }
+        }
+
+        // Studio Ctrl+Z undo shortcut
+        if self.page == Page::Studio
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z))
+        {
+            pages::studio::trigger_studio_undo(self);
+            return;
+        }
+
+        if ctx.egui_wants_keyboard_input()
+            || self.show_lesson_settings
+            || self.show_deck_armory
+            || egui::Popup::is_any_open(ctx)
+        {
             return;
         }
         if !matches!(self.page, Page::Practice | Page::TypingTest | Page::Multiplayer) {
@@ -686,8 +736,24 @@ impl KeybrApp {
                 egui::Event::Key {
                     key: Key::Tab,
                     pressed: true,
+                    modifiers,
                     ..
-                } => match self.page {
+                } if !modifiers.shift && !modifiers.alt && !modifiers.ctrl => match self.page {
+                    Page::Practice => {
+                        self.rest_remaining_sec = 0.0;
+                        self.rest_guard_sec = 0.0;
+                        self.regenerate_practice_lesson();
+                    }
+                    Page::TypingTest => self.reset_typing_test(),
+                    Page::Multiplayer => self.start_new_race(),
+                    _ => {}
+                },
+                egui::Event::Key {
+                    key: Key::R,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.command => match self.page {
                     Page::Practice => {
                         self.rest_remaining_sec = 0.0;
                         self.rest_guard_sec = 0.0;
@@ -1004,10 +1070,10 @@ impl KeybrApp {
                 self.audio.play_lesson_complete(lesson_acc >= 0.96, sound_on);
             }
 
-            // Optional Bönstrup ~10s wakeful consolidation micro-rest between valid bursts
+            // Optional Bönstrup ~10s wakeful consolidation micro-rest between valid bursts (0.4s bleed guard)
             if was_valid && self.profile.settings.cyber_fx.post_lesson_rest {
                 self.rest_remaining_sec = 10.0;
-                self.rest_guard_sec = 1.5;
+                self.rest_guard_sec = 0.4;
             }
         }
         self.regenerate_practice_lesson();
@@ -1138,6 +1204,12 @@ impl KeybrApp {
             banner.ttl -= dt;
             if banner.ttl <= 0.0 {
                 self.unlock_banner = None;
+            }
+        }
+        if let Some((_, _, ref mut ttl)) = self.last_deleted_result {
+            *ttl -= dt;
+            if *ttl <= 0.0 {
+                self.last_deleted_result = None;
             }
         }
         self.keystroke_pulse = (self.keystroke_pulse - dt * 3.8).max(0.0);
@@ -1309,69 +1381,61 @@ impl eframe::App for KeybrApp {
             bg_painter.rect_filled(full_rect, 0.0, palette.bg_void);
         }
 
-        // 4. Desktop-only optional local preview of keybr.com's configurable ad slots
-        // (On WASM, real HTML DOM slots wrap the canvas in web/index.html + web/ads.js!)
-        #[cfg(not(target_arch = "wasm32"))]
-        let show_desktop_top_ad = self.profile.settings.ads.enabled
-            && self.profile.settings.ads.top_banner_970x90
-            && self.profile.settings.ads.show_desktop_preview;
-        #[cfg(target_arch = "wasm32")]
-        let show_desktop_top_ad = false;
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let show_desktop_left_ad = self.profile.settings.ads.enabled
-            && self.profile.settings.ads.left_sidebar_160x600
-            && self.profile.settings.ads.show_desktop_preview;
-        #[cfg(target_arch = "wasm32")]
-        let show_desktop_left_ad = false;
-
-        if show_desktop_top_ad {
-            egui::Panel::top("desktop_ad_top_970x90")
-                .exact_size(52.0)
-                .frame(egui::Frame::new().fill(with_alpha(palette.bg_void, 210)).inner_margin(Margin::symmetric(12, 4)))
-                .show(ui, |ui| {
-                    paint_local_ad_slot(
-                        ui,
-                        &self.profile.settings.ads.top_slot_id,
-                        "970×90 TOP AD SLOT (LOCAL PREVIEW · CONFIGURE IN ACCOUNT & ADS)",
-                        palette,
-                    );
-                });
-        }
-
-        // 5. Centered Precision Hardware Top Bar — 1 row on wide screens, 2 clean non-overlapping rows when narrow
-        let nav_alpha_scale = 1.0 - 0.58 * self.focus_dim;
+        // 4. Web-only ad slots stay strictly outside native desktop builds.
+        // 5. Whisper-Quiet Precision Hardware Top Bar — 5 primary Title-Case tabs + More menu + Theme swatch popover
+        let nav_alpha_scale = 1.0 - 0.80 * self.focus_dim;
         let viewport_w = ui.max_rect().width();
-        let compact_nav = viewport_w < 990.0;
+        let compact_nav = viewport_w < 680.0;
+        let studio_unsaved = self.studio.unsaved_changes;
+        let nav_bg = scale_alpha(
+            with_alpha(palette.panel_bg_elevated, if palette.is_light { 242 } else { 228 }),
+            nav_alpha_scale,
+        );
         let nav_resp = egui::Panel::top("top_nav_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(with_alpha(palette.panel_bg_elevated, 242))
-                    .inner_margin(Margin::symmetric(16, if compact_nav { 6 } else { 9 })),
+                    .fill(nav_bg)
+                    .inner_margin(Margin::symmetric(18, if compact_nav { 7 } else { 10 })),
             )
             .show(ui, |ui| {
                 let draw_nav_tabs = |ui: &mut egui::Ui, page: &mut Page, line_y: f32| {
-                    ui.spacing_mut().item_spacing.x = if compact_nav { 11.0 } else { 14.0 };
-                    for p in Page::ALL {
+                    ui.spacing_mut().item_spacing.x = if compact_nav { 12.0 } else { 18.0 };
+                    for p in Page::PRIMARY {
                         let active = *page == p;
                         let base_col = if active {
                             palette.text_primary
                         } else {
                             palette.text_muted
                         };
-                        let txt = RichText::new(p.label().to_uppercase())
-                            .monospace()
-                            .size(11.0)
-                            .color(scale_alpha(base_col, nav_alpha_scale));
-                        let resp = ui.add(egui::Label::new(txt).sense(egui::Sense::click()));
-                        let ul_y = line_y.max(resp.rect.bottom() + 2.0);
+                        let label_txt = if p == Page::Studio && studio_unsaved {
+                            format!("{} •", p.label())
+                        } else {
+                            p.label().to_string()
+                        };
+                        let txt = RichText::new(label_txt)
+                            .font(ui_medium(12.5))
+                            .color(scale_alpha(
+                                if p == Page::Studio && studio_unsaved && !active {
+                                    palette.warning
+                                } else {
+                                    base_col
+                                },
+                                nav_alpha_scale,
+                            ));
+                        let resp = ui.add(
+                            egui::Button::new(txt)
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .frame(false),
+                        );
+                        let ul_y = line_y.max(resp.rect.bottom() + 4.0);
                         if resp.hovered() && !active {
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(resp.rect.left(), ul_y),
                                     Pos2::new(resp.rect.right(), ul_y),
                                 ],
-                                Stroke::new(1.0, scale_alpha(palette.text_secondary, 0.5)),
+                                Stroke::new(1.0, scale_alpha(palette.text_secondary, 0.55 * nav_alpha_scale)),
                             );
                         }
                         if active {
@@ -1390,53 +1454,98 @@ impl eframe::App for KeybrApp {
                             *page = p;
                         }
                     }
+
+                    // Compact `More ▾` menu holding secondary pages (Race, Scores, Help, Settings)
+                    let sec_active = Page::SECONDARY.contains(page);
+                    let more_lbl = if sec_active {
+                        format!("{} ▾", page.label())
+                    } else {
+                        "More ▾".to_string()
+                    };
+                    let more_col = if sec_active {
+                        palette.accent_primary
+                    } else {
+                        palette.text_muted
+                    };
+                    ui.menu_button(
+                        RichText::new(more_lbl)
+                            .font(ui_medium(12.5))
+                            .color(scale_alpha(more_col, nav_alpha_scale)),
+                        |ui| {
+                            ui.set_min_width(136.0);
+                            for sp in Page::SECONDARY {
+                                let is_cur = *page == sp;
+                                if ui
+                                    .selectable_label(
+                                        is_cur,
+                                        RichText::new(sp.label())
+                                            .font(ui_medium(12.5))
+                                            .color(if is_cur {
+                                                palette.accent_primary
+                                            } else {
+                                                palette.text_primary
+                                            }),
+                                    )
+                                    .clicked()
+                                {
+                                    *page = sp;
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
                 };
 
                 let draw_right_controls = |ui: &mut egui::Ui,
-                                           display_cpu_us: f32,
-                                           display_fps: f32,
                                            theme: &mut ThemeId,
                                            sound_enabled: &mut bool| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        RichText::new(format!("{:.0}us", display_cpu_us))
-                            .monospace()
-                            .size(10.5)
-                            .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
-                    )
-                    .on_hover_text(format!(
-                        "CPU frame: {:.0} us · {:.0} FPS",
-                        display_cpu_us, display_fps
-                    ));
-                    if ui
-                        .button(
-                            RichText::new(theme.label().to_uppercase())
-                                .monospace()
-                                .size(10.5)
-                                .color(scale_alpha(palette.text_secondary, nav_alpha_scale)),
-                        )
-                        .clicked()
-                    {
-                        let all = ThemeId::ALL;
-                        let idx = all.iter().position(|&t| t == *theme).unwrap_or(0);
-                        *theme = all[(idx + 1) % all.len()];
-                    }
+                    // Theme selector popover with live color swatch dots (zero blind clicking!)
+                    ui.menu_button(
+                        RichText::new(format!("{} ▾", theme.label()))
+                            .font(ui_medium(11.5))
+                            .color(scale_alpha(palette.text_secondary, nav_alpha_scale)),
+                        |ui| {
+                            ui.set_min_width(152.0);
+                            for t in ThemeId::ALL {
+                                let tp = CyberPalette::for_theme(t);
+                                let selected = *theme == t;
+                                ui.horizontal(|ui| {
+                                    let (sw, _) = ui.allocate_exact_size(
+                                        Vec2::new(10.0, 10.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(sw.center(), 4.5, tp.accent_primary);
+                                    if ui
+                                        .selectable_label(
+                                            selected,
+                                            RichText::new(t.label())
+                                                .font(ui_medium(12.0))
+                                                .color(if selected {
+                                                    palette.accent_primary
+                                                } else {
+                                                    palette.text_primary
+                                                }),
+                                        )
+                                        .clicked()
+                                    {
+                                        *theme = t;
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        },
+                    );
+
                     let snd_on = *sound_enabled;
-                    if ui
-                        .button(
-                            RichText::new(if snd_on { "SFX ON" } else { "MUTE" })
-                                .monospace()
-                                .size(10.5)
-                                .color(scale_alpha(
-                                    if snd_on {
-                                        palette.accent_secondary
-                                    } else {
-                                        palette.text_muted
-                                    },
-                                    nav_alpha_scale,
-                                )),
-                        )
-                        .clicked()
+                    if ghost_pill_button(
+                        ui,
+                        if snd_on { "Sound" } else { "Muted" },
+                        snd_on,
+                        palette,
+                        nav_alpha_scale,
+                    )
+                    .clicked()
                     {
                         *sound_enabled = !snd_on;
                     }
@@ -1445,42 +1554,6 @@ impl eframe::App for KeybrApp {
                 centered_column(ui, SHELL_MAX_W, |ui| {
                     if !compact_nav {
                         let panel_bottom = ui.max_rect().bottom();
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            paint_identicon(
-                                ui,
-                                &self.profile.settings.player_name,
-                                20.0,
-                                palette,
-                                nav_alpha_scale,
-                            );
-                            ui.label(
-                                RichText::new("KEYBR // MK-IV")
-                                    .monospace()
-                                    .strong()
-                                    .size(13.0)
-                                    .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
-                            );
-
-                            let remaining = (ui.available_width() - 240.0).max(0.0);
-                            let est_tabs_w = 530.0;
-                            let center_pad = ((remaining - est_tabs_w) * 0.5).max(12.0);
-                            ui.add_space(center_pad);
-
-                            draw_nav_tabs(ui, &mut self.page, panel_bottom - 2.0);
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                draw_right_controls(
-                                    ui,
-                                    self.display_cpu_us,
-                                    self.display_fps,
-                                    &mut self.profile.settings.theme,
-                                    &mut self.profile.settings.cyber_fx.sound_enabled,
-                                );
-                            });
-                        });
-                    } else {
-                        // Row 1: Brand left + SFX/Theme/us right (never collides down to ~420px!)
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             paint_identicon(
@@ -1491,55 +1564,63 @@ impl eframe::App for KeybrApp {
                                 nav_alpha_scale,
                             );
                             ui.label(
-                                RichText::new("KEYBR // MK-IV")
-                                    .monospace()
-                                    .strong()
-                                    .size(12.5)
+                                RichText::new("KEYBR")
+                                    .font(ui_semibold(14.0))
                                     .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
                             );
+                            ui.label(
+                                RichText::new("STUDIO")
+                                    .font(mono_medium(10.0))
+                                    .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
+                            );
+
+                            ui.add_space(20.0);
+                            draw_nav_tabs(ui, &mut self.page, panel_bottom - 2.0);
+
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 draw_right_controls(
                                     ui,
-                                    self.display_cpu_us,
-                                    self.display_fps,
                                     &mut self.profile.settings.theme,
                                     &mut self.profile.settings.cyber_fx.sound_enabled,
                                 );
                             });
                         });
-                        ui.add_space(5.0);
-                        // Row 2: All 9 nav tabs cleanly centered (wraps cleanly on ultra-narrow windows)
-                        let est_tabs_w = 500.0f32;
-                        let avail = ui.available_width();
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            paint_identicon(
+                                ui,
+                                &self.profile.settings.player_name,
+                                18.0,
+                                palette,
+                                nav_alpha_scale,
+                            );
+                            ui.label(
+                                RichText::new("KEYBR")
+                                    .font(ui_semibold(13.5))
+                                    .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                draw_right_controls(
+                                    ui,
+                                    &mut self.profile.settings.theme,
+                                    &mut self.profile.settings.cyber_fx.sound_enabled,
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            if avail > est_tabs_w {
-                                ui.add_space((avail - est_tabs_w) * 0.5);
-                            }
                             draw_nav_tabs(ui, &mut self.page, 0.0);
                         });
                     }
                 });
             });
-        // Paint crisp single bottom hairline across top nav panel
+        // Subtle hairline bottom border that fades cleanly away during Flight Focus
         let nr = nav_resp.response.rect;
         ui.painter().line_segment(
             [Pos2::new(nr.left(), nr.bottom()), Pos2::new(nr.right(), nr.bottom())],
-            Stroke::new(1.0, palette.border_default()),
+            Stroke::new(1.0, scale_alpha(palette.border_default(), nav_alpha_scale)),
         );
-
-        if show_desktop_left_ad {
-            egui::Panel::left("desktop_ad_left_160x600")
-                .exact_size(164.0)
-                .frame(egui::Frame::new().fill(with_alpha(palette.bg_void, 200)).inner_margin(Margin::same(6)))
-                .show(ui, |ui| {
-                    paint_local_ad_slot(
-                        ui,
-                        &self.profile.settings.ads.left_slot_id,
-                        "160×600\nSIDEBAR\nAD SLOT\n\nLOCAL PREVIEW\n(TOGGLE IN\nACCOUNT)",
-                        palette,
-                    );
-                });
-        }
 
         // 6. Central Page Content Area (transparent so GPU 3D studio backdrop shines through!)
         egui::CentralPanel::default()
@@ -1691,32 +1772,6 @@ impl eframe::App for KeybrApp {
             }
         }
     }
-}
-
-fn paint_local_ad_slot(ui: &mut egui::Ui, slot_id: &str, label: &str, palette: CyberPalette) {
-    let rect = ui.available_rect_before_wrap();
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, with_alpha(palette.panel_bg, 195));
-    p.rect_stroke(
-        rect,
-        4.0,
-        Stroke::new(1.0, with_alpha(palette.accent_primary, 90)),
-        egui::StrokeKind::Inside,
-    );
-    p.text(
-        rect.center() - Vec2::new(0.0, 6.0),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::monospace(10.0),
-        palette.text_muted,
-    );
-    p.text(
-        Pos2::new(rect.center().x, rect.bottom() - 10.0),
-        Align2::CENTER_BOTTOM,
-        slot_id,
-        FontId::monospace(9.0),
-        with_alpha(palette.accent_secondary, 140),
-    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]

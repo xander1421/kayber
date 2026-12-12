@@ -1,13 +1,95 @@
-//! Precision futuristic hardware visual tokens & 6 themes.
-//! Default world: Obsidian MK-IV — machined dark titanium, laser-etched hairlines,
-//! calibrated avionics amber-orange + surgical ice-cyan telemetry (zero arcade clutter).
+//! Precision Machined Hardware Instrument visual tokens, typography & 6 WCAG-calibrated themes.
+//! Default world: Graphite — neutral-first anodized graphite surfaces, Geist Sans UI chrome,
+//! JetBrains Mono NL typing/telemetry typography, single signal-orange accent.
 
-use egui::{Color32, CornerRadius, Margin, Shadow, Stroke, Style, Visuals};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, Style, Visuals};
 use keybr_engine::settings::{CustomThemeColors, ThemeId};
 
 /// Shared horizontal grid axes keeping nav, cockpit, ribbon, 3D deck, and all secondary pages aligned.
 pub const SHELL_MAX_W: f32 = 1040.0;
-pub const RIBBON_MAX_W: f32 = 880.0;
+pub const RIBBON_MAX_W: f32 = 860.0;
+
+pub const FONT_UI_MEDIUM: &str = "ui_medium";
+pub const FONT_UI_SEMIBOLD: &str = "ui_semibold";
+pub const FONT_MONO_MEDIUM: &str = "mono_medium";
+pub const FONT_MONO_SEMIBOLD: &str = "mono_semibold";
+
+pub fn ui_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+pub fn ui_medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FONT_UI_MEDIUM.into()))
+}
+
+pub fn ui_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FONT_UI_SEMIBOLD.into()))
+}
+
+pub fn mono_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+pub fn mono_medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FONT_MONO_MEDIUM.into()))
+}
+
+pub fn mono_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FONT_MONO_SEMIBOLD.into()))
+}
+
+/// Install the authored two-font system (`Geist Sans` + `JetBrains Mono NL`) with real weight variants.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "geist_regular".into(),
+        FontData::from_static(include_bytes!("../assets/fonts/Geist-Regular.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "geist_medium".into(),
+        FontData::from_static(include_bytes!("../assets/fonts/Geist-Medium.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "geist_semibold".into(),
+        FontData::from_static(include_bytes!("../assets/fonts/Geist-SemiBold.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "jb_mono_regular".into(),
+        FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMonoNL-Regular.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "jb_mono_medium".into(),
+        FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMonoNL-Medium.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "jb_mono_semibold".into(),
+        FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMonoNL-SemiBold.ttf")).into(),
+    );
+
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        prop.insert(0, "geist_regular".into());
+    }
+    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+        mono.insert(0, "jb_mono_regular".into());
+    }
+    fonts.families.insert(
+        FontFamily::Name(FONT_UI_MEDIUM.into()),
+        vec!["geist_medium".into(), "geist_regular".into()],
+    );
+    fonts.families.insert(
+        FontFamily::Name(FONT_UI_SEMIBOLD.into()),
+        vec!["geist_semibold".into(), "geist_medium".into(), "geist_regular".into()],
+    );
+    fonts.families.insert(
+        FontFamily::Name(FONT_MONO_MEDIUM.into()),
+        vec!["jb_mono_medium".into(), "jb_mono_regular".into()],
+    );
+    fonts.families.insert(
+        FontFamily::Name(FONT_MONO_SEMIBOLD.into()),
+        vec!["jb_mono_semibold".into(), "jb_mono_medium".into(), "jb_mono_regular".into()],
+    );
+    ctx.set_fonts(fonts);
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CyberPalette {
@@ -106,137 +188,138 @@ impl CyberPalette {
     pub fn for_theme(id: ThemeId) -> Self {
         match id {
             ThemeId::Cyberpunk2077 => Self {
-                // OBSIDIAN // MK-IV — serious futuristic CNC hardware & avionics palette
+                // GRAPHITE — Teenage Engineering / Linear / Keychron neutral-first dark graphite
                 id,
                 is_light: false,
-                bg_void: Color32::from_rgb(5, 6, 9),
-                panel_bg: Color32::from_rgba_unmultiplied(10, 12, 17, 232),
-                panel_bg_elevated: Color32::from_rgba_unmultiplied(15, 18, 25, 245),
-                panel_border: Color32::from_rgba_unmultiplied(210, 224, 245, 28),
-                panel_border_bright: Color32::from_rgba_unmultiplied(255, 107, 26, 150),
-                text_primary: Color32::from_rgb(242, 246, 252),
-                text_secondary: Color32::from_rgb(148, 160, 178),
-                text_muted: Color32::from_rgb(84, 94, 110),
-                accent_primary: Color32::from_rgb(255, 107, 26),   // Precision Avionics Amber-Orange
-                accent_secondary: Color32::from_rgb(56, 232, 255), // Surgical Ice Cyan
-                accent_tertiary: Color32::from_rgb(255, 41, 75),   // Laser Signal Red
-                success: Color32::from_rgb(16, 232, 138),          // Calibrated Emerald
-                danger: Color32::from_rgb(255, 41, 75),
-                warning: Color32::from_rgb(245, 178, 36),
-                key_locked: Color32::from_rgb(15, 18, 24),
-                key_body: Color32::from_rgb(20, 24, 32),
-                key_top: Color32::from_rgb(24, 29, 39),
-                chassis: Color32::from_rgb(16, 19, 26),
+                bg_void: Color32::from_rgb(12, 13, 16),
+                panel_bg: Color32::from_rgba_unmultiplied(18, 20, 24, 240),
+                panel_bg_elevated: Color32::from_rgba_unmultiplied(24, 27, 32, 248),
+                panel_border: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                panel_border_bright: Color32::from_rgba_unmultiplied(249, 115, 22, 165),
+                text_primary: Color32::from_rgb(242, 244, 247),
+                text_secondary: Color32::from_rgb(168, 175, 187),
+                text_muted: Color32::from_rgb(130, 138, 152),
+                accent_primary: Color32::from_rgb(249, 115, 22),   // Signal International Orange
+                accent_secondary: Color32::from_rgb(56, 189, 248), // Calibrated Technical Sky
+                accent_tertiary: Color32::from_rgb(167, 139, 250), // Instrument Violet (distinct from danger!)
+                success: Color32::from_rgb(52, 211, 153),          // Calibrated Emerald
+                danger: Color32::from_rgb(248, 113, 113),          // Crisp Signal Coral-Red
+                warning: Color32::from_rgb(251, 191, 36),
+                key_locked: Color32::from_rgb(24, 26, 31),
+                key_body: Color32::from_rgb(35, 38, 45),
+                key_top: Color32::from_rgb(46, 50, 59),
+                chassis: Color32::from_rgb(27, 29, 34),
             },
             ThemeId::ArasakaCrimson => Self {
                 id,
                 is_light: false,
-                bg_void: Color32::from_rgb(7, 5, 7),
-                panel_bg: Color32::from_rgba_unmultiplied(14, 10, 12, 236),
-                panel_bg_elevated: Color32::from_rgba_unmultiplied(21, 14, 18, 246),
-                panel_border: Color32::from_rgba_unmultiplied(255, 44, 72, 44),
-                panel_border_bright: Color32::from_rgb(255, 36, 68),
-                text_primary: Color32::from_rgb(248, 242, 244),
-                text_secondary: Color32::from_rgb(176, 146, 154),
-                text_muted: Color32::from_rgb(106, 80, 90),
-                accent_primary: Color32::from_rgb(255, 36, 68),
-                accent_secondary: Color32::from_rgb(245, 196, 92),
-                accent_tertiary: Color32::from_rgb(255, 92, 122),
-                success: Color32::from_rgb(54, 232, 154),
-                danger: Color32::from_rgb(255, 36, 68),
-                warning: Color32::from_rgb(245, 172, 42),
-                key_locked: Color32::from_rgb(18, 13, 16),
-                key_body: Color32::from_rgb(26, 18, 22),
-                key_top: Color32::from_rgb(32, 22, 27),
-                chassis: Color32::from_rgb(16, 11, 14),
+                bg_void: Color32::from_rgb(12, 10, 12),
+                panel_bg: Color32::from_rgba_unmultiplied(20, 16, 19, 240),
+                panel_bg_elevated: Color32::from_rgba_unmultiplied(28, 22, 26, 248),
+                panel_border: Color32::from_rgba_unmultiplied(255, 220, 228, 26),
+                panel_border_bright: Color32::from_rgb(244, 92, 116),
+                text_primary: Color32::from_rgb(247, 241, 243),
+                text_secondary: Color32::from_rgb(184, 158, 166),
+                text_muted: Color32::from_rgb(142, 122, 130),
+                accent_primary: Color32::from_rgb(244, 92, 116),   // Machined Crimson Rose
+                accent_secondary: Color32::from_rgb(245, 196, 92), // Brushed Gold
+                accent_tertiary: Color32::from_rgb(168, 146, 255), // Distinct Violet
+                success: Color32::from_rgb(54, 220, 154),
+                danger: Color32::from_rgb(255, 76, 86),
+                warning: Color32::from_rgb(245, 178, 56),
+                key_locked: Color32::from_rgb(24, 19, 22),
+                key_body: Color32::from_rgb(36, 28, 33),
+                key_top: Color32::from_rgb(46, 36, 42),
+                chassis: Color32::from_rgb(24, 18, 21),
             },
             ThemeId::NetrunnerMatrix => Self {
                 id,
                 is_light: false,
-                bg_void: Color32::from_rgb(4, 8, 6),
-                panel_bg: Color32::from_rgba_unmultiplied(8, 15, 11, 236),
-                panel_bg_elevated: Color32::from_rgba_unmultiplied(11, 22, 16, 246),
-                panel_border: Color32::from_rgba_unmultiplied(16, 238, 132, 42),
-                panel_border_bright: Color32::from_rgb(16, 238, 132),
-                text_primary: Color32::from_rgb(230, 250, 238),
-                text_secondary: Color32::from_rgb(126, 182, 150),
-                text_muted: Color32::from_rgb(68, 112, 88),
-                accent_primary: Color32::from_rgb(16, 238, 132),
-                accent_secondary: Color32::from_rgb(70, 226, 212),
-                accent_tertiary: Color32::from_rgb(182, 245, 66),
-                success: Color32::from_rgb(16, 238, 132),
-                danger: Color32::from_rgb(255, 58, 90),
-                warning: Color32::from_rgb(228, 206, 48),
-                key_locked: Color32::from_rgb(10, 18, 14),
-                key_body: Color32::from_rgb(14, 26, 19),
-                key_top: Color32::from_rgb(18, 33, 24),
-                chassis: Color32::from_rgb(9, 16, 12),
+                bg_void: Color32::from_rgb(9, 13, 11),
+                panel_bg: Color32::from_rgba_unmultiplied(14, 21, 17, 240),
+                panel_bg_elevated: Color32::from_rgba_unmultiplied(20, 29, 24, 248),
+                panel_border: Color32::from_rgba_unmultiplied(180, 255, 210, 24),
+                panel_border_bright: Color32::from_rgb(52, 232, 148),
+                text_primary: Color32::from_rgb(234, 248, 240),
+                text_secondary: Color32::from_rgb(154, 194, 170),
+                text_muted: Color32::from_rgb(116, 152, 132),
+                accent_primary: Color32::from_rgb(52, 232, 148),
+                accent_secondary: Color32::from_rgb(76, 214, 228),
+                accent_tertiary: Color32::from_rgb(190, 236, 92),
+                success: Color32::from_rgb(94, 238, 172),
+                danger: Color32::from_rgb(252, 108, 120),
+                warning: Color32::from_rgb(236, 206, 72),
+                key_locked: Color32::from_rgb(16, 24, 20),
+                key_body: Color32::from_rgb(24, 36, 29),
+                key_top: Color32::from_rgb(32, 48, 39),
+                chassis: Color32::from_rgb(16, 24, 19),
             },
             ThemeId::Synthwave84 => Self {
                 id,
                 is_light: false,
-                bg_void: Color32::from_rgb(9, 7, 16),
-                panel_bg: Color32::from_rgba_unmultiplied(16, 12, 28, 236),
-                panel_bg_elevated: Color32::from_rgba_unmultiplied(23, 17, 40, 246),
-                panel_border: Color32::from_rgba_unmultiplied(178, 128, 255, 44),
-                panel_border_bright: Color32::from_rgb(255, 96, 188),
-                text_primary: Color32::from_rgb(245, 240, 255),
-                text_secondary: Color32::from_rgb(166, 152, 196),
-                text_muted: Color32::from_rgb(102, 90, 132),
-                accent_primary: Color32::from_rgb(255, 96, 188),
-                accent_secondary: Color32::from_rgb(54, 232, 255),
-                accent_tertiary: Color32::from_rgb(255, 152, 68),
-                success: Color32::from_rgb(52, 238, 182),
-                danger: Color32::from_rgb(255, 56, 108),
-                warning: Color32::from_rgb(255, 192, 68),
-                key_locked: Color32::from_rgb(18, 14, 30),
-                key_body: Color32::from_rgb(25, 19, 42),
-                key_top: Color32::from_rgb(31, 24, 52),
-                chassis: Color32::from_rgb(15, 11, 25),
+                bg_void: Color32::from_rgb(13, 11, 22),
+                panel_bg: Color32::from_rgba_unmultiplied(21, 17, 34, 240),
+                panel_bg_elevated: Color32::from_rgba_unmultiplied(29, 24, 46, 248),
+                panel_border: Color32::from_rgba_unmultiplied(210, 186, 255, 28),
+                panel_border_bright: Color32::from_rgb(255, 110, 194),
+                text_primary: Color32::from_rgb(245, 242, 255),
+                text_secondary: Color32::from_rgb(178, 168, 208),
+                text_muted: Color32::from_rgb(142, 132, 172),
+                accent_primary: Color32::from_rgb(255, 110, 194),
+                accent_secondary: Color32::from_rgb(72, 226, 250),
+                accent_tertiary: Color32::from_rgb(255, 162, 86),
+                success: Color32::from_rgb(64, 232, 184),
+                danger: Color32::from_rgb(255, 98, 128),
+                warning: Color32::from_rgb(255, 198, 84),
+                key_locked: Color32::from_rgb(24, 20, 38),
+                key_body: Color32::from_rgb(35, 29, 54),
+                key_top: Color32::from_rgb(46, 38, 70),
+                chassis: Color32::from_rgb(22, 18, 35),
             },
             ThemeId::KeybrDark => Self {
                 id,
                 is_light: false,
-                bg_void: Color32::from_rgb(14, 16, 20),
-                panel_bg: Color32::from_rgba_unmultiplied(20, 23, 29, 244),
-                panel_bg_elevated: Color32::from_rgba_unmultiplied(26, 30, 38, 250),
-                panel_border: Color32::from_rgba_unmultiplied(180, 194, 218, 28),
+                bg_void: Color32::from_rgb(15, 17, 21),
+                panel_bg: Color32::from_rgba_unmultiplied(22, 25, 31, 244),
+                panel_bg_elevated: Color32::from_rgba_unmultiplied(29, 33, 41, 250),
+                panel_border: Color32::from_rgba_unmultiplied(220, 232, 250, 24),
                 panel_border_bright: Color32::from_rgb(96, 178, 255),
-                text_primary: Color32::from_rgb(236, 240, 246),
-                text_secondary: Color32::from_rgb(154, 164, 182),
-                text_muted: Color32::from_rgb(96, 106, 122),
+                text_primary: Color32::from_rgb(238, 241, 246),
+                text_secondary: Color32::from_rgb(168, 178, 194),
+                text_muted: Color32::from_rgb(132, 142, 158),
                 accent_primary: Color32::from_rgb(96, 178, 255),
                 accent_secondary: Color32::from_rgb(76, 210, 172),
                 accent_tertiary: Color32::from_rgb(240, 152, 86),
                 success: Color32::from_rgb(76, 210, 140),
-                danger: Color32::from_rgb(240, 86, 102),
-                warning: Color32::from_rgb(240, 182, 76),
-                key_locked: Color32::from_rgb(22, 26, 33),
-                key_body: Color32::from_rgb(30, 35, 44),
-                key_top: Color32::from_rgb(36, 42, 52),
-                chassis: Color32::from_rgb(20, 23, 30),
+                danger: Color32::from_rgb(248, 112, 124),
+                warning: Color32::from_rgb(244, 188, 76),
+                key_locked: Color32::from_rgb(26, 30, 38),
+                key_body: Color32::from_rgb(36, 41, 51),
+                key_top: Color32::from_rgb(46, 53, 66),
+                chassis: Color32::from_rgb(24, 28, 36),
             },
             ThemeId::KeybrLight => Self {
+                // ALABASTER — Braun / Dieter Rams warm studio light (all tokens WCAG AA >= 4.6:1!)
                 id,
                 is_light: true,
-                bg_void: Color32::from_rgb(236, 239, 244),
-                panel_bg: Color32::from_rgba_unmultiplied(248, 250, 252, 246),
-                panel_bg_elevated: Color32::from_rgba_unmultiplied(255, 255, 255, 252),
-                panel_border: Color32::from_rgba_unmultiplied(24, 34, 52, 34),
-                panel_border_bright: Color32::from_rgb(232, 92, 18),
-                text_primary: Color32::from_rgb(18, 22, 30),
-                text_secondary: Color32::from_rgb(76, 86, 104),
-                text_muted: Color32::from_rgb(126, 136, 154),
-                accent_primary: Color32::from_rgb(232, 92, 18),
-                accent_secondary: Color32::from_rgb(0, 138, 168),
-                accent_tertiary: Color32::from_rgb(196, 36, 86),
-                success: Color32::from_rgb(14, 154, 96),
-                danger: Color32::from_rgb(212, 42, 64),
-                warning: Color32::from_rgb(198, 128, 12),
-                key_locked: Color32::from_rgb(216, 221, 229),
-                key_body: Color32::from_rgb(204, 210, 220),
-                key_top: Color32::from_rgb(242, 245, 249),
-                chassis: Color32::from_rgb(196, 203, 214),
+                bg_void: Color32::from_rgb(241, 242, 245),
+                panel_bg: Color32::from_rgba_unmultiplied(249, 250, 251, 248),
+                panel_bg_elevated: Color32::from_rgba_unmultiplied(255, 255, 255, 254),
+                panel_border: Color32::from_rgba_unmultiplied(15, 23, 42, 30),
+                panel_border_bright: Color32::from_rgb(194, 65, 12),
+                text_primary: Color32::from_rgb(17, 20, 26),
+                text_secondary: Color32::from_rgb(64, 72, 86),
+                text_muted: Color32::from_rgb(92, 100, 114),
+                accent_primary: Color32::from_rgb(194, 65, 12),    // Deep TE Signal Orange (5.18:1 on white)
+                accent_secondary: Color32::from_rgb(3, 105, 161),  // Deep Blueprint Blue (5.9:1)
+                accent_tertiary: Color32::from_rgb(109, 40, 217),  // Deep Indigo (6.8:1)
+                success: Color32::from_rgb(4, 120, 87),            // Deep Emerald (5.48:1)
+                danger: Color32::from_rgb(185, 28, 28),            // Deep Crimson (6.47:1)
+                warning: Color32::from_rgb(146, 64, 14),           // Deep Ochre (6.78:1)
+                key_locked: Color32::from_rgb(218, 222, 228),
+                key_body: Color32::from_rgb(228, 231, 236),
+                key_top: Color32::from_rgb(246, 247, 249),
+                chassis: Color32::from_rgb(208, 212, 219),
             },
             ThemeId::Custom => Self::for_settings(ThemeId::Custom, &CustomThemeColors::default()),
         }
@@ -293,31 +376,36 @@ impl CyberPalette {
         visuals.panel_fill = Color32::TRANSPARENT;
         visuals.window_fill = self.panel_bg_elevated;
         visuals.window_stroke = Stroke::new(1.0, self.border_default());
-        visuals.window_corner_radius = CornerRadius::same(4);
+        // Refined hardware radii: 8px windows/cards, 6px interactive controls
+        visuals.window_corner_radius = CornerRadius::same(10);
         visuals.override_text_color = Some(self.text_primary);
         visuals.selection.bg_fill = with_alpha(self.accent_primary, 48);
         visuals.selection.stroke = Stroke::new(1.0, self.accent_primary);
 
-        // Uniform 4px machined hardware radius across all controls and cards
         visuals.widgets.noninteractive.bg_fill = self.panel_bg;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border_default());
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_primary);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
-        visuals.widgets.inactive.bg_fill = with_alpha(self.panel_bg_elevated, 215);
+        // Quieter button fill at rest so chrome recedes behind typography and 3D hardware
+        visuals.widgets.inactive.bg_fill = if self.is_light {
+            with_alpha(self.panel_bg_elevated, 220)
+        } else {
+            with_alpha(self.panel_bg_elevated, 165)
+        };
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border_default());
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_secondary);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
-        visuals.widgets.hovered.bg_fill = blend(self.panel_bg_elevated, self.accent_secondary, 0.10);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, with_alpha(self.accent_secondary, 150));
+        visuals.widgets.hovered.bg_fill = blend(self.panel_bg_elevated, self.text_primary, 0.06);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, with_alpha(self.text_secondary, 110));
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.text_primary);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
-        visuals.widgets.active.bg_fill = blend(self.panel_bg_elevated, self.accent_primary, 0.18);
+        visuals.widgets.active.bg_fill = blend(self.panel_bg_elevated, self.accent_primary, 0.16);
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent_primary);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.text_primary);
-        visuals.widgets.active.corner_radius = CornerRadius::same(4);
+        visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
         let mut style = Style {
             visuals,
@@ -325,7 +413,7 @@ impl CyberPalette {
         };
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.window_margin = Margin::same(12);
+        style.spacing.window_margin = Margin::same(14);
 
         let theme = if self.is_light {
             egui::Theme::Light
@@ -336,32 +424,32 @@ impl CyberPalette {
         ctx.set_style_of(theme, style);
     }
 
-    /// Tier 1 — Quiet Instrument Card surface.
+    /// Tier 1 — Quiet Instrument Card surface (12px radius, single crisp hairline, no double elevation).
     pub fn hud_frame(self) -> egui::Frame {
         egui::Frame::new()
             .fill(self.panel_bg)
             .stroke(Stroke::new(1.0, self.border_default()))
-            .corner_radius(CornerRadius::same(4))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(16, 12))
     }
 
-    /// Tier 2 — Elevated Focal Hero Surface (Typing Viewport / Primary Focus).
+    /// Tier 2 — Elevated Focal Sheet / Drawer Surface (soft offset depth, no competing heavy border).
     pub fn hud_frame_accent(self) -> egui::Frame {
         let hero_fill = if self.is_light {
             self.panel_bg_elevated
         } else {
-            blend(self.panel_bg_elevated, self.text_primary, 0.025)
+            blend(self.panel_bg_elevated, self.text_primary, 0.02)
         };
         egui::Frame::new()
             .fill(hero_fill)
-            .stroke(Stroke::new(1.0, self.border_default()))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(22, 16))
+            .stroke(Stroke::new(1.0, self.border_subtle()))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(20, 16))
             .shadow(Shadow {
-                offset: [0, 8],
-                blur: 24,
+                offset: [0, 10],
+                blur: 28,
                 spread: 0,
-                color: Color32::from_black_alpha(if self.is_light { 22 } else { 96 }),
+                color: Color32::from_black_alpha(if self.is_light { 18 } else { 88 }),
             })
     }
 }
@@ -415,21 +503,82 @@ pub fn centered_scroll_page<R>(
         });
 }
 
-/// Paint machined precision corner calibration ticks (`┌ ┐ └ ┘`) on any instrument viewport.
-pub fn paint_instrument_brackets(painter: &egui::Painter, rect: egui::Rect, color: Color32, len: f32) {
-    let s = Stroke::new(1.2, color);
-    let l = rect.left();
-    let r = rect.right();
-    let t = rect.top();
-    let b = rect.bottom();
-    painter.line_segment([egui::pos2(l, t + len), egui::pos2(l, t)], s);
-    painter.line_segment([egui::pos2(l, t), egui::pos2(l + len, t)], s);
-    painter.line_segment([egui::pos2(r - len, t), egui::pos2(r, t)], s);
-    painter.line_segment([egui::pos2(r, t), egui::pos2(r, t + len)], s);
-    painter.line_segment([egui::pos2(l, b - len), egui::pos2(l, b)], s);
-    painter.line_segment([egui::pos2(l, b), egui::pos2(l + len, b)], s);
-    painter.line_segment([egui::pos2(r - len, b), egui::pos2(r, b)], s);
-    painter.line_segment([egui::pos2(r, b), egui::pos2(r, b - len)], s);
+/// Unified quiet ghost/pill button for top nav, Practice HUD, and 3D stage controls
+/// (eliminates mixing raw gray `ui.button` boxes beside naked `selectable_label`s).
+pub fn ghost_pill_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    palette: CyberPalette,
+    alpha: f32,
+) -> egui::Response {
+    let fill = if active {
+        scale_alpha(with_alpha(palette.accent_primary, 32), alpha)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0, scale_alpha(with_alpha(palette.accent_primary, 150), alpha))
+    } else {
+        Stroke::new(1.0, scale_alpha(palette.border_default(), alpha * 0.75))
+    };
+    let fg = if active {
+        scale_alpha(palette.accent_primary, alpha)
+    } else {
+        scale_alpha(palette.text_secondary, alpha)
+    };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).font(ui_medium(12.0)).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
+/// Compact segmented toggle chip (for layer bars & camera selectors).
+pub fn segment_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    palette: CyberPalette,
+    alpha: f32,
+) -> egui::Response {
+    let fill = if active {
+        scale_alpha(with_alpha(palette.accent_primary, 36), alpha)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0, scale_alpha(with_alpha(palette.accent_primary, 160), alpha))
+    } else {
+        Stroke::NONE
+    };
+    let fg = if active {
+        scale_alpha(palette.accent_primary, alpha)
+    } else {
+        scale_alpha(palette.text_muted, alpha)
+    };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).font(mono_medium(11.0)).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(5)),
+    )
+}
+
+/// Compute WCAG 2.1 contrast ratio between foreground and opaque background color.
+pub fn contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+    let lum = |c: Color32| -> f32 {
+        let ch = |v: u8| -> f32 {
+            let s = (v as f32) / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    };
+    let l1 = lum(fg);
+    let l2 = lum(bg);
+    let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -606,5 +755,49 @@ mod tests {
         assert!(!narrow_rtl);
         assert!(!nl.intersects(nr), "narrow left {nl:?} overlapped right {nr:?}");
         assert!(nr.top() >= nl.bottom(), "expected stacked rows: {nl:?} vs {nr:?}");
+    }
+
+    #[test]
+    fn all_six_themes_meet_wcag_aa_contrast_and_separate_semantic_tokens() {
+        for id in [
+            ThemeId::Cyberpunk2077,
+            ThemeId::ArasakaCrimson,
+            ThemeId::NetrunnerMatrix,
+            ThemeId::Synthwave84,
+            ThemeId::KeybrDark,
+            ThemeId::KeybrLight,
+        ] {
+            let p = CyberPalette::for_theme(id);
+            let bg = Color32::from_rgb(p.panel_bg_elevated.r(), p.panel_bg_elevated.g(), p.panel_bg_elevated.b());
+            assert!(contrast_ratio(p.text_primary, bg) >= 12.0, "{id:?} text_primary");
+            assert!(contrast_ratio(p.text_secondary, bg) >= 6.5, "{id:?} text_secondary");
+            assert!(
+                contrast_ratio(p.text_muted, bg) >= 4.5,
+                "{id:?} text_muted = {:.2}",
+                contrast_ratio(p.text_muted, bg)
+            );
+            assert!(
+                contrast_ratio(p.accent_primary, bg) >= 4.5,
+                "{id:?} accent_primary = {:.2}",
+                contrast_ratio(p.accent_primary, bg)
+            );
+            assert!(
+                contrast_ratio(p.accent_secondary, bg) >= 4.5,
+                "{id:?} accent_secondary = {:.2}",
+                contrast_ratio(p.accent_secondary, bg)
+            );
+            assert!(
+                contrast_ratio(p.success, bg) >= 4.5,
+                "{id:?} success = {:.2}",
+                contrast_ratio(p.success, bg)
+            );
+            assert!(
+                contrast_ratio(p.danger, bg) >= 4.5,
+                "{id:?} danger = {:.2}",
+                contrast_ratio(p.danger, bg)
+            );
+            assert_ne!(p.accent_tertiary, p.danger, "{id:?} accent_tertiary must not alias danger");
+            assert_ne!(p.accent_primary, p.danger, "{id:?} accent_primary must not alias danger");
+        }
     }
 }

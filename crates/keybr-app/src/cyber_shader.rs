@@ -54,7 +54,7 @@ void main() {
 }
 "#;
 
-// ~18 ALU ops per pixel (no loops, no triple scene re-evaluation!) => sub-0.1ms GPU even at 4K!
+// Calibrated matte studio cyclorama (<0.05ms GPU, zero decoupled 2D perspective grid, 1-LSB IGN dithering)
 const FRAG_BODY: &str = r#"
 in vec2 v_uv;
 out vec4 frag_color;
@@ -67,6 +67,10 @@ uniform float u_glitch;
 uniform float u_intensity;
 uniform float u_theme_mode;
 
+float ign_dither(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
 void main() {
     vec2 uv = v_uv;
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
@@ -75,84 +79,61 @@ void main() {
     float pulse = clamp(u_pulse, 0.0, 1.0);
     float err = clamp(u_glitch, 0.0, 1.0);
 
-    // Theme surface & calibrated hardware light colors
-    vec3 c_base = vec3(0.018, 0.021, 0.032);
-    vec3 c_pri = vec3(1.00, 0.42, 0.10);  // Obsidian MK-IV Avionics Amber
-    vec3 c_sec = vec3(0.22, 0.91, 1.00);  // Surgical Ice Cyan
+    // Calibrated studio cyclorama tones matched 1:1 with theme.rs
+    vec3 c_base = vec3(0.047, 0.051, 0.063);  // Graphite (#0c0d10)
+    vec3 c_glow = vec3(0.115, 0.125, 0.148);  // Neutral studio sweep highlight
+    vec3 c_pri = vec3(0.976, 0.451, 0.086);   // Signal Orange (#f97316)
     float light_mode = 0.0;
 
     if (u_theme_mode > 4.5) {
-        c_base = vec3(0.925, 0.938, 0.958);
-        c_pri = vec3(0.91, 0.36, 0.07);
-        c_sec = vec3(0.00, 0.54, 0.66);
+        c_base = vec3(0.945, 0.949, 0.961);   // Alabaster (#f1f2f5)
+        c_glow = vec3(0.992, 0.993, 0.996);
+        c_pri = vec3(0.761, 0.255, 0.047);
         light_mode = 1.0;
     } else if (u_theme_mode > 3.5) {
-        c_base = vec3(0.055, 0.062, 0.078);
-        c_pri = vec3(0.38, 0.70, 1.00);
-        c_sec = vec3(0.30, 0.82, 0.67);
+        c_base = vec3(0.059, 0.067, 0.082);   // Slate Dark
+        c_glow = vec3(0.125, 0.145, 0.180);
+        c_pri = vec3(0.376, 0.698, 1.000);
     } else if (u_theme_mode > 2.5) {
-        c_base = vec3(0.034, 0.025, 0.062);
-        c_pri = vec3(1.00, 0.38, 0.74);
-        c_sec = vec3(0.21, 0.91, 1.00);
+        c_base = vec3(0.051, 0.043, 0.086);   // Synthwave '84
+        c_glow = vec3(0.135, 0.105, 0.220);
+        c_pri = vec3(1.000, 0.431, 0.761);
     } else if (u_theme_mode > 1.5) {
-        c_base = vec3(0.015, 0.031, 0.022);
-        c_pri = vec3(0.06, 0.93, 0.52);
-        c_sec = vec3(0.27, 0.89, 0.83);
+        c_base = vec3(0.035, 0.051, 0.043);   // Phosphor
+        c_glow = vec3(0.082, 0.135, 0.106);
+        c_pri = vec3(0.204, 0.910, 0.580);
     } else if (u_theme_mode > 0.5) {
-        c_base = vec3(0.028, 0.018, 0.024);
-        c_pri = vec3(1.00, 0.14, 0.27);
-        c_sec = vec3(0.96, 0.77, 0.36);
+        c_base = vec3(0.047, 0.039, 0.047);   // Crimson
+        c_glow = vec3(0.125, 0.086, 0.102);
+        c_pri = vec3(0.957, 0.361, 0.455);
     }
 
-    // 1. Quiet continuous physical studio cyclorama + overhead radial softbox behind 3D deck
-    vec2 p_deck = (uv - vec2(0.5, 0.27)) * vec2(aspect, 1.0);
-    float deck_dist = length(p_deck);
-    float deck_pool = exp(-dot(p_deck, p_deck) * 2.2);
-    vec2 p_top = (uv - vec2(0.5, 0.84)) * vec2(aspect * 0.65, 1.0);
-    float top_pool = exp(-dot(p_top, p_top) * 3.6);
+    // 1. Seamless studio photography cyclorama sweep: soft overhead key & hardware stage pool
+    vec2 p_stage = (uv - vec2(0.5, 0.29)) * vec2(aspect * 0.72, 1.05);
+    float stage_pool = exp(-dot(p_stage, p_stage) * 2.1);
+    vec2 p_top = (uv - vec2(0.5, 0.88)) * vec2(aspect * 0.55, 1.0);
+    float top_pool = exp(-dot(p_top, p_top) * 2.8);
 
-    vec3 col = c_base;
+    vec3 col;
     if (light_mode > 0.5) {
-        col += vec3(0.038) * deck_pool - vec3(0.022) * (1.0 - uv.y);
-        col += c_pri * deck_pool * (0.015 * pulse + 0.012 * energy) * fx;
+        col = mix(c_base, c_glow, clamp(stage_pool * 0.75 + top_pool * 0.40, 0.0, 1.0));
+        col -= vec3(0.018) * (1.0 - smoothstep(0.0, 0.45, uv.y));
+        col += c_pri * stage_pool * (0.010 * pulse + 0.008 * energy) * fx;
     } else {
-        col += mix(c_sec, c_pri, 0.25 + 0.45 * energy) * deck_pool * (0.075 + 0.045 * energy + 0.032 * pulse) * fx;
-        col += c_sec * top_pool * 0.028 * fx;
+        col = mix(c_base, c_glow, clamp(stage_pool * 0.55 + top_pool * 0.22, 0.0, 1.0));
+        col += c_pri * stage_pool * (0.018 + 0.018 * energy + 0.020 * pulse) * fx;
     }
 
-    // 2. Ultra-quiet recessed perspective floor plane BELOW the 3D deck (no center split-gap line!)
-    float horizon = 0.28;
-    if (uv.y < horizon && fx > 0.04) {
-        float depth = max(horizon - uv.y, 0.012);
-        float z = 0.68 / depth;
-        float x = (uv.x - 0.5) * aspect * z;
-        float gz = z - u_time * (0.18 + 0.85 * energy);
-
-        // Shift x by +0.5 so grid lines straddle screen center cleanly instead of slicing split keyboards
-        vec2 cell = abs(fract(vec2(x * 0.5 + 0.5, gz * 0.5)) - 0.5);
-        float fw = max(0.007, 0.0045 * z);
-        float grid = max(smoothstep(0.5 - fw, 0.5, cell.x), smoothstep(0.5 - fw, 0.5, cell.y));
-        // Attenuate radially right behind the 3D deck center so hardware floats on a clean studio stage
-        float center_clear = smoothstep(0.14, 0.52, deck_dist);
-        float fade = exp(-z * 0.20) * smoothstep(0.0, 0.06, depth) * center_clear;
-
-        vec3 line_col = mix(c_sec, c_pri, 0.35 * energy);
-        if (light_mode > 0.5) {
-            col -= vec3(0.035) * grid * fade * fx;
-        } else {
-            col += line_col * grid * fade * (0.085 + 0.05 * pulse) * fx;
-        }
-    }
-
-    // 3. Soft peripheral crimson alert wash on error (calm, never harsh)
+    // 2. Gentle peripheral error blush (restrained, never garish)
     if (err > 0.01) {
-        float edge = dot((uv - 0.5) * 1.35, (uv - 0.5) * 1.35);
-        col += vec3(0.18, 0.015, 0.035) * err * clamp(edge, 0.0, 1.0) * fx;
+        float edge = dot((uv - 0.5) * 1.32, (uv - 0.5) * 1.32);
+        col += vec3(0.16, 0.025, 0.035) * err * clamp(edge, 0.0, 1.0) * fx;
     }
 
-    // Clean subtle edge vignette
-    float vig = 1.0 - dot((uv - 0.5) * 0.92, (uv - 0.5) * 0.92) * 0.38;
-    col *= mix(1.0, clamp(vig, 0.68, 1.0), 1.0 - light_mode * 0.8);
+    // 3. Natural optical studio vignette + 1-LSB triangular dithering (zero 8-bit banding)
+    float vig = 1.0 - dot((uv - 0.5) * 0.88, (uv - 0.5) * 0.88) * 0.28;
+    col *= mix(1.0, clamp(vig, 0.76, 1.0), 1.0 - light_mode * 0.82);
+    col += (ign_dither(gl_FragCoord.xy) - 0.5) / 255.0;
 
     frag_color = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

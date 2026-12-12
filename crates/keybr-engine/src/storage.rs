@@ -179,14 +179,43 @@ impl ProfileState {
     /// Delete one recorded lesson by its timestamp (and remove matching HighScoreEntry)
     /// so users can remove interrupted/outlier sessions without wiping their profile.
     pub fn delete_result_by_timestamp(&mut self, timestamp_ms: i64) -> bool {
-        let Some(pos) = self.results.iter().rposition(|r| r.timestamp_ms == timestamp_ms) else {
-            return false;
-        };
-        self.results.remove(pos);
+        self.take_result_by_timestamp(timestamp_ms).is_some()
+    }
+
+    /// Remove and return `(original_index, TypingResult)` for undoable single-row deletion.
+    pub fn take_result_by_timestamp(&mut self, timestamp_ms: i64) -> Option<(usize, TypingResult)> {
+        let pos = self.results.iter().rposition(|r| r.timestamp_ms == timestamp_ms)?;
+        let removed = self.results.remove(pos);
         if let Some(hs_pos) = self.high_scores.iter().position(|h| h.timestamp_ms == timestamp_ms) {
             self.high_scores.remove(hs_pos);
         }
-        true
+        Some((pos, removed))
+    }
+
+    /// Re-insert a previously removed `TypingResult` at its original index (and restore high score).
+    pub fn restore_deleted_result(&mut self, original_index: usize, result: TypingResult) {
+        let entry = HighScoreEntry {
+            timestamp_ms: result.timestamp_ms,
+            player_name: self.settings.player_name.clone(),
+            layout: result.layout,
+            mode: result.text_kind,
+            wpm: result.wpm(),
+            accuracy: result.accuracy,
+            score: result.score,
+            length: result.length,
+            consistency: None,
+        };
+        self.high_scores.push(entry);
+        self.high_scores.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if self.high_scores.len() > 250 {
+            self.high_scores.truncate(250);
+        }
+        let idx = original_index.min(self.results.len());
+        self.results.insert(idx, result);
     }
 
     pub fn results_for_layout(&self, layout: LayoutId) -> Vec<TypingResult> {

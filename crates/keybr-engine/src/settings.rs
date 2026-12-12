@@ -31,13 +31,13 @@ impl ThemeId {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Cyberpunk2077 => "Obsidian 2077",
-            Self::ArasakaCrimson => "Arasaka Tactical",
-            Self::NetrunnerMatrix => "Netrunner Green",
+            Self::Cyberpunk2077 => "Graphite",
+            Self::ArasakaCrimson => "Crimson",
+            Self::NetrunnerMatrix => "Phosphor",
             Self::Synthwave84 => "Synthwave '84",
-            Self::KeybrDark => "Studio Dark",
-            Self::KeybrLight => "Studio Light",
-            Self::Custom => "Custom Theme",
+            Self::KeybrDark => "Slate Dark",
+            Self::KeybrLight => "Alabaster",
+            Self::Custom => "Custom",
         }
     }
 }
@@ -227,13 +227,13 @@ pub struct AdSlotSettings {
 impl Default for AdSlotSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             top_banner_970x90: true,
             left_sidebar_160x600: true,
             top_slot_id: "keybr_728x90_970x90_ATF".to_string(),
             left_slot_id: "keybr_160x600_Left".to_string(),
             provider_script_url: String::new(),
-            show_placeholder_in_local_mode: true,
+            show_placeholder_in_local_mode: false,
             show_desktop_preview: false,
         }
     }
@@ -351,18 +351,19 @@ pub struct DeckColors {
 }
 
 impl DeckColors {
-    /// Default preset modeled directly from the user's real Totem split keyboard photo.
+    /// Default preset modeled directly from the user's real Totem split keyboard photo,
+    /// calibrated for WCAG AA+ legend legibility under 3D PBR shading.
     pub fn totem_teal_coral() -> Self {
         Self {
             preset_name: "Totem Teal & Coral".to_string(),
             use_custom_colors: true,
-            case_rgb: [28, 30, 35],          // Textured matte charcoal
-            alpha_rgb: [66, 134, 138],       // Dusty cyberpunk slate-teal
-            modifier_rgb: [76, 68, 92],      // Smoky plum-violet
-            accent_key_rgb: [255, 58, 48],   // Blazing neon coral-red primary thumb
-            alpha_legend_rgb: [16, 20, 24],  // Crisp obsidian dark legends on teal
-            mod_legend_rgb: [255, 86, 68],   // Coral-orange legends on plum mods
-            led_rgb: [255, 52, 48],          // Crimson hardware LEDs
+            case_rgb: [30, 32, 37],          // Bead-blasted matte charcoal
+            alpha_rgb: [78, 152, 156],       // Calibrated slate-teal PBT
+            modifier_rgb: [72, 66, 88],      // Smoky plum-slate PBT
+            accent_key_rgb: [238, 72, 54],   // Signal coral-red primary thumb
+            alpha_legend_rgb: [14, 18, 22],  // Deep obsidian dye-sub legends
+            mod_legend_rgb: [242, 236, 248], // High-contrast alabaster legends on plum
+            led_rgb: [245, 72, 56],          // Warm crimson indicator LEDs
         }
     }
 
@@ -475,8 +476,8 @@ pub struct CyberFxSettings {
     /// Calmly dim peripheral chrome & freeze flickering metrics while actively typing.
     #[serde(default = "default_true")]
     pub flight_focus: bool,
-    /// Show optional 10s wakeful micro-consolidation rest ring after lessons (instant Space/Enter skip).
-    #[serde(default = "default_true")]
+    /// Show optional 10s wakeful micro-consolidation rest overlay after lessons (opt-in).
+    #[serde(default)]
     pub post_lesson_rest: bool,
     /// Fade target reticle/glow as key confidence climbs (anti-crutch proprioceptive training).
     #[serde(default = "default_true")]
@@ -507,7 +508,7 @@ impl Default for CyberFxSettings {
             deck_model: DeckModelId::TotemSplit38,
             deck_colors: DeckColors::totem_teal_coral(),
             flight_focus: true,
-            post_lesson_rest: true,
+            post_lesson_rest: false,
             adaptive_scaffolding: true,
             mastery_blank_caps: false,
         }
@@ -531,7 +532,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            player_name: "NETRUNNER".to_string(),
+            player_name: "Typist".to_string(),
             theme: ThemeId::Cyberpunk2077,
             custom_theme: CustomThemeColors::default(),
             speed_unit: SpeedUnit::Wpm,

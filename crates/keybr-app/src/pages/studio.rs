@@ -5,7 +5,7 @@
 //! 3D Totem deck (or 2D split matrix), saves/discards changes to NVS flash, and immediately
 //! syncs the live keymap into Practice / Layers / Typing Test modes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use egui::{Align2, Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
 use keybr_engine::keymap::BindingKind;
@@ -46,6 +46,11 @@ pub struct StudioState {
     pub status: String,
     pub last_error: String,
     pub auto_scanned: bool,
+    pub undo_stack: Vec<(u32, usize, ZmkBinding)>,
+    pub dirty_keys: HashSet<(u32, usize)>,
+    pub pending_remove_layer: Option<usize>,
+    pub pending_discard_confirm: bool,
+    pub awaiting_param_selection: bool,
 }
 
 impl StudioState {
@@ -79,12 +84,18 @@ impl StudioState {
             },
             last_error: String::new(),
             auto_scanned: false,
+            undo_stack: Vec::new(),
+            dirty_keys: HashSet::new(),
+            pending_remove_layer: None,
+            pending_discard_confirm: false,
+            awaiting_param_selection: false,
         }
     }
 
     pub fn select_key(&mut self, pos: usize) {
         self.selected_key_pos = Some(pos);
         self.active_param_slot = 0;
+        self.awaiting_param_selection = false;
         if let Some(binding) = self
             .live_keymap
             .as_ref()
@@ -99,6 +110,8 @@ impl StudioState {
 
     pub fn select_layer(&mut self, idx: usize) {
         self.active_layer_idx = idx;
+        self.pending_remove_layer = None;
+        self.awaiting_param_selection = false;
         if let Some(layer) = self.live_keymap.as_ref().and_then(|km| km.layers.get(idx)) {
             self.layer_rename_buf = layer.name.clone();
         }
@@ -127,6 +140,23 @@ impl StudioState {
             param1: self.edit_param1,
             param2: self.edit_param2,
         };
+        if let Some(prev) = self
+            .live_keymap
+            .as_ref()
+            .and_then(|km| km.layers.iter().find(|l| l.id == layer_id))
+            .and_then(|l| l.bindings.get(pos))
+            .copied()
+        {
+            if prev != binding {
+                self.undo_stack.push((layer_id, pos, prev));
+                if self.undo_stack.len() > 64 {
+                    self.undo_stack.remove(0);
+                }
+                self.dirty_keys.insert((layer_id, pos));
+            }
+        }
+        self.awaiting_param_selection = false;
+        self.pending_discard_confirm = false;
         self.last_error.clear();
         self.client.send(StudioCommand::SetBinding {
             layer_id,
@@ -141,6 +171,66 @@ impl StudioState {
             .find(|b| pred(&b.display_name.to_ascii_lowercase()))
             .map(|b| b.id)
     }
+}
+
+/// Reset editor params to type-valid defaults when switching behaviors so stale HID codes
+/// (e.g. `0x070004` from `&kp A`) are never written as invalid layer IDs or constants.
+pub(crate) fn compute_behavior_switch_params(beh: &BehaviorDetails, first_layer_id: u32) -> (u32, u32) {
+    const HID_KEY_A: u32 = 0x07_0004;
+    const HID_KEY_LSHIFT: u32 = 0x07_00E1;
+    if beh.takes_no_params() {
+        return (0, 0);
+    }
+    if beh.param1_expects_layer() {
+        let p2 = if beh.param2_expects_hid() { HID_KEY_A } else { 0 };
+        return (first_layer_id, p2);
+    }
+    let consts = beh.param1_constants();
+    if let Some(&(_, cval)) = consts.first() {
+        let p2 = beh
+            .param2_range_for_p1(cval)
+            .map(|(min, _)| min.max(0) as u32)
+            .unwrap_or(0);
+        return (cval, p2);
+    }
+    let p1_hid = beh.param1_expects_hid();
+    let p2_hid = beh.param2_expects_hid();
+    if p1_hid && p2_hid {
+        (HID_KEY_LSHIFT, HID_KEY_A)
+    } else if p1_hid {
+        (HID_KEY_A, 0)
+    } else if p2_hid {
+        (0, HID_KEY_A)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Pop the last Studio key edit from the undo stack and restore it in live keyboard RAM.
+pub fn trigger_studio_undo(app: &mut KeybrApp) {
+    if !app.studio.connected || app.studio.lock_state != LockState::Unlocked {
+        return;
+    }
+    let Some((layer_id, key_pos, prev_binding)) = app.studio.undo_stack.pop() else {
+        return;
+    };
+    app.studio.last_error.clear();
+    app.studio.awaiting_param_selection = false;
+    app.studio.client.send(StudioCommand::SetBinding {
+        layer_id,
+        key_position: key_pos as i32,
+        binding: prev_binding,
+    });
+    if app.studio.active_layer_id() == Some(layer_id) && app.studio.selected_key_pos == Some(key_pos)
+    {
+        app.studio.edit_behavior_id = prev_binding.behavior_id as u32;
+        app.studio.edit_param1 = prev_binding.param1;
+        app.studio.edit_param2 = prev_binding.param2;
+    }
+    app.studio.status = format!(
+        "Undid edit on key #{key_pos} ({} step(s) left in undo stack).",
+        app.studio.undo_stack.len()
+    );
 }
 
 /// Drain non-blocking events from the ZMK Studio background worker and sync live keymap into `KeybrApp`.
@@ -181,6 +271,11 @@ pub fn poll_studio_events(app: &mut KeybrApp) {
                 app.studio.connected = false;
                 app.studio.lock_state = LockState::Locked;
                 app.studio.unsaved_changes = false;
+                app.studio.undo_stack.clear();
+                app.studio.dirty_keys.clear();
+                app.studio.pending_remove_layer = None;
+                app.studio.pending_discard_confirm = false;
+                app.studio.awaiting_param_selection = false;
                 app.studio.status = msg;
             }
             StudioEvent::LockState(ls) => {
@@ -200,6 +295,10 @@ pub fn poll_studio_events(app: &mut KeybrApp) {
                     .min(keymap.layers.len().saturating_sub(1));
                 app.studio.live_keymap = Some(keymap);
                 app.studio.unsaved_changes = unsaved;
+                if !unsaved {
+                    app.studio.dirty_keys.clear();
+                    app.studio.pending_discard_confirm = false;
+                }
                 app.studio.select_layer(clamped_layer);
                 app.studio.last_error.clear();
                 sync_keymap = true;
@@ -220,6 +319,10 @@ pub fn poll_studio_events(app: &mut KeybrApp) {
             }
             StudioEvent::UnsavedChanged(u) => {
                 app.studio.unsaved_changes = u;
+                if !u {
+                    app.studio.dirty_keys.clear();
+                    app.studio.pending_discard_confirm = false;
+                }
             }
             StudioEvent::Status(s) => {
                 app.studio.status = s;
@@ -393,8 +496,20 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         );
                     }
                     if app.studio.connected && app.studio.lock_state == LockState::Locked {
+                        let is_totem = app
+                            .studio
+                            .device_info
+                            .as_ref()
+                            .is_some_and(|d| d.name.to_ascii_lowercase().contains("totem"))
+                            || app.profile.settings.cyber_fx.deck_model
+                                == keybr_engine::settings::DeckModelId::TotemSplit38;
+                        let unlock_hint = if is_totem {
+                            "  |  TOTEM UNLOCK: HOLD both inner thumbs (SPACE + RET) -> TAP left outer pinky (SHIFT)"
+                        } else {
+                            "  |  Press your keyboard's ZMK Studio Unlock combo to enable live editing."
+                        };
                         ui.label(
-                            RichText::new("  |  TOTEM UNLOCK: HOLD both inner thumbs (SPACE + RET) -> TAP left outer pinky (SHIFT)")
+                            RichText::new(unlock_hint)
                                 .monospace()
                                 .strong()
                                 .size(10.5)
@@ -459,9 +574,45 @@ fn draw_studio_flash_buttons(
         .on_hover_text("Persist live keymap edits to keyboard NVS flash memory")
         .clicked()
     {
+        app.studio.pending_discard_confirm = false;
         app.studio.client.send(StudioCommand::SaveChanges);
     }
     if ui
+        .add_enabled(
+            !app.studio.undo_stack.is_empty(),
+            egui::Button::new(
+                RichText::new(format!("UNDO ({})", app.studio.undo_stack.len()))
+                    .monospace()
+                    .size(10.5),
+            ),
+        )
+        .on_hover_text("Revert last live key edit (Ctrl+Z)")
+        .clicked()
+    {
+        trigger_studio_undo(app);
+    }
+    if app.studio.pending_discard_confirm {
+        if ui
+            .button(
+                RichText::new("CONFIRM DISCARD")
+                    .monospace()
+                    .strong()
+                    .size(10.5)
+                    .color(palette.danger),
+            )
+            .clicked()
+        {
+            app.studio.pending_discard_confirm = false;
+            app.studio.undo_stack.clear();
+            app.studio.client.send(StudioCommand::DiscardChanges);
+        }
+        if ui
+            .button(RichText::new("CANCEL").monospace().size(10.5))
+            .clicked()
+        {
+            app.studio.pending_discard_confirm = false;
+        }
+    } else if ui
         .add_enabled(
             app.studio.unsaved_changes,
             egui::Button::new(RichText::new("DISCARD").monospace().size(10.5)),
@@ -469,7 +620,7 @@ fn draw_studio_flash_buttons(
         .on_hover_text("Revert all unsaved RAM edits back to saved flash")
         .clicked()
     {
-        app.studio.client.send(StudioCommand::DiscardChanges);
+        app.studio.pending_discard_confirm = true;
     }
     if ui
         .button(RichText::new("REFRESH").monospace().size(10.5))
@@ -481,7 +632,7 @@ fn draw_studio_flash_buttons(
     if app.profile.custom_keymap.is_some()
         && ui
             .button(RichText::new("SYNC YAML").monospace().size(10.5))
-            .on_hover_text("Write live keymap to keymap.yaml for Hyprland overlay")
+            .on_hover_text("Export live keymap to keymap.yaml")
             .clicked()
     {
         export_live_yaml(app);
@@ -649,9 +800,9 @@ fn show_layers_panel(
                 }
                 if can_edit {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if *idx > 0
-                            && ui
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if *idx > 0 {
+                            if ui
                                 .small_button(
                                     RichText::new("x")
                                         .monospace()
@@ -660,10 +811,10 @@ fn show_layers_panel(
                                 )
                                 .on_hover_text("Remove layer")
                                 .clicked()
-                        {
-                            app.studio
-                                .client
-                                .send(StudioCommand::RemoveLayer(*idx as u32));
+                            {
+                                app.studio.pending_remove_layer = Some(*idx);
+                            }
+                            ui.add_space(6.0);
                         }
                         if *idx + 1 < total_layers
                             && ui
@@ -671,6 +822,7 @@ fn show_layers_panel(
                                 .on_hover_text("Move layer down")
                                 .clicked()
                         {
+                            app.studio.pending_remove_layer = None;
                             app.studio.client.send(StudioCommand::MoveLayer {
                                 start_index: *idx as u32,
                                 dest_index: (*idx + 1) as u32,
@@ -682,6 +834,7 @@ fn show_layers_panel(
                                 .on_hover_text("Move layer up")
                                 .clicked()
                         {
+                            app.studio.pending_remove_layer = None;
                             app.studio.client.send(StudioCommand::MoveLayer {
                                 start_index: *idx as u32,
                                 dest_index: (*idx - 1) as u32,
@@ -690,6 +843,37 @@ fn show_layers_panel(
                     });
                 }
             });
+            if can_edit && app.studio.pending_remove_layer == Some(*idx) {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Delete?")
+                            .monospace()
+                            .size(9.5)
+                            .color(palette.danger),
+                    );
+                    if ui
+                        .small_button(
+                            RichText::new("Confirm")
+                                .monospace()
+                                .size(9.5)
+                                .color(palette.danger),
+                        )
+                        .clicked()
+                    {
+                        app.studio.pending_remove_layer = None;
+                        app.studio
+                            .client
+                            .send(StudioCommand::RemoveLayer(*idx as u32));
+                    }
+                    if ui
+                        .small_button(RichText::new("Cancel").monospace().size(9.5))
+                        .clicked()
+                    {
+                        app.studio.pending_remove_layer = None;
+                    }
+                });
+            }
         }
 
         if can_edit {
@@ -958,6 +1142,16 @@ fn show_flat_split_matrix(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
                     FontId::monospace(7.5),
                     with_alpha(palette.text_muted, 110),
                 );
+                // Unsaved/modified dot in top-right corner when key has pending RAM edits
+                if let Some(lid) = app.studio.active_layer_id() {
+                    if app.studio.dirty_keys.contains(&(lid, pos)) {
+                        p.circle_filled(
+                            Pos2::new(rect.right() - 5.0, rect.top() + 5.0),
+                            2.4,
+                            palette.warning,
+                        );
+                    }
+                }
 
                 if resp.clicked() {
                     app.studio.select_key(pos);
@@ -1125,7 +1319,8 @@ fn show_binding_editor(
             .map(|b| format!("{} (#{})", b.display_name, b.id))
             .unwrap_or_else(|| format!("Behavior #{}", app.studio.edit_behavior_id));
 
-        let mut changed = false;
+        let mut behavior_switched = false;
+        let mut param_changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("BEHAVIOR:")
@@ -1146,7 +1341,7 @@ fn show_binding_editor(
                             )
                             .changed()
                         {
-                            changed = true;
+                            behavior_switched = true;
                         }
                     }
                 });
@@ -1165,9 +1360,10 @@ fn show_binding_editor(
                             RichText::new(lbl).monospace().size(10.5),
                         )
                         .clicked()
+                        && app.studio.edit_behavior_id != bid
                     {
                         app.studio.edit_behavior_id = bid;
-                        changed = true;
+                        behavior_switched = true;
                     }
                 }
             }
@@ -1179,6 +1375,35 @@ fn show_binding_editor(
             .get(&app.studio.edit_behavior_id)
             .cloned();
 
+        if behavior_switched {
+            if let Some(ref beh) = cur_beh {
+                let first_layer_id = app
+                    .studio
+                    .live_keymap
+                    .as_ref()
+                    .and_then(|km| km.layers.first().map(|l| l.id))
+                    .unwrap_or(0);
+                let (p1, p2) = compute_behavior_switch_params(beh, first_layer_id);
+                app.studio.edit_param1 = p1;
+                app.studio.edit_param2 = p2;
+                app.studio.awaiting_param_selection = !beh.takes_no_params();
+            } else {
+                app.studio.edit_param1 = 0;
+                app.studio.edit_param2 = 0;
+                app.studio.awaiting_param_selection = true;
+            }
+        }
+
+        if app.studio.awaiting_param_selection {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("Behavior switched — pick a parameter below or click APPLY TO KB.")
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.warning),
+            );
+        }
+
         if let Some(ref beh) = cur_beh {
             if beh.takes_no_params() {
                 ui.add_space(4.0);
@@ -1188,7 +1413,7 @@ fn show_binding_editor(
                         .size(10.5)
                         .color(palette.text_muted),
                 );
-                if changed && app.studio.instant_apply {
+                if behavior_switched && app.studio.instant_apply {
                     app.studio.edit_param1 = 0;
                     app.studio.edit_param2 = 0;
                     app.studio.send_current_binding();
@@ -1228,7 +1453,7 @@ fn show_binding_editor(
                             .clicked()
                         {
                             app.studio.edit_param1 = lid;
-                            changed = true;
+                            param_changed = true;
                         }
                     }
                 });
@@ -1253,7 +1478,7 @@ fn show_binding_editor(
                             .clicked()
                         {
                             app.studio.edit_param1 = *cval;
-                            changed = true;
+                            param_changed = true;
                         }
                     }
                 });
@@ -1267,7 +1492,7 @@ fn show_binding_editor(
                         let mut v = app.studio.edit_param2 as i32;
                         if ui.add(egui::Slider::new(&mut v, min..=max)).changed() {
                             app.studio.edit_param2 = v.max(0) as u32;
-                            changed = true;
+                            param_changed = true;
                         }
                     });
                 }
@@ -1332,7 +1557,7 @@ fn show_binding_editor(
                     &mut app.studio.key_category,
                     palette,
                 ) {
-                    changed = true;
+                    param_changed = true;
                 }
             } else if !beh.param1_expects_layer() && p1_consts.is_empty() {
                 // Generic numeric fallback for custom behaviors/macros
@@ -1342,20 +1567,20 @@ fn show_binding_editor(
                         .add(egui::DragValue::new(&mut app.studio.edit_param1))
                         .changed()
                     {
-                        changed = true;
+                        param_changed = true;
                     }
                     ui.label(RichText::new("Param 2:").monospace().size(10.5));
                     if ui
                         .add(egui::DragValue::new(&mut app.studio.edit_param2))
                         .changed()
                     {
-                        changed = true;
+                        param_changed = true;
                     }
                 });
             }
         }
 
-        if changed && app.studio.instant_apply {
+        if param_changed && app.studio.instant_apply {
             app.studio.send_current_binding();
         }
     });
@@ -1522,5 +1747,65 @@ fn export_live_yaml(app: &mut KeybrApp) {
         Err(e) => {
             app.studio.last_error = format!("Failed to write {target}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_behavior_switch_params;
+    use keybr_engine::zmk_studio::{
+        BehaviorDetails, BehaviorParamSet, ParamValueDesc, ParamValueType,
+    };
+
+    fn meta(name: &str, vt: ParamValueType) -> ParamValueDesc {
+        ParamValueDesc {
+            name: name.into(),
+            value_type: vt,
+        }
+    }
+
+    #[test]
+    fn behavior_switch_resets_stale_hid_codes_for_layer_and_noop_behaviors() {
+        let hid = ParamValueType::HidUsage {
+            keyboard_max: 0xFF,
+            consumer_max: 0x3FF,
+        };
+        let mo = BehaviorDetails {
+            id: 2,
+            display_name: "Momentary Layer".into(),
+            metadata: vec![BehaviorParamSet {
+                param1: vec![meta("Layer", ParamValueType::LayerId)],
+                param2: vec![],
+            }],
+        };
+        assert_eq!(compute_behavior_switch_params(&mo, 0), (0, 0));
+        assert_eq!(compute_behavior_switch_params(&mo, 3), (3, 0));
+
+        let lt = BehaviorDetails {
+            id: 3,
+            display_name: "Layer-Tap".into(),
+            metadata: vec![BehaviorParamSet {
+                param1: vec![meta("Layer", ParamValueType::LayerId)],
+                param2: vec![meta("Key", hid.clone())],
+            }],
+        };
+        assert_eq!(compute_behavior_switch_params(&lt, 1), (1, 0x07_0004));
+
+        let mt = BehaviorDetails {
+            id: 5,
+            display_name: "Mod-Tap".into(),
+            metadata: vec![BehaviorParamSet {
+                param1: vec![meta("Hold", hid.clone())],
+                param2: vec![meta("Tap", hid)],
+            }],
+        };
+        assert_eq!(compute_behavior_switch_params(&mt, 0), (0x07_00E1, 0x07_0004));
+
+        let trans = BehaviorDetails {
+            id: 4,
+            display_name: "Transparent".into(),
+            metadata: vec![],
+        };
+        assert_eq!(compute_behavior_switch_params(&trans, 2), (0, 0));
     }
 }

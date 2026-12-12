@@ -24,12 +24,23 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let acc = app.test_input.live_accuracy() * 100.0;
     let focus_alpha = 1.0 - 0.58 * app.focus_dim;
 
-    let remaining_text = match app.test_mode {
+    let (counter_label, remaining_text) = match app.test_mode {
         TestMode::Timed(secs) => {
             let rem = ((secs as f64) - elapsed_sec).max(0.0);
-            format!("{rem:.1}s")
+            ("TIMER", format!("{rem:.1}s"))
         }
-        TestMode::Words(w) => format!("{}/{}", app.test_input.pos(), app.test_input.len().max(w)),
+        TestMode::Words(w) => {
+            let done_words = if app.test_input.completed() {
+                w
+            } else {
+                let end = app.test_input.pos().min(app.test_input.len());
+                app.test_input.target_chars()[..end]
+                    .iter()
+                    .filter(|&&c| c == ' ')
+                    .count()
+            };
+            ("WORDS", format!("{done_words}/{w}"))
+        }
     };
 
     centered_column(ui, SHELL_MAX_W, |ui| {
@@ -121,7 +132,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                telemetry_readout(ui, "TIMER", &remaining_text, palette.accent_primary, palette.text_muted);
+                telemetry_readout(ui, counter_label, &remaining_text, palette.accent_primary, palette.text_muted);
                 telemetry_divider(ui, palette);
                 telemetry_readout(ui, "WPM", &format!("{live_wpm:04.1}"), scale_alpha(palette.accent_secondary, focus_alpha), palette.text_muted);
                 telemetry_divider(ui, palette);
@@ -289,31 +300,30 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     }
                 });
             } else {
-                let hero_resp = card_frame(ui, palette.hud_frame_accent(), |ui| {
-                    paint_typing_ribbon_cached(
-                        ui,
-                        &app.test_input,
-                        &mut app.test_ribbon_cache,
-                        app.clock,
-                        app.focus_dim,
-                        app.test_input.current_streak,
-                        palette,
-                        148.0,
-                    );
-                });
-                let r = hero_resp.response.rect;
+                let r = paint_typing_ribbon_cached(
+                    ui,
+                    &app.test_input,
+                    &mut app.test_ribbon_cache,
+                    app.clock,
+                    app.focus_dim,
+                    app.test_input.current_streak,
+                    palette,
+                    152.0,
+                );
                 let prog = app.test_input.progress_ratio();
-                ui.painter().line_segment(
-                    [Pos2::new(r.left() + 2.0, r.bottom() - 1.5), Pos2::new(r.right() - 2.0, r.bottom() - 1.5)],
-                    Stroke::new(2.0, palette.border_subtle()),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(r.left() + 2.0, r.bottom() - 1.5),
-                        Pos2::new(r.left() + 2.0 + (r.width() - 4.0) * prog, r.bottom() - 1.5),
-                    ],
-                    Stroke::new(2.0, palette.accent_primary),
-                );
+                if prog > 0.002 {
+                    ui.painter().line_segment(
+                        [Pos2::new(r.left(), r.bottom() + 4.0), Pos2::new(r.right(), r.bottom() + 4.0)],
+                        Stroke::new(1.5, palette.border_subtle()),
+                    );
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(r.left(), r.bottom() + 4.0),
+                            Pos2::new(r.left() + r.width() * prog, r.bottom() + 4.0),
+                        ],
+                        Stroke::new(1.5, palette.accent_primary),
+                    );
+                }
             }
         });
 

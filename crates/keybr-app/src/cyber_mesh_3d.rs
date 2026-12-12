@@ -18,14 +18,37 @@ use glow::HasContext;
 use keybr_engine::keyboard::{Finger, KeyboardLayout};
 use keybr_engine::settings::DeckModelId;
 
-/// Packed GPU vertex (`9 floats = 36 bytes`).
-/// `meta.x`: key_index (`0..63`), `-1` chassis, `-2` carbon plate/cable, `-3` optical LED/lightpipe, `-4` brushed silver metal.
+/// Packed GPU vertex (`12 floats = 48 bytes`).
+/// `meta.x`: key_index (`0..63`), `-1` chassis, `-2` carbon plate/cable, `-3` optical LED, `-4` brushed metal,
+/// `-5` brass/copper screw, `-6` OLED glass, `-7` 3D studio desk shadow-catcher plane.
+/// `uv_ao.xy`: local keycap top UV `[0..1]` for 3D UV legend atlas; `uv_ao.z`: CPU-baked crevice/cavity AO `[0..1]`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct MeshVertex {
     pos: [f32; 3],
     normal: [f32; 3],
     meta: [f32; 3],
+    uv_ao: [f32; 3],
+}
+
+/// Vertex for baking `egui`'s font texture glyphs into our cached `1024×1024` 8×8 Keycap Legend Atlas FBO.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LegendAtlasVertex {
+    /// Atlas pixel position in `[0..1024] × [0..1024]`.
+    pub pos: [f32; 2],
+    /// Normalized UV into `egui`'s `TextureId::default()` font atlas.
+    pub uv: [f32; 2],
+    /// Channel weights: `[1.0, 0.0]` for primary tap legend (R), `[0.0, 1.0]` for secondary hold sub-legend (G).
+    pub chan: [f32; 2],
+}
+
+/// CPU-tessellated legend atlas upload payload (only built & uploaded when layout/layer/keymap changes!).
+#[derive(Debug, Clone)]
+pub struct LegendAtlasMesh {
+    pub hash: u64,
+    pub verts: Vec<LegendAtlasVertex>,
+    pub indices: Vec<u32>,
 }
 
 /// Keycap visual role for per-zone custom user colorways (Alpha / Modifier / Accent Thumb).
@@ -82,6 +105,8 @@ pub struct DeckGeometry {
     pub keys: Vec<Option<KeyTransform3D>>,
     /// Ordered ZMK/QMK physical matrix slot -> `KeyboardLayout::keys` index (e.g., 38 slots for `TotemSplit38`).
     pub matrix_slots: Vec<usize>,
+    /// Key indices with physical 3D homing bars (`F` and `J`).
+    pub home_bump_keys: Vec<usize>,
 }
 
 impl DeckGeometry {
@@ -700,10 +725,18 @@ impl DeckGeometry {
             }
         }
 
+        let home_bump_keys = layout
+            .keys
+            .iter()
+            .filter(|k| k.is_home_bump)
+            .map(|k| k.index)
+            .collect();
+
         Self {
             model,
             keys,
             matrix_slots,
+            home_bump_keys,
         }
     }
 
@@ -718,9 +751,133 @@ impl DeckGeometry {
     pub fn pos_for_key_index(&self, key_index: usize) -> Option<usize> {
         self.matrix_slots.iter().position(|&idx| idx == key_index)
     }
+
+    /// World-space horizontal half-extents `(half_w, half_d)` for exact telephoto viewport framing.
+    pub fn world_half_extents(&self) -> (f32, f32) {
+        let mut max_x = 6.2f32;
+        let mut max_z = 2.8f32;
+        for pose in self.keys.iter().flatten() {
+            max_x = max_x.max(pose.center[0].abs() + pose.width * 0.65);
+            max_z = max_z.max(pose.center[2].abs() + pose.depth * 0.65);
+        }
+        (max_x + 0.9, max_z + 0.8)
+    }
+
+    /// Analytical OBB desk-shadow footprints (`boxes`: `[cx, cz, hw, hd]`, `rots`: `[cos_y, sin_y, radius, strength]`,
+    /// `cable`: `[x0, z0, x1, z1]` with `x0 == x1` when no cable).
+    pub fn shadow_footprints(&self) -> ([[f32; 4]; 6], [[f32; 4]; 6], [f32; 4]) {
+        let mut boxes = [[0.0f32; 4]; 6];
+        let mut rots = [[1.0f32, 0.0, 0.25, 0.0]; 6];
+        let mut cable = [0.0f32; 4];
+
+        let rot_pt = |side: f32, gap: f32, splay: f32, lx: f32, lz: f32, z_off: f32| -> (f32, f32) {
+            let c = (side * splay).cos();
+            let s = (side * splay).sin();
+            (side * gap + (lx * c - lz * s), (lx * s + lz * c) + z_off)
+        };
+
+        match self.model {
+            DeckModelId::TotemSplit38 => {
+                let gap = 4.35f32;
+                let splay = 0.19f32;
+                for (i, side) in [-1.0f32, 1.0f32].into_iter().enumerate() {
+                    let yaw = side * splay;
+                    let (cx, cz) = rot_pt(side, gap, splay, -side * 0.05, 0.08, -0.20);
+                    boxes[i] = [cx, cz, 2.86, 1.92];
+                    rots[i] = [yaw.cos(), yaw.sin(), 0.35, 1.0];
+
+                    let (tx, tz) = rot_pt(side, gap, splay, -side * 1.55, 2.38, -0.20);
+                    boxes[2 + i] = [tx, tz, 1.78, 1.05];
+                    rots[2 + i] = [yaw.cos(), yaw.sin(), 0.35, 0.92];
+
+                    let (wx, wz) = rot_pt(side, gap, splay, side * 3.16, 1.48, -0.20);
+                    let wy = yaw + side * 0.18;
+                    boxes[4 + i] = [wx, wz, 0.72, 0.72];
+                    rots[4 + i] = [wy.cos(), wy.sin(), 0.26, 0.88];
+                }
+                let (x0, z0) = rot_pt(-1.0, gap, splay, 1.92, -2.50, -0.20);
+                let (x1, z1) = rot_pt(1.0, gap, splay, -1.92, -2.50, -0.20);
+                cable = [x0, z0, x1, z1];
+            }
+            DeckModelId::Corne42 => {
+                let gap = 4.65f32;
+                let splay = 0.12f32;
+                for (i, side) in [-1.0f32, 1.0f32].into_iter().enumerate() {
+                    let yaw = side * splay;
+                    let (cx, cz) = rot_pt(side, gap, splay, -side * 0.25, 0.12, -0.15);
+                    boxes[i] = [cx, cz, 3.72, 1.92];
+                    rots[i] = [yaw.cos(), yaw.sin(), 0.30, 1.0];
+
+                    let (tx, tz) = rot_pt(side, gap, splay, -side * 2.20, 2.45, -0.15);
+                    boxes[2 + i] = [tx, tz, 1.75, 0.88];
+                    rots[2 + i] = [yaw.cos(), yaw.sin(), 0.28, 0.90];
+                }
+                cable = [-1.40, -1.85, 1.40, -1.85];
+            }
+            DeckModelId::Sweep34 => {
+                let gap = 3.95f32;
+                let splay = 0.24f32;
+                for (i, side) in [-1.0f32, 1.0f32].into_iter().enumerate() {
+                    let yaw = side * splay;
+                    let (cx, cz) = rot_pt(side, gap, splay, 0.0, 0.22, -0.15);
+                    boxes[i] = [cx, cz, 2.60, 1.92];
+                    rots[i] = [yaw.cos(), yaw.sin(), 0.32, 0.95];
+
+                    let (tx, tz) = rot_pt(side, gap, splay, -side * 1.90, 2.38, -0.15);
+                    boxes[2 + i] = [tx, tz, 1.18, 0.68];
+                    rots[2 + i] = [yaw.cos(), yaw.sin(), 0.25, 0.85];
+                }
+            }
+            DeckModelId::Sofle58 => {
+                let gap = 4.75f32;
+                let splay = 0.11f32;
+                for (i, side) in [-1.0f32, 1.0f32].into_iter().enumerate() {
+                    let yaw = side * splay;
+                    let (cx, cz) = rot_pt(side, gap, splay, -side * 0.30, 0.04, -0.10);
+                    boxes[i] = [cx, cz, 3.70, 2.40];
+                    rots[i] = [yaw.cos(), yaw.sin(), 0.30, 1.0];
+
+                    let (tx, tz) = rot_pt(side, gap, splay, -side * 1.90, 2.85, -0.10);
+                    boxes[2 + i] = [tx, tz, 2.15, 0.82];
+                    rots[2 + i] = [yaw.cos(), yaw.sin(), 0.28, 0.90];
+                }
+                cable = [-1.40, -2.35, 1.40, -2.35];
+            }
+            DeckModelId::Slab60 => {
+                boxes[0] = [0.0, 0.01, 7.98, 2.94];
+                rots[0] = [1.0, 0.0, 0.24, 1.0];
+            }
+            DeckModelId::Ortho48 => {
+                boxes[0] = [0.0, 0.0, 6.60, 2.44];
+                rots[0] = [1.0, 0.0, 0.24, 1.0];
+            }
+            DeckModelId::AliceErgo => {
+                let a = 0.19f32;
+                boxes[0] = [-3.85, 0.0, 4.18, 2.86];
+                rots[0] = [(-a).cos(), (-a).sin(), 0.28, 1.0];
+                boxes[1] = [3.85, 0.0, 4.18, 2.86];
+                rots[1] = [a.cos(), a.sin(), 0.28, 1.0];
+                boxes[2] = [0.0, 0.15, 2.80, 2.80];
+                rots[2] = [1.0, 0.0, 0.24, 0.95];
+            }
+            DeckModelId::Dactyl2077 => {
+                let splay = 0.18f32;
+                boxes[0] = [-3.85, -0.25, 3.05, 2.38];
+                rots[0] = [(-splay).cos(), (-splay).sin(), 0.40, 0.82];
+                boxes[1] = [3.85, -0.25, 3.05, 2.38];
+                rots[1] = [splay.cos(), splay.sin(), 0.40, 0.82];
+                boxes[2] = [-1.62, 2.38, 1.28, 0.78];
+                rots[2] = [(-0.36f32).cos(), (-0.36f32).sin(), 0.30, 0.75];
+                boxes[3] = [1.62, 2.38, 1.28, 0.78];
+                rots[3] = [(0.36f32).cos(), (0.36f32).sin(), 0.30, 0.75];
+                cable = [-1.45, -2.15, 1.45, -2.15];
+            }
+        }
+        (boxes, rots, cable)
+    }
 }
 
-/// Per-frame GPU uniform bundle driving all articulated keycaps + dynamic 3D lights.
+/// Per-frame GPU uniform bundle driving articulated keycaps, 3D UV legends, studio IBL, and analytical desk shadows.
 #[derive(Debug, Clone)]
 pub struct DeckMeshUniforms {
     pub mvp: [f32; 16],
@@ -737,8 +894,15 @@ pub struct DeckMeshUniforms {
     pub dyn_light_col: [f32; 3],
     pub shockwave: [f32; 4],
     pub key_depth: [f32; 64],
-    pub key_glow: [f32; 64],
+    /// `[r, g, b, glow]` in sRGB (shader decodes `rgb` to linear; `a` carries per-key radiance glow).
     pub key_tint: [[f32; 4]; 64],
+    /// `[r, g, b, alpha]` primary keycap legend color (sRGB) + fade alpha.
+    pub key_leg_pri: [[f32; 4]; 64],
+    /// `[r, g, b, alpha]` secondary hold sub-legend color (sRGB) + fade alpha.
+    pub key_leg_sub: [[f32; 4]; 64],
+    pub shadow_boxes: [[f32; 4]; 6],
+    pub shadow_rots: [[f32; 4]; 6],
+    pub cable_shadow: [f32; 4],
 }
 
 impl Default for DeckMeshUniforms {
@@ -748,18 +912,166 @@ impl Default for DeckMeshUniforms {
             eye_pos: [0.0, 9.0, 13.0],
             time: 0.0,
             wpm_energy: 0.0,
-            fx_intensity: 0.85,
+            fx_intensity: 0.72,
             is_light: 0.0,
-            chassis_col: [0.06, 0.08, 0.12],
-            accent_pri: [1.0, 0.42, 0.10],
-            accent_sec: [0.22, 0.91, 1.0],
-            accent_ter: [1.0, 0.16, 0.30],
+            chassis_col: [0.11, 0.12, 0.14],
+            accent_pri: [0.976, 0.451, 0.086],
+            accent_sec: [0.220, 0.741, 0.973],
+            accent_ter: [0.655, 0.545, 0.980],
             dyn_light_pos: [0.0, 1.5, 0.0, 0.0],
-            dyn_light_col: [1.0, 0.42, 0.10],
+            dyn_light_col: [0.976, 0.451, 0.086],
             shockwave: [0.0, 0.0, 0.0, 0.0],
             key_depth: [0.0; 64],
-            key_glow: [0.0; 64],
-            key_tint: [[0.14, 0.18, 0.25, 1.0]; 64],
+            key_tint: [[0.18, 0.20, 0.24, 0.0]; 64],
+            key_leg_pri: [[0.92, 0.94, 0.97, 1.0]; 64],
+            key_leg_sub: [[0.62, 0.68, 0.76, 0.85]; 64],
+            shadow_boxes: [[0.0; 4]; 6],
+            shadow_rots: [[1.0, 0.0, 0.25, 0.0]; 6],
+            cable_shadow: [0.0; 4],
+        }
+    }
+}
+
+struct MsaaTarget {
+    width: i32,
+    height: i32,
+    msaa_fbo: glow::Framebuffer,
+    msaa_color_rbo: glow::Renderbuffer,
+    msaa_depth_rbo: glow::Renderbuffer,
+    resolve_fbo: glow::Framebuffer,
+    resolve_tex: glow::Texture,
+}
+
+impl MsaaTarget {
+    unsafe fn create(gl: &glow::Context, width: i32, height: i32) -> Option<Self> {
+        unsafe {
+            let max_s = gl.get_parameter_i32(glow::MAX_SAMPLES);
+            let samples = max_s.clamp(0, 4);
+            if samples < 2 {
+                return None;
+            }
+            for (internal_fmt, tex_ty) in [
+                (glow::RGBA16F, glow::HALF_FLOAT),
+                (glow::RGBA8, glow::UNSIGNED_BYTE),
+            ] {
+                let Ok(msaa_fbo) = gl.create_framebuffer() else { return None };
+                let Ok(msaa_color_rbo) = gl.create_renderbuffer() else {
+                    gl.delete_framebuffer(msaa_fbo);
+                    return None;
+                };
+                let Ok(msaa_depth_rbo) = gl.create_renderbuffer() else {
+                    gl.delete_renderbuffer(msaa_color_rbo);
+                    gl.delete_framebuffer(msaa_fbo);
+                    return None;
+                };
+                let Ok(resolve_fbo) = gl.create_framebuffer() else {
+                    gl.delete_renderbuffer(msaa_depth_rbo);
+                    gl.delete_renderbuffer(msaa_color_rbo);
+                    gl.delete_framebuffer(msaa_fbo);
+                    return None;
+                };
+                let Ok(resolve_tex) = gl.create_texture() else {
+                    gl.delete_framebuffer(resolve_fbo);
+                    gl.delete_renderbuffer(msaa_depth_rbo);
+                    gl.delete_renderbuffer(msaa_color_rbo);
+                    gl.delete_framebuffer(msaa_fbo);
+                    return None;
+                };
+
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(msaa_color_rbo));
+                gl.renderbuffer_storage_multisample(
+                    glow::RENDERBUFFER,
+                    samples,
+                    internal_fmt,
+                    width,
+                    height,
+                );
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(msaa_depth_rbo));
+                gl.renderbuffer_storage_multisample(
+                    glow::RENDERBUFFER,
+                    samples,
+                    glow::DEPTH24_STENCIL8,
+                    width,
+                    height,
+                );
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(msaa_fbo));
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::RENDERBUFFER,
+                    Some(msaa_color_rbo),
+                );
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    glow::DEPTH_STENCIL_ATTACHMENT,
+                    glow::RENDERBUFFER,
+                    Some(msaa_depth_rbo),
+                );
+                let ok_msaa = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+
+                gl.bind_texture(glow::TEXTURE_2D, Some(resolve_tex));
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    internal_fmt as i32,
+                    width,
+                    height,
+                    0,
+                    glow::RGBA,
+                    tex_ty,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                gl.bind_texture(glow::TEXTURE_2D, None);
+
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolve_fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(resolve_tex),
+                    0,
+                );
+                let ok_res = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+
+                // Clear any benign GL error from trying RGBA16F on an ES/WebGL2 driver without float color buffer
+                while gl.get_error() != glow::NO_ERROR {}
+
+                if ok_msaa && ok_res {
+                    return Some(Self {
+                        width,
+                        height,
+                        msaa_fbo,
+                        msaa_color_rbo,
+                        msaa_depth_rbo,
+                        resolve_fbo,
+                        resolve_tex,
+                    });
+                }
+
+                gl.delete_texture(resolve_tex);
+                gl.delete_framebuffer(resolve_fbo);
+                gl.delete_renderbuffer(msaa_depth_rbo);
+                gl.delete_renderbuffer(msaa_color_rbo);
+                gl.delete_framebuffer(msaa_fbo);
+            }
+            None
+        }
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_texture(self.resolve_tex);
+            gl.delete_framebuffer(self.resolve_fbo);
+            gl.delete_renderbuffer(self.msaa_depth_rbo);
+            gl.delete_renderbuffer(self.msaa_color_rbo);
+            gl.delete_framebuffer(self.msaa_fbo);
         }
     }
 }
@@ -768,14 +1080,35 @@ pub struct CyberMesh3DRenderer {
     program: glow::Program,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
+    desk_vertex_count: i32,
     vertex_count: i32,
     current_model: DeckModelId,
+
+    // Fullscreen ACES + sRGB + IGN Dither resolve pass
+    resolve_program: glow::Program,
+    resolve_vao: glow::VertexArray,
+    u_resolve_tex: Option<glow::UniformLocation>,
+    msaa: Option<MsaaTarget>,
+    msaa_failed: bool,
+
+    // Cached 1024×1024 8×8 3D UV Keycap Legend Atlas FBO
+    atlas_program: glow::Program,
+    atlas_vao: glow::VertexArray,
+    atlas_vbo: glow::Buffer,
+    atlas_ebo: glow::Buffer,
+    atlas_fbo: glow::Framebuffer,
+    atlas_tex: glow::Texture,
+    u_atlas_font: Option<glow::UniformLocation>,
+    last_atlas_hash: u64,
+
+    // Mesh shader uniform locations
     u_mvp: Option<glow::UniformLocation>,
     u_eye_pos: Option<glow::UniformLocation>,
     u_time: Option<glow::UniformLocation>,
     u_wpm_energy: Option<glow::UniformLocation>,
     u_fx_intensity: Option<glow::UniformLocation>,
     u_is_light: Option<glow::UniformLocation>,
+    u_direct_tonemap: Option<glow::UniformLocation>,
     u_chassis_col: Option<glow::UniformLocation>,
     u_accent_pri: Option<glow::UniformLocation>,
     u_accent_sec: Option<glow::UniformLocation>,
@@ -784,14 +1117,20 @@ pub struct CyberMesh3DRenderer {
     u_dyn_light_col: Option<glow::UniformLocation>,
     u_shockwave: Option<glow::UniformLocation>,
     u_key_depth: Option<glow::UniformLocation>,
-    u_key_glow: Option<glow::UniformLocation>,
     u_key_tint: Option<glow::UniformLocation>,
+    u_key_leg_pri: Option<glow::UniformLocation>,
+    u_key_leg_sub: Option<glow::UniformLocation>,
+    u_shadow_boxes: Option<glow::UniformLocation>,
+    u_shadow_rots: Option<glow::UniformLocation>,
+    u_cable_shadow: Option<glow::UniformLocation>,
+    u_legend_atlas: Option<glow::UniformLocation>,
 }
 
 const MESH_VERT_BODY: &str = r#"
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_meta;
+layout(location = 3) in vec3 a_uv_ao;
 
 uniform mat4 u_mvp;
 uniform float u_key_depth[64];
@@ -799,16 +1138,18 @@ uniform float u_key_depth[64];
 out vec3 v_world_pos;
 out vec3 v_normal;
 out vec3 v_meta;
+out vec3 v_uv_ao;
 
 void main() {
     vec3 p = a_pos;
     int kid = int(floor(a_meta.x + 0.5));
-    if (kid >= 0 && kid < 64 && a_meta.y < 2.5) {
+    if (kid >= 0 && kid < 64 && (a_meta.y < 2.5 || a_meta.y > 3.5)) {
         p.y -= clamp(u_key_depth[kid], -0.05, 1.15) * 0.22;
     }
     v_world_pos = p;
     v_normal = normalize(a_normal);
     v_meta = a_meta;
+    v_uv_ao = a_uv_ao;
     gl_Position = u_mvp * vec4(p, 1.0);
 }
 "#;
@@ -817,6 +1158,7 @@ const MESH_FRAG_BODY: &str = r#"
 in vec3 v_world_pos;
 in vec3 v_normal;
 in vec3 v_meta;
+in vec3 v_uv_ao;
 
 out vec4 frag_color;
 
@@ -825,6 +1167,7 @@ uniform float u_time;
 uniform float u_wpm_energy;
 uniform float u_fx_intensity;
 uniform float u_is_light;
+uniform float u_direct_tonemap;
 uniform vec3 u_chassis_col;
 uniform vec3 u_accent_pri;
 uniform vec3 u_accent_sec;
@@ -832,152 +1175,414 @@ uniform vec3 u_accent_ter;
 uniform vec4 u_dyn_light_pos;
 uniform vec3 u_dyn_light_col;
 uniform vec4 u_shockwave;
-uniform float u_key_glow[64];
 uniform vec4 u_key_tint[64];
+uniform vec4 u_key_leg_pri[64];
+uniform vec4 u_key_leg_sub[64];
+uniform vec4 u_shadow_boxes[6];
+uniform vec4 u_shadow_rots[6];
+uniform vec4 u_cable_shadow;
+uniform sampler2D u_legend_atlas;
 
-float ggx_spec(vec3 N, vec3 V, vec3 L, float rough) {
-    vec3 H = normalize(L + V);
-    float NoH = max(dot(N, H), 0.0);
-    float a = rough * rough;
-    float a2 = a * a;
-    float denom = NoH * NoH * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159 * denom * denom, 0.001);
+vec3 srgb_to_linear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+vec3 aces_tonemap(vec3 x) {
+    return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// Smooth isotropic value noise with screen-space derivative fadeout (zero moire at any zoom!)
+float filtered_micro_grain(vec2 p, float freq) {
+    vec2 q = p * freq;
+    float fw = max(length(fwidth(q)), 0.001);
+    float fade = 1.0 - smoothstep(0.35, 1.45, fw);
+    vec2 i = floor(q);
+    vec2 f = fract(q);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    float n = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    return (n - 0.5) * fade;
+}
+
+float d_ggx(float NoH, float a2) {
+    float d = NoH * NoH * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1e-5);
+}
+
+float v_smith_ggx(float NoV, float NoL, float a2) {
+    float gv = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
+    float gl = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-5);
+}
+
+// Karis analytical split-sum BRDF LUT approximation
+vec2 env_brdf_approx(float rough, float NoV) {
+    vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = rough * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+    return vec2(-1.04, 1.04) * a004 + r.zw;
+}
+
+// Procedural product-photography light tent: overhead rect softbox + cool rim strip + warm fill card
+vec3 sample_studio_env(vec3 R, float rough, float is_light) {
+    vec3 floor_col = (is_light > 0.5) ? vec3(0.42, 0.44, 0.48) : vec3(0.024, 0.027, 0.034);
+    vec3 wall_col  = (is_light > 0.5) ? vec3(0.76, 0.78, 0.82) : vec3(0.068, 0.076, 0.094);
+    vec3 ceil_col  = (is_light > 0.5) ? vec3(0.95, 0.96, 0.98) : vec3(0.135, 0.148, 0.175);
+
+    vec3 env = mix(floor_col, wall_col, smoothstep(-0.22, 0.18, R.y));
+    env = mix(env, ceil_col, smoothstep(0.18, 0.82, R.y));
+
+    float blur = 0.14 + rough * 1.15;
+    // Overhead softbox rectangle centered slightly behind the keyboard
+    if (R.y > 0.04) {
+        vec2 box_p = R.xz / max(R.y, 0.14) - vec2(-0.18, -0.32);
+        vec2 d = abs(box_p) - vec2(1.45, 0.72);
+        float sd = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+        float softbox = smoothstep(blur, -blur * 0.25, sd) * smoothstep(0.04, 0.22, R.y);
+        float intensity = mix(2.35, 0.72, rough * rough) * ((is_light > 0.5) ? 0.65 : 1.0);
+        env += vec3(0.98, 0.99, 1.00) * softbox * intensity;
+    }
+
+    // Back-right cool architectural rim strip
+    vec3 L_strip = normalize(vec3(0.68, 0.44, -0.58));
+    float strip = pow(max(dot(R, L_strip), 0.0), mix(32.0, 4.0, rough));
+    env += vec3(0.76, 0.88, 1.00) * strip * mix(1.10, 0.35, rough) * ((is_light > 0.5) ? 0.45 : 1.0);
+
+    // Front-left subtle warm bounce card
+    vec3 L_fill = normalize(vec3(-0.72, 0.35, 0.60));
+    float fill = pow(max(dot(R, L_fill), 0.0), mix(18.0, 3.0, rough));
+    env += vec3(1.00, 0.94, 0.88) * fill * mix(0.55, 0.20, rough);
+
+    return env;
+}
+
+float sd_rounded_obb(vec2 p, vec4 bx, vec4 rt) {
+    vec2 d = p - bx.xy;
+    vec2 q = vec2(d.x * rt.x + d.y * rt.y, -d.x * rt.y + d.y * rt.x);
+    vec2 b = max(bx.zw - vec2(rt.z), vec2(0.01));
+    vec2 w = abs(q) - b;
+    return length(max(w, vec2(0.0))) + min(max(w.x, w.y), 0.0) - rt.z;
 }
 
 void main() {
-    vec3 N = normalize(v_normal);
-    vec3 V = normalize(u_eye_pos - v_world_pos);
-    float NoV = max(dot(N, V), 0.0);
-    float fx = clamp(u_fx_intensity, 0.0, 1.0);
-
     int kid = int(floor(v_meta.x + 0.5));
     float part = v_meta.y;
-    float rough = clamp(v_meta.z, 0.10, 0.92);
+    float fx = clamp(u_fx_intensity, 0.0, 1.0);
 
-    vec3 albedo = u_chassis_col;
+    // --- 3D STUDIO DESK SHADOW-CATCHER PLANE (kid == -7) ---
+    if (kid == -7) {
+        vec2 p = v_world_pos.xz;
+        float contact_occ = 0.0;
+        float penumbra_occ = 0.0;
+        for (int i = 0; i < 6; i++) {
+            float str = u_shadow_rots[i].w;
+            if (str <= 0.01) continue;
+            float d0 = sd_rounded_obb(p, u_shadow_boxes[i], u_shadow_rots[i]);
+            contact_occ = max(contact_occ, smoothstep(0.46, -0.06, d0) * 0.78 * str);
+            // Offset away from overhead front-left key light -> soft cast shadow to back-right
+            float d1 = sd_rounded_obb(p - vec2(0.42, -0.46), u_shadow_boxes[i], u_shadow_rots[i]);
+            penumbra_occ = max(penumbra_occ, smoothstep(1.55, -0.15, d1) * 0.42 * str);
+        }
+
+        // Subtle desk shadow directly beneath the arching TRRS cable
+        if (abs(u_cable_shadow.z - u_cable_shadow.x) > 0.2) {
+            float t_c = clamp((p.x - u_cable_shadow.x) / (u_cable_shadow.z - u_cable_shadow.x), 0.0, 1.0);
+            vec2 c_pt = mix(u_cable_shadow.xy, u_cable_shadow.zw, t_c);
+            c_pt.y -= sin(t_c * 3.14159265) * 1.38;
+            float d_c = length(p - c_pt);
+            contact_occ = max(contact_occ, smoothstep(0.42, 0.04, d_c) * 0.34);
+        }
+
+        float shadow = clamp(contact_occ + penumbra_occ * (1.0 - contact_occ * 0.65), 0.0, 0.88);
+        float radial_fade = smoothstep(15.5, 5.5, length(p * vec2(0.82, 1.25)));
+        float alpha = shadow * radial_fade * ((u_is_light > 0.5) ? 0.36 : 0.86);
+        if (alpha < 0.002) discard;
+
+        vec3 sh_col = (u_is_light > 0.5) ? vec3(0.03, 0.04, 0.06) : vec3(0.001, 0.0015, 0.002);
+        if (u_direct_tonemap > 0.5) {
+            frag_color = vec4(linear_to_srgb(sh_col) * alpha, alpha);
+        } else {
+            frag_color = vec4(sh_col * alpha, alpha);
+        }
+        return;
+    }
+
+    vec3 N = normalize(v_normal);
+    vec3 V = normalize(u_eye_pos - v_world_pos);
+    float NoV = max(dot(N, V), 0.001);
+
+    float rough = clamp(v_meta.z, 0.08, 0.94);
+    float ao = clamp(v_uv_ao.z, 0.18, 1.0);
+    vec3 chassis_lin = srgb_to_linear(u_chassis_col);
+    vec3 pri_lin = srgb_to_linear(u_accent_pri);
+    vec3 sec_lin = srgb_to_linear(u_accent_sec);
+    vec3 ter_lin = srgb_to_linear(u_accent_ter);
+
+    vec3 albedo = chassis_lin;
     vec3 emissive = vec3(0.0);
-    float metallic = 0.72;
-    float ao = 1.0;
+    float metallic = 0.0;
 
     if (kid == -1) {
-        // CNC anodized metal or textured matte powder-coat polymer case
-        float grain = sin(v_world_pos.x * 92.0 + sin(v_world_pos.z * 7.0) * 1.5) * 0.008;
-        albedo = u_chassis_col * (1.0 - 0.18 * step(0.5, -N.y)) + vec3(grain);
-        rough = (part > 0.5) ? 0.16 : rough;
-        metallic = mix(0.78, 0.26, smoothstep(0.35, 0.45, rough));
+        // Bead-blasted anodized aluminum or matte nylon CNC enclosure (derivative-filtered micro-grain, ZERO moire!)
+        float g = filtered_micro_grain(v_world_pos.xz + v_world_pos.y * 0.7, 34.0);
+        albedo = chassis_lin * (1.0 - 0.16 * step(0.5, -N.y)) * (1.0 + g * 0.055);
+        if (part > 0.5) {
+            // 45-deg CNC chamfered outer bezel catches crisp studio specular sheen
+            rough = max(rough * 0.58, 0.22);
+            metallic = mix(0.72, 0.28, smoothstep(0.30, 0.44, v_meta.z));
+        } else {
+            rough = clamp(rough + g * 0.03, 0.24, 0.68);
+            metallic = mix(0.76, 0.14, smoothstep(0.30, 0.44, v_meta.z));
+        }
     } else if (kid == -2) {
-        // Stealth matte carbon PCB switch plate / braided TRRS cable jacket
-        albedo = u_chassis_col * 0.28;
-        metallic = 0.15;
-        rough = 0.78;
-        if (part < 0.5) {
-            vec2 g = abs(fract(v_world_pos.xz * 2.0) - 0.5);
-            float trace = smoothstep(0.475, 0.5, max(g.x, g.y));
-            emissive += u_accent_sec * trace * 0.055 * fx;
+        // Matte dark switch plate (part < 0.5) or braided nylon TRRS cable jacket (part >= 0.5)
+        if (part >= 0.5) {
+            float braid = sin((v_world_pos.x * 26.0 + v_world_pos.z * 26.0))
+                        * sin((v_world_pos.x * 26.0 - v_world_pos.z * 26.0));
+            float bw = max(length(fwidth(v_world_pos.xz * 26.0)), 0.01);
+            float bfade = 1.0 - smoothstep(0.4, 1.6, bw);
+            albedo = vec3(0.042, 0.045, 0.052) * (1.0 + braid * 0.16 * bfade);
+            metallic = 0.0;
+            rough = clamp(0.62 - braid * 0.08 * bfade, 0.45, 0.78);
+        } else {
+            albedo = chassis_lin * 0.34;
+            metallic = 0.12;
+            rough = 0.74;
         }
     } else if (kid == -3) {
-        // Optical lightpipe & hardware status LED indicators (live customizable RGB!)
-        float breath = 0.82 + 0.18 * sin(u_time * (2.6 + u_wpm_energy * 4.5) + v_world_pos.x * 0.35);
-        vec3 pipe;
-        if (part > 1.5) {
-            pipe = u_accent_ter * (1.10 + 0.30 * sin(u_time * 3.5));
-        } else if (part > 0.5) {
-            pipe = u_accent_pri * (0.90 + 0.35 * breath);
-        } else {
-            pipe = mix(u_accent_sec, u_accent_pri, u_wpm_energy) * (0.90 + 0.35 * breath);
-        }
-        frag_color = vec4(clamp(pipe, 0.0, 1.0), 1.0);
-        return;
+        // Recessed hardware status LED lens routed through HDR ACES (natural hot core, never neon cutout!)
+        float breath = 0.86 + 0.14 * sin(u_time * (2.4 + u_wpm_energy * 3.5) + v_world_pos.x * 0.4);
+        albedo = vec3(0.04);
+        metallic = 0.0;
+        rough = 0.14;
+        vec3 led_col = (part > 1.5) ? ter_lin : ((part > 0.5) ? pri_lin : sec_lin);
+        emissive = led_col * (2.1 * breath * (0.55 + 0.45 * fx));
     } else if (kid == -4) {
-        // Machined brushed aluminum/silver connectors (TRRS barrels, knobs, hex standoffs)
-        albedo = vec3(0.76, 0.79, 0.84);
+        // Machined brushed aluminum / stainless steel (TRRS plugs, rotary knobs, hex bolts)
+        float g = filtered_micro_grain(v_world_pos.xz * vec2(1.0, 6.0), 22.0);
+        albedo = vec3(0.76, 0.78, 0.82) * (1.0 + g * 0.05);
         metallic = 0.94;
-        rough = 0.18;
+        rough = clamp(0.20 + g * 0.04, 0.14, 0.30);
     } else if (kid == -5) {
-        // Warm copper/brass Phillips case screws (matching user's Totem photo!)
-        albedo = vec3(0.72, 0.44, 0.18);
+        // Warm machined brass / copper countersunk case screws
+        albedo = vec3(0.76, 0.48, 0.20);
         metallic = 0.92;
-        rough = 0.22;
+        rough = 0.24;
     } else if (kid == -6) {
-        // Glossy tinted OLED cover glass (Corne & Sofle inner display modules!)
-        albedo = vec3(0.03, 0.04, 0.06);
-        metallic = 0.45;
-        rough = 0.08;
-        float scan = smoothstep(0.42, 0.5, abs(fract(v_world_pos.z * 7.0) - 0.5));
-        emissive += u_accent_sec * (0.14 + 0.14 * scan) * fx;
+        // Glossy dark OLED display cover glass (Corne & Sofle)
+        albedo = vec3(0.012, 0.015, 0.022);
+        metallic = 0.0;
+        rough = 0.06;
+        float scan = smoothstep(0.42, 0.5, abs(fract(v_world_pos.z * 7.5) - 0.5));
+        emissive += sec_lin * (0.14 + 0.12 * scan) * fx;
     } else if (kid >= 0 && kid < 64) {
-        vec3 ktint = u_key_tint[kid].rgb;
-        float kglow = u_key_glow[kid];
-        ao = mix(0.48, 1.0, smoothstep(0.05, 0.30, v_world_pos.y));
-        if (part > 2.5) {
-            float ring_e = 0.12 + kglow * 1.35;
-            vec3 collar = mix(ktint, u_accent_sec, 0.22) * ring_e;
-            frag_color = vec4(clamp(collar, 0.0, 1.0), 1.0);
-            return;
+        vec4 kt = u_key_tint[kid];
+        vec3 ktint_lin = srgb_to_linear(kt.rgb);
+        float kglow = kt.a;
+
+        if (part > 3.5) {
+            // Physical 3D tactile homing bar on F and J (molded PBT lip, slightly crisper gloss)
+            albedo = ktint_lin * 1.16 + vec3(0.015);
+            metallic = 0.0;
+            rough = 0.28;
+        } else if (part > 2.5) {
+            // Recessed smoky switch housing + soft under-cap LED diffuser glow
+            albedo = vec3(0.018, 0.020, 0.025);
+            metallic = 0.0;
+            rough = 0.62;
+            emissive = mix(ktint_lin, pri_lin, 0.22) * (0.04 + kglow * 1.10) * fx;
         } else if (part > 1.5) {
-            albedo = ktint;
-            metallic = 0.14;
-            rough = 0.38;
-            emissive += ktint * (kglow * 0.24 * fx);
+            // Sculpted PBT keycap concave top dish with true 3D UV-mapped dye-sub/doubleshot legends!
+            float pbt = filtered_micro_grain(v_world_pos.xz, 48.0);
+            albedo = ktint_lin * (1.0 + pbt * 0.028);
+            metallic = 0.0;
+            rough = clamp(0.45 + pbt * 0.035, 0.36, 0.56);
+
+            vec2 luv = v_uv_ao.xy;
+            if (luv.x > 0.03 && luv.x < 0.97 && luv.y > 0.03 && luv.y < 0.97) {
+                vec2 cell = vec2(float(kid & 7), float(kid >> 3));
+                vec2 atlas_uv = (cell + luv) * 0.125;
+                vec2 cov = texture(u_legend_atlas, atlas_uv).rg;
+                vec4 lp = u_key_leg_pri[kid];
+                vec4 ls = u_key_leg_sub[kid];
+                float pri_c = clamp(cov.r * lp.a, 0.0, 1.0);
+                float sub_c = clamp(cov.g * ls.a, 0.0, 1.0);
+                vec3 pri_ink = srgb_to_linear(lp.rgb);
+                vec3 sub_ink = srgb_to_linear(ls.rgb);
+
+                albedo = mix(albedo, sub_ink, sub_c);
+                albedo = mix(albedo, pri_ink, pri_c);
+                // Doubleshot legend ink has slightly smoother micro-sheen than textured PBT surround
+                rough = mix(rough, 0.26, max(pri_c, sub_c) * 0.65);
+                // Restrained backlit shine-through when targeted or struck
+                emissive += pri_ink * pri_c * kglow * 0.34 * fx;
+            }
+            emissive += ktint_lin * (kglow * 0.14 * fx);
         } else if (part > 0.5) {
-            albedo = mix(ktint, vec3(0.85, 0.90, 0.98), 0.10);
-            metallic = 0.68;
-            rough = 0.15;
-            emissive += mix(ktint, u_accent_pri, 0.25) * (0.04 + kglow * 0.45) * fx;
+            // Filleted PBT shoulder rim — pure dielectric with tighter gloss catching studio softbox rim!
+            albedo = ktint_lin * 1.03;
+            metallic = 0.0;
+            rough = 0.28;
+            emissive += ktint_lin * (kglow * 0.18 * fx);
         } else {
-            albedo = ktint * 0.52;
-            metallic = 0.22;
-            rough = 0.54;
-            emissive += ktint * (kglow * 0.18 * fx);
+            // Tapered PBT keycap skirt darkened naturally by baked inter-key cavity AO
+            albedo = ktint_lin * 0.86;
+            metallic = 0.0;
+            rough = 0.52;
+            emissive += ktint_lin * (kglow * 0.26 * fx);
         }
     }
 
-    vec3 L_key = normalize(vec3(-0.38, 0.90, 0.48));
-    vec3 L_rim = normalize(vec3(0.55, 0.42, -0.82));
-    vec3 C_key = (u_is_light > 0.5) ? vec3(1.0, 0.99, 0.97) : vec3(0.92, 0.95, 1.00);
-    vec3 C_rim = mix(u_accent_sec, vec3(0.85, 0.92, 1.0), 0.45) * (0.48 + 0.30 * fx);
-
-    float diff_key = max(dot(N, L_key), 0.0);
-    float diff_rim = max(dot(N, L_rim), 0.0);
-
+    // --- PHYSICALLY BASED LINEAR COOK-TORRANCE LIGHTING + PROCEDURAL STUDIO SOFTBOX IBL ---
+    float a = rough * rough;
+    float a2 = max(a * a, 0.0004);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-    vec3 F = F0 + (1.0 - F0) * pow(1.0 - NoV, 5.0);
 
-    float D_key = ggx_spec(N, V, L_key, rough);
-    float D_rim = ggx_spec(N, V, L_rim, max(rough, 0.22));
-    vec3 spec_key = C_key * F * (D_key * 0.26 * diff_key);
-    vec3 spec_rim = C_rim * F * (D_rim * 0.22 * diff_rim) * (1.0 - u_is_light * 0.65);
+    // 1. Primary Studio Key Light (soft overhead front-left)
+    vec3 L_key = normalize(vec3(-0.34, 0.88, 0.33));
+    vec3 C_key = (u_is_light > 0.5) ? vec3(1.15, 1.14, 1.12) : vec3(1.25, 1.24, 1.22);
+    float NoL_key = max(dot(N, L_key), 0.0);
+    vec3 H_key = normalize(L_key + V);
+    float NoH_key = max(dot(N, H_key), 0.0);
+    float VoH_key = max(dot(V, H_key), 0.0);
+    vec3 F_key = F0 + (1.0 - F0) * pow(1.0 - VoH_key, 5.0);
+    vec3 spec_key = F_key * (d_ggx(NoH_key, a2) * v_smith_ggx(NoV, NoL_key, a2));
+    vec3 diff_key = (vec3(1.0) - F_key) * (1.0 - metallic) * albedo / 3.14159265;
+    vec3 direct = (diff_key * ao + spec_key) * C_key * NoL_key;
 
-    vec3 env_rim = mix(vec3(0.32, 0.44, 0.62), u_accent_sec, 0.35 * fx) * F * (0.28 * (1.0 - u_is_light * 0.75));
+    // 2. Back-Right Studio Rim Light (sculpts keycap silhouettes & CNC chamfer edges)
+    vec3 L_rim = normalize(vec3(0.58, 0.42, -0.70));
+    vec3 C_rim = (u_is_light > 0.5) ? vec3(0.42, 0.46, 0.52) : vec3(0.54, 0.64, 0.78);
+    float NoL_rim = max(dot(N, L_rim), 0.0);
+    vec3 H_rim = normalize(L_rim + V);
+    float NoH_rim = max(dot(N, H_rim), 0.0);
+    float VoH_rim = max(dot(V, H_rim), 0.0);
+    vec3 F_rim = F0 + (1.0 - F0) * pow(1.0 - VoH_rim, 5.0);
+    vec3 spec_rim = F_rim * (d_ggx(NoH_rim, a2) * v_smith_ggx(NoV, NoL_rim, a2));
+    vec3 diff_rim = (vec3(1.0) - F_rim) * (1.0 - metallic) * albedo / 3.14159265;
+    direct += (diff_rim * ao + spec_rim) * C_rim * NoL_rim;
 
+    // 3. Procedural Studio IBL (hemisphere diffuse irradiance + softbox reflection via Karis BRDF!)
+    vec3 R = reflect(-V, N);
+    vec3 env_spec = sample_studio_env(R, rough, u_is_light);
+    vec2 brdf = env_brdf_approx(rough, NoV);
+    float spec_occ = clamp(pow(NoV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    vec3 ibl_spec = env_spec * (F0 * brdf.x + brdf.y) * spec_occ;
+
+    vec3 hemi_sky = (u_is_light > 0.5) ? vec3(0.56, 0.58, 0.62) : vec3(0.16, 0.18, 0.22);
+    vec3 hemi_gnd = (u_is_light > 0.5) ? vec3(0.28, 0.29, 0.32) : vec3(0.055, 0.060, 0.072);
+    vec3 ibl_diff = mix(hemi_gnd, hemi_sky, N.y * 0.5 + 0.5) * albedo * (1.0 - metallic) * ao;
+
+    // 4. Restrained dynamic point light on strike/target (calibrated so target caps never wash out to white!)
     vec3 dyn_contrib = vec3(0.0);
     if (u_dyn_light_pos.w > 0.01) {
         vec3 to_l = u_dyn_light_pos.xyz - v_world_pos;
         float dist2 = dot(to_l, to_l);
         vec3 L_dyn = to_l * inversesqrt(max(dist2, 0.0001));
-        float atten = u_dyn_light_pos.w / (1.0 + 0.36 * dist2);
-        float d_dyn = max(dot(N, L_dyn), 0.0);
-        float s_dyn = ggx_spec(N, V, L_dyn, max(rough, 0.20)) * 0.22;
-        dyn_contrib = u_dyn_light_col * (albedo * d_dyn * 1.25 + vec3(s_dyn)) * atten;
+        float atten = u_dyn_light_pos.w / (1.0 + 1.45 * dist2);
+        float NoL_d = max(dot(N, L_dyn), 0.0);
+        vec3 H_d = normalize(L_dyn + V);
+        float NoH_d = max(dot(N, H_d), 0.0);
+        vec3 spec_d = F0 * (d_ggx(NoH_d, a2) * v_smith_ggx(NoV, NoL_d, a2));
+        vec3 dyn_col = srgb_to_linear(u_dyn_light_col);
+        dyn_contrib = dyn_col * ((albedo * (1.0 - metallic) / 3.14159265) * 0.72 + spec_d * 0.45) * NoL_d * atten;
     }
 
     if (u_shockwave.w > 0.01 && fx > 0.05) {
         float d_wave = abs(length(v_world_pos.xz - u_shockwave.xy) - u_shockwave.z);
         float ring = smoothstep(0.55, 0.0, d_wave) * u_shockwave.w * fx;
-        emissive += mix(u_accent_sec, u_accent_pri, 0.45) * ring * 0.55;
+        emissive += mix(sec_lin, pri_lin, 0.45) * ring * 0.35;
     }
 
-    vec3 ambient = albedo * ao * ((u_is_light > 0.5) ? 0.56 : 0.24);
-    vec3 col = ambient
-        + albedo * ao * (1.0 - metallic * 0.55) * (C_key * diff_key * 0.88 + C_rim * diff_rim * 0.34)
-        + spec_key
-        + spec_rim
-        + env_rim * ao
-        + dyn_contrib
-        + emissive;
+    vec3 col = ibl_diff + ibl_spec + direct + dyn_contrib + emissive;
 
-    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
-    frag_color = vec4(clamp(col, 0.0, 1.0), 1.0);
+    if (u_direct_tonemap > 0.5) {
+        col = linear_to_srgb(aces_tonemap(col));
+        frag_color = vec4(clamp(col, 0.0, 1.0), 1.0);
+    } else {
+        // Output linear HDR premultiplied (alpha = 1.0) into 4x MSAA HDR FBO
+        frag_color = vec4(max(col, vec3(0.0)), 1.0);
+    }
+}
+"#;
+
+const RESOLVE_VERT_BODY: &str = r#"
+out vec2 v_uv;
+void main() {
+    vec2 pos = vec2(
+        float((gl_VertexID & 1) << 2) - 1.0,
+        float((gl_VertexID & 2) << 1) - 1.0
+    );
+    v_uv = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"#;
+
+const RESOLVE_FRAG_BODY: &str = r#"
+in vec2 v_uv;
+out vec4 frag_color;
+uniform sampler2D u_resolve_tex;
+
+float ign_dither(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 aces_tonemap(vec3 x) {
+    return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+}
+
+void main() {
+    vec4 s = texture(u_resolve_tex, v_uv);
+    float a = clamp(s.a, 0.0, 1.0);
+    if (a < 0.001) discard;
+    // Un-premultiply resolved MSAA linear HDR sample -> filmic ACES -> sRGB -> dither -> re-premultiply!
+    vec3 lin = max(s.rgb / max(a, 1e-4), vec3(0.0));
+    vec3 srgb = pow(clamp(aces_tonemap(lin), 0.0, 1.0), vec3(1.0 / 2.2));
+    srgb = clamp(srgb + (ign_dither(gl_FragCoord.xy) - 0.5) / 255.0, 0.0, 1.0);
+    frag_color = vec4(srgb * a, a);
+}
+"#;
+
+const ATLAS_VERT_BODY: &str = r#"
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec2 a_chan;
+
+out vec2 v_uv;
+out vec2 v_chan;
+
+void main() {
+    v_uv = a_uv;
+    v_chan = a_chan;
+    // Map [0..1024] x [0..1024] -> [-1..1] with y=0 at texture v=0 (matches top -Z edge of keycap!)
+    vec2 ndc = (a_pos / 512.0) - 1.0;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+"#;
+
+const ATLAS_FRAG_BODY: &str = r#"
+in vec2 v_uv;
+in vec2 v_chan;
+out vec4 frag_color;
+uniform sampler2D u_atlas_font;
+
+void main() {
+    float cov = texture(u_atlas_font, v_uv).a;
+    frag_color = vec4(cov * v_chan.x, cov * v_chan.y, 0.0, cov);
 }
 "#;
 
@@ -988,32 +1593,15 @@ impl CyberMesh3DRenderer {
         } else {
             "#version 330 core\n"
         };
-        let vert_src = format!("{header}{MESH_VERT_BODY}");
-        let frag_src = format!("{header}{MESH_FRAG_BODY}");
-        let vertices = build_deck_mesh(geom);
+        let (desk_count, vertices) = build_deck_mesh_with_desk(geom);
 
         unsafe {
-            let program = gl.create_program().map_err(|e| format!("mesh create_program: {e}"))?;
-            let vs = compile_mesh_shader(gl, glow::VERTEX_SHADER, &vert_src)?;
-            let fs = compile_mesh_shader(gl, glow::FRAGMENT_SHADER, &frag_src)?;
-            gl.attach_shader(program, vs);
-            gl.attach_shader(program, fs);
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                let log = gl.get_program_info_log(program);
-                gl.delete_shader(vs);
-                gl.delete_shader(fs);
-                gl.delete_program(program);
-                return Err(format!("mesh shader link error: {log}"));
-            }
-            gl.detach_shader(program, vs);
-            gl.detach_shader(program, fs);
-            gl.delete_shader(vs);
-            gl.delete_shader(fs);
+            let program = link_program(gl, &format!("{header}{MESH_VERT_BODY}"), &format!("{header}{MESH_FRAG_BODY}"))?;
+            let resolve_program = link_program(gl, &format!("{header}{RESOLVE_VERT_BODY}"), &format!("{header}{RESOLVE_FRAG_BODY}"))?;
+            let atlas_program = link_program(gl, &format!("{header}{ATLAS_VERT_BODY}"), &format!("{header}{ATLAS_FRAG_BODY}"))?;
 
             let vao = gl.create_vertex_array().map_err(|e| format!("mesh vao: {e}"))?;
             let vbo = gl.create_buffer().map_err(|e| format!("mesh vbo: {e}"))?;
-
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             upload_verts(gl, &vertices);
@@ -1025,9 +1613,63 @@ impl CyberMesh3DRenderer {
             gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
             gl.enable_vertex_attrib_array(2);
             gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, stride, 24);
-
+            gl.enable_vertex_attrib_array(3);
+            gl.vertex_attrib_pointer_f32(3, 3, glow::FLOAT, false, stride, 36);
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
+
+            let resolve_vao = gl.create_vertex_array().map_err(|e| format!("resolve vao: {e}"))?;
+
+            // Legend atlas FBO (1024×1024 RGBA8, 8×8 grid of 128×128 keycap top-face cells)
+            let atlas_vao = gl.create_vertex_array().map_err(|e| format!("atlas vao: {e}"))?;
+            let atlas_vbo = gl.create_buffer().map_err(|e| format!("atlas vbo: {e}"))?;
+            let atlas_ebo = gl.create_buffer().map_err(|e| format!("atlas ebo: {e}"))?;
+            gl.bind_vertex_array(Some(atlas_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(atlas_vbo));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(atlas_ebo));
+            let astride = core::mem::size_of::<LegendAtlasVertex>() as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, astride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, astride, 8);
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, astride, 16);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+
+            let atlas_tex = gl.create_texture().map_err(|e| format!("atlas tex: {e}"))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(atlas_tex));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                1024,
+                1024,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            let atlas_fbo = gl.create_framebuffer().map_err(|e| format!("atlas fbo: {e}"))?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(atlas_fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(atlas_tex),
+                0,
+            );
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
 
             Ok(Self {
                 u_mvp: gl.get_uniform_location(program, "u_mvp"),
@@ -1036,6 +1678,7 @@ impl CyberMesh3DRenderer {
                 u_wpm_energy: gl.get_uniform_location(program, "u_wpm_energy"),
                 u_fx_intensity: gl.get_uniform_location(program, "u_fx_intensity"),
                 u_is_light: gl.get_uniform_location(program, "u_is_light"),
+                u_direct_tonemap: gl.get_uniform_location(program, "u_direct_tonemap"),
                 u_chassis_col: gl.get_uniform_location(program, "u_chassis_col"),
                 u_accent_pri: gl.get_uniform_location(program, "u_accent_pri"),
                 u_accent_sec: gl.get_uniform_location(program, "u_accent_sec"),
@@ -1044,13 +1687,32 @@ impl CyberMesh3DRenderer {
                 u_dyn_light_col: gl.get_uniform_location(program, "u_dyn_light_col"),
                 u_shockwave: gl.get_uniform_location(program, "u_shockwave"),
                 u_key_depth: gl.get_uniform_location(program, "u_key_depth"),
-                u_key_glow: gl.get_uniform_location(program, "u_key_glow"),
                 u_key_tint: gl.get_uniform_location(program, "u_key_tint"),
+                u_key_leg_pri: gl.get_uniform_location(program, "u_key_leg_pri"),
+                u_key_leg_sub: gl.get_uniform_location(program, "u_key_leg_sub"),
+                u_shadow_boxes: gl.get_uniform_location(program, "u_shadow_boxes"),
+                u_shadow_rots: gl.get_uniform_location(program, "u_shadow_rots"),
+                u_cable_shadow: gl.get_uniform_location(program, "u_cable_shadow"),
+                u_legend_atlas: gl.get_uniform_location(program, "u_legend_atlas"),
+                u_resolve_tex: gl.get_uniform_location(resolve_program, "u_resolve_tex"),
+                u_atlas_font: gl.get_uniform_location(atlas_program, "u_atlas_font"),
                 program,
                 vao,
                 vbo,
+                desk_vertex_count: desk_count,
                 vertex_count: vertices.len() as i32,
                 current_model: geom.model,
+                resolve_program,
+                resolve_vao,
+                msaa: None,
+                msaa_failed: false,
+                atlas_program,
+                atlas_vao,
+                atlas_vbo,
+                atlas_ebo,
+                atlas_fbo,
+                atlas_tex,
+                last_atlas_hash: 0,
             })
         }
     }
@@ -1059,29 +1721,135 @@ impl CyberMesh3DRenderer {
         if self.current_model == geom.model {
             return;
         }
-        let vertices = build_deck_mesh(geom);
+        let (desk_count, vertices) = build_deck_mesh_with_desk(geom);
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             upload_verts(gl, &vertices);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }
+        self.desk_vertex_count = desk_count;
         self.vertex_count = vertices.len() as i32;
         self.current_model = geom.model;
     }
 
-    pub fn paint(&mut self, gl: &glow::Context, geom: &DeckGeometry, u: &DeckMeshUniforms) {
-        self.ensure_model(gl, geom);
+    fn bake_legend_atlas_if_needed(
+        &mut self,
+        gl: &glow::Context,
+        font_tex: Option<glow::Texture>,
+        legend_mesh: Option<&LegendAtlasMesh>,
+    ) {
+        let (Some(ftex), Some(lmesh)) = (font_tex, legend_mesh) else {
+            return;
+        };
+        if lmesh.hash == self.last_atlas_hash {
+            return;
+        }
+        self.last_atlas_hash = lmesh.hash;
+
         unsafe {
-            gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LESS);
-            gl.depth_mask(true);
-            gl.clear_depth_f32(1.0);
-            gl.clear(glow::DEPTH_BUFFER_BIT);
-            gl.enable(glow::CULL_FACE);
-            gl.cull_face(glow::BACK);
-            gl.disable(glow::BLEND);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.atlas_fbo));
+            gl.viewport(0, 0, 1024, 1024);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+
+            if !lmesh.verts.is_empty() && !lmesh.indices.is_empty() {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE);
+                gl.use_program(Some(self.atlas_program));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(ftex));
+                if let Some(loc) = &self.u_atlas_font {
+                    gl.uniform_1_i32(Some(loc), 0);
+                }
+
+                gl.bind_vertex_array(Some(self.atlas_vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.atlas_vbo));
+                let vbytes = core::slice::from_raw_parts(
+                    lmesh.verts.as_ptr() as *const u8,
+                    lmesh.verts.len() * core::mem::size_of::<LegendAtlasVertex>(),
+                );
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vbytes, glow::DYNAMIC_DRAW);
+
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.atlas_ebo));
+                let ibytes = core::slice::from_raw_parts(
+                    lmesh.indices.as_ptr() as *const u8,
+                    lmesh.indices.len() * core::mem::size_of::<u32>(),
+                );
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, ibytes, glow::DYNAMIC_DRAW);
+
+                gl.draw_elements(glow::TRIANGLES, lmesh.indices.len() as i32, glow::UNSIGNED_INT, 0);
+                gl.bind_vertex_array(None);
+                gl.use_program(None);
+            }
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+
+    pub fn paint(
+        &mut self,
+        gl: &glow::Context,
+        viewport_px: [i32; 4],
+        font_tex: Option<glow::Texture>,
+        legend_mesh: Option<&LegendAtlasMesh>,
+        geom: &DeckGeometry,
+        u: &DeckMeshUniforms,
+    ) {
+        self.ensure_model(gl, geom);
+        self.bake_legend_atlas_if_needed(gl, font_tex, legend_mesh);
+
+        let [vp_left, vp_bottom, vp_w, vp_h] = viewport_px;
+        let w = vp_w.max(1);
+        let h = vp_h.max(1);
+
+        // Lazily allocate/resize offscreen 4x MSAA HDR FBO (works on both native OpenGL 3.3 & WebGL2!)
+        if !self.msaa_failed {
+            let need_rebuild = match &self.msaa {
+                Some(t) => t.width != w || t.height != h,
+                None => true,
+            };
+            if need_rebuild {
+                unsafe {
+                    if let Some(old) = self.msaa.take() {
+                        old.destroy(gl);
+                    }
+                    self.msaa = MsaaTarget::create(gl, w, h);
+                    if self.msaa.is_none() {
+                        self.msaa_failed = true;
+                    }
+                }
+            }
+        }
+
+        let use_msaa = self.msaa.is_some();
+
+        unsafe {
+            if let Some(ref target) = self.msaa {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.msaa_fbo));
+                gl.viewport(0, 0, w, h);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear_depth_f32(1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            } else {
+                gl.viewport(vp_left, vp_bottom, vp_w, vp_h);
+                gl.clear_depth_f32(1.0);
+                gl.clear(glow::DEPTH_BUFFER_BIT);
+            }
 
             gl.use_program(Some(self.program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+            if let Some(loc) = &self.u_legend_atlas {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
             if let Some(loc) = &self.u_mvp {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, &u.mvp);
             }
@@ -1099,6 +1867,9 @@ impl CyberMesh3DRenderer {
             }
             if let Some(loc) = &self.u_is_light {
                 gl.uniform_1_f32(Some(loc), u.is_light);
+            }
+            if let Some(loc) = &self.u_direct_tonemap {
+                gl.uniform_1_f32(Some(loc), if use_msaa { 0.0 } else { 1.0 });
             }
             if let Some(loc) = &self.u_chassis_col {
                 gl.uniform_3_f32_slice(Some(loc), &u.chassis_col);
@@ -1124,32 +1895,137 @@ impl CyberMesh3DRenderer {
             if let Some(loc) = &self.u_key_depth {
                 gl.uniform_1_f32_slice(Some(loc), &u.key_depth);
             }
-            if let Some(loc) = &self.u_key_glow {
-                gl.uniform_1_f32_slice(Some(loc), &u.key_glow);
-            }
             if let Some(loc) = &self.u_key_tint {
-                let flat: &[f32] =
-                    core::slice::from_raw_parts(u.key_tint.as_ptr() as *const f32, 64 * 4);
+                let flat = core::slice::from_raw_parts(u.key_tint.as_ptr() as *const f32, 64 * 4);
                 gl.uniform_4_f32_slice(Some(loc), flat);
+            }
+            if let Some(loc) = &self.u_key_leg_pri {
+                let flat = core::slice::from_raw_parts(u.key_leg_pri.as_ptr() as *const f32, 64 * 4);
+                gl.uniform_4_f32_slice(Some(loc), flat);
+            }
+            if let Some(loc) = &self.u_key_leg_sub {
+                let flat = core::slice::from_raw_parts(u.key_leg_sub.as_ptr() as *const f32, 64 * 4);
+                gl.uniform_4_f32_slice(Some(loc), flat);
+            }
+            if let Some(loc) = &self.u_shadow_boxes {
+                let flat = core::slice::from_raw_parts(u.shadow_boxes.as_ptr() as *const f32, 6 * 4);
+                gl.uniform_4_f32_slice(Some(loc), flat);
+            }
+            if let Some(loc) = &self.u_shadow_rots {
+                let flat = core::slice::from_raw_parts(u.shadow_rots.as_ptr() as *const f32, 6 * 4);
+                gl.uniform_4_f32_slice(Some(loc), flat);
+            }
+            if let Some(loc) = &self.u_cable_shadow {
+                gl.uniform_4_f32_slice(Some(loc), &u.cable_shadow);
             }
 
             gl.bind_vertex_array(Some(self.vao));
-            gl.draw_arrays(glow::TRIANGLES, 0, self.vertex_count);
+
+            // Pass 1: Translucent 3D Desk Shadow-Catcher Plane (writes analytical soft shadows, no depth write)
+            if self.desk_vertex_count > 0 {
+                gl.enable(glow::DEPTH_TEST);
+                gl.depth_func(glow::LESS);
+                gl.depth_mask(false);
+                gl.disable(glow::CULL_FACE);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.draw_arrays(glow::TRIANGLES, 0, self.desk_vertex_count);
+            }
+
+            // Pass 2: Opaque Sculpted 3D Hardware Chassis + Keycaps + UV Legends
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.depth_mask(true);
+            gl.enable(glow::CULL_FACE);
+            gl.cull_face(glow::BACK);
+            gl.disable(glow::BLEND);
+            gl.draw_arrays(
+                glow::TRIANGLES,
+                self.desk_vertex_count,
+                self.vertex_count - self.desk_vertex_count,
+            );
+
             gl.bind_vertex_array(None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.use_program(None);
 
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::CULL_FACE);
-            gl.enable(glow::BLEND);
+            // Pass 3: Resolve 4x MSAA HDR FBO -> ACES + sRGB + IGN Dither composite onto main framebuffer
+            if let Some(ref target) = self.msaa {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(target.msaa_fbo));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target.resolve_fbo));
+                gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.viewport(vp_left, vp_bottom, vp_w, vp_h);
+                gl.enable(glow::SCISSOR_TEST);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::CULL_FACE);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+
+                gl.use_program(Some(self.resolve_program));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(target.resolve_tex));
+                if let Some(loc) = &self.u_resolve_tex {
+                    gl.uniform_1_i32(Some(loc), 0);
+                }
+                gl.bind_vertex_array(Some(self.resolve_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.bind_vertex_array(None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.use_program(None);
+            } else {
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::CULL_FACE);
+                gl.enable(glow::BLEND);
+            }
         }
     }
 
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
+            if let Some(ref target) = self.msaa {
+                target.destroy(gl);
+            }
+            gl.delete_framebuffer(self.atlas_fbo);
+            gl.delete_texture(self.atlas_tex);
+            gl.delete_buffer(self.atlas_ebo);
+            gl.delete_buffer(self.atlas_vbo);
+            gl.delete_vertex_array(self.atlas_vao);
+            gl.delete_program(self.atlas_program);
+            gl.delete_vertex_array(self.resolve_vao);
+            gl.delete_program(self.resolve_program);
             gl.delete_program(self.program);
             gl.delete_buffer(self.vbo);
             gl.delete_vertex_array(self.vao);
         }
+    }
+}
+
+unsafe fn link_program(
+    gl: &glow::Context,
+    vert_src: &str,
+    frag_src: &str,
+) -> Result<glow::Program, String> {
+    unsafe {
+        let program = gl.create_program().map_err(|e| format!("create_program: {e}"))?;
+        let vs = compile_mesh_shader(gl, glow::VERTEX_SHADER, vert_src)?;
+        let fs = compile_mesh_shader(gl, glow::FRAGMENT_SHADER, frag_src)?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            let log = gl.get_program_info_log(program);
+            gl.delete_shader(vs);
+            gl.delete_shader(fs);
+            gl.delete_program(program);
+            return Err(format!("shader link error: {log}"));
+        }
+        gl.detach_shader(program, vs);
+        gl.detach_shader(program, fs);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        Ok(program)
     }
 }
 
@@ -1187,12 +2063,22 @@ pub fn paint_cyber_mesh_3d(
     renderer: &Arc<Mutex<Option<CyberMesh3DRenderer>>>,
     geom: Arc<DeckGeometry>,
     uniforms: DeckMeshUniforms,
+    legend_mesh: Option<Arc<LegendAtlasMesh>>,
 ) {
     let renderer_ref = Arc::clone(renderer);
-    let callback = egui_glow::CallbackFn::new(move |_info, painter| {
+    let callback = egui_glow::CallbackFn::new(move |info, painter| {
         if let Ok(mut guard) = renderer_ref.lock() {
             if let Some(ref mut mesh) = *guard {
-                mesh.paint(painter.gl(), &geom, &uniforms);
+                let font_tex = painter.texture(egui::TextureId::default());
+                let vp = info.viewport_in_pixels();
+                mesh.paint(
+                    painter.gl(),
+                    [vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px],
+                    font_tex,
+                    legend_mesh.as_deref(),
+                    &geom,
+                    &uniforms,
+                );
             }
         }
     });
@@ -1203,13 +2089,28 @@ pub fn paint_cyber_mesh_3d(
 }
 
 // -----------------------------------------------------------------------------
-// Procedural 3D Hardware Geometry Generators for ALL 8 Unlockable Decks!
+// Procedural Sculpted 3D Hardware Geometry Generators (Rounded Squircle Caps,
+// Unified Chamfered Split Polygons, Revolved Cylinders, Bishop-Frame Bezier Cables,
+// Baked Inter-Key Cavity AO & Studio Desk Shadow-Catcher!)
 // -----------------------------------------------------------------------------
 
-fn build_deck_mesh(geom: &DeckGeometry) -> Vec<MeshVertex> {
-    let mut verts = Vec::with_capacity(30_000);
+fn build_deck_mesh_with_desk(geom: &DeckGeometry) -> (i32, Vec<MeshVertex>) {
+    let mut verts = Vec::with_capacity(65_000);
 
-    // 1. Custom Physical Enclosure per Deck Model
+    // Pass 1 vertices: World-space studio desk shadow-catcher plane right beneath rubber feet
+    let desk_y = match geom.model {
+        DeckModelId::Slab60 => -0.58,
+        DeckModelId::Ortho48 | DeckModelId::AliceErgo => -0.52,
+        DeckModelId::Sofle58 => -0.38,
+        DeckModelId::Corne42 => -0.34,
+        DeckModelId::TotemSplit38 => -0.28,
+        DeckModelId::Sweep34 => -0.18,
+        DeckModelId::Dactyl2077 => -0.14,
+    };
+    push_studio_desk_plane(&mut verts, desk_y);
+    let desk_count = verts.len() as i32;
+
+    // Pass 2 vertices: Unified CNC-chamfered hardware enclosure + revolved details + Bezier cable
     match geom.model {
         DeckModelId::Slab60 => build_slab60_chassis(&mut verts),
         DeckModelId::TotemSplit38 => build_totem_split_chassis(&mut verts),
@@ -1221,14 +2122,64 @@ fn build_deck_mesh(geom: &DeckGeometry) -> Vec<MeshVertex> {
         DeckModelId::Dactyl2077 => build_dactyl_chassis(&mut verts),
     }
 
-    // 2. Sculpted Articulated 3D Mechanical Keycaps transformed into each deck's 3D pose!
-    for opt in &geom.keys {
-        if let Some(pose) = opt {
-            push_keycap_with_pose(&mut verts, pose);
+    // Bake realistic keycap-to-plate contact AO onto top chassis faces right under every keycap!
+    let poses: Vec<KeyTransform3D> = geom.keys.iter().flatten().copied().collect();
+    for v in &mut verts[desk_count as usize..] {
+        if (v.meta[0] - (-1.0)).abs() < 0.1 || (v.meta[0] - (-2.0)).abs() < 0.1 {
+            if v.normal[1] > 0.55 {
+                let mut ao = v.uv_ao[2];
+                for p in &poses {
+                    let dx = v.pos[0] - p.center[0];
+                    let dz = v.pos[2] - p.center[2];
+                    let d2 = dx * dx + dz * dz;
+                    if d2 < 1.35 {
+                        let c = p.rot_xyz[1].cos();
+                        let s = p.rot_xyz[1].sin();
+                        let lx = (dx * c - dz * s).abs() - p.width * 0.5;
+                        let lz = (dx * s + dz * c).abs() - p.depth * 0.5;
+                        let sd = lx.max(0.0).hypot(lz.max(0.0)) + lx.max(lz).min(0.0);
+                        let k_ao = smoothstep_f32(-0.08, 0.34, sd);
+                        ao = ao.min(0.32 + 0.68 * k_ao);
+                    }
+                }
+                v.uv_ao[2] = ao;
+            }
         }
     }
 
-    verts
+    // Pass 2b: Sculpted rounded-squircle keycaps with 7×7 smooth concave dishes,
+    // real 3D homing bars on F/J, and baked inter-key crevice AO!
+    for opt in &geom.keys {
+        if let Some(pose) = opt {
+            let has_bump = geom.home_bump_keys.contains(&pose.key_index);
+            push_keycap_with_pose(&mut verts, pose, &poses, has_bump);
+        }
+    }
+
+    (desk_count, verts)
+}
+
+#[cfg(test)]
+fn build_deck_mesh(geom: &DeckGeometry) -> Vec<MeshVertex> {
+    build_deck_mesh_with_desk(geom).1
+}
+
+fn push_studio_desk_plane(verts: &mut Vec<MeshVertex>, y: f32) {
+    let hw = 18.0f32;
+    let hd = 12.0f32;
+    let n = [0.0, 1.0, 0.0];
+    let meta = [-7.0, 0.0, 0.72];
+    let uv = [0.0, 0.0, 1.0];
+    let p0 = [-hw, y, -hd];
+    let p1 = [-hw, y, hd];
+    let p2 = [hw, y, hd];
+    let p3 = [hw, y, -hd];
+    verts.push(MeshVertex { pos: p0, normal: n, meta, uv_ao: uv });
+    verts.push(MeshVertex { pos: p1, normal: n, meta, uv_ao: uv });
+    verts.push(MeshVertex { pos: p2, normal: n, meta, uv_ao: uv });
+    verts.push(MeshVertex { pos: p0, normal: n, meta, uv_ao: uv });
+    verts.push(MeshVertex { pos: p2, normal: n, meta, uv_ao: uv });
+    verts.push(MeshVertex { pos: p3, normal: n, meta, uv_ao: uv });
 }
 
 fn build_slab60_chassis(verts: &mut Vec<MeshVertex>) {
@@ -1246,13 +2197,30 @@ fn build_slab60_chassis(verts: &mut Vec<MeshVertex>) {
     push_box(verts, 7.95, 8.02, -0.28, -0.18, -2.20, 2.20, [-3.0, 1.0, 0.1]);
 }
 
-/// Low-Profile Split Column-Staggered Ergonomic Hardware Enclosure (directly inspired by user's photo!):
-/// Two angled stealth matte-black halves, splayed pinky wings, curved thumb wings,
-/// dual crimson corner status LEDs, brushed silver TRRS jacks, arched braided interconnect cable,
-/// and left-flank USB-C connector!
+/// Unified organic GEIGEIGEIST Totem Split 38 CNC Enclosure:
+/// Single continuous corner-filleted & 45-deg chamfered silhouette per split half (zero intersecting boxes!),
+/// circular countersunk brass screws, recessed jeweled LED pip, 16-sided stepped brushed-aluminum TRRS plugs,
+/// left-flank USB-C housing, and smooth 32-segment Bishop-frame braided cubic Bezier interconnect cable!
 fn build_totem_split_chassis(verts: &mut Vec<MeshVertex>) {
     let half_gap_x = 4.35f32;
     let splay = 0.19f32;
+
+    // Clean CCW organic Totem left-half contour (in local half coords) wrapping main cols + pinky wing + thumb fan
+    let left_outline: [[f32; 2]; 13] = [
+        [-2.94, -0.92], // top-left Q
+        [-1.68, -1.52], // top-left W
+        [-0.64, -1.88], // top-left E (tallest column)
+        [0.66, -1.88],  // top-right E
+        [2.76, -1.46],  // top-right T / TRRS corner
+        [2.84, 1.56],   // inner right straight wall
+        [3.48, 2.74],   // outer corner of inner thumb
+        [2.68, 3.66],   // bottom apex of inner thumb
+        [0.10, 3.00],   // bottom of outer thumb
+        [-0.36, 1.98],  // inner thumb tuck below C/X
+        [-2.62, 2.34],  // bottom below Z
+        [-3.84, 2.16],  // outer bottom of splayed pinky wing
+        [-3.88, 0.82],  // outer top of splayed pinky wing
+    ];
 
     for side in [-1.0f32, 1.0f32] {
         let yaw = -side * splay;
@@ -1262,104 +2230,102 @@ fn build_totem_split_chassis(verts: &mut Vec<MeshVertex>) {
             [side * half_gap_x + (lx * c - lz * s), ly, (lx * s + lz * c) - 0.20]
         };
 
-        // Main low-profile textured charcoal stepped split case (matches user's Totem photo!)
-        push_transformed_box(
+        let outline: Vec<[f32; 2]> = if side < 0.0 {
+            left_outline.to_vec()
+        } else {
+            left_outline.iter().rev().map(|&[x, z]| [-x, z]).collect()
+        };
+        let rounded = fillet_polygon_2d(&outline, 0.24, 3);
+        push_extruded_beveled_polygon(
             verts,
-            -2.88, 2.75, -0.26, 0.02, -1.85, 2.02,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.44],
+            &rounded,
+            -0.26,
+            0.02,
+            0.065,
+            0.055,
+            to_world(0.0, 0.0, 0.0),
+            yaw,
+            [-1.0, 0.0, 0.46],
+            [-1.0, 1.0, 0.26],
         );
-        // Sculpted curved thumb-cluster extension plate (seats all 3 curved thumb keys cleanly)
-        let thumb_x0 = if side < 0.0 { 0.02 } else { -3.38 };
-        let thumb_x1 = if side < 0.0 { 3.38 } else { -0.02 };
-        push_transformed_box(
-            verts,
-            thumb_x0, thumb_x1, -0.26, 0.02, 1.70, 3.48,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.44],
-        );
-        // Outer splayed pinky wing housing tucked beside A/Z
-        let wing_x = side * 3.16;
-        push_transformed_box(
-            verts,
-            -0.62, 0.62, -0.26, 0.02, -0.62, 0.62,
-            to_world(wing_x, 0.0, 1.48), [0.0, yaw - side * 0.18, 0.0],
-            [-1.0, 0.0, 0.44],
-        );
-        // Warm copper/brass top Phillips screws (visible on top rim of user's real Totem!)
+
+        // Countersunk circular brushed-brass top case screws (12-sided revolved cylinders)
         for sx in [-1.05f32, 2.02] {
             let screw_x = if side < 0.0 { sx } else { -sx };
-            push_transformed_box(
-                verts,
-                -0.13, 0.13, 0.01, 0.07, -0.13, 0.13,
-                to_world(screw_x, 0.0, -1.62), [0.0, yaw, 0.0],
-                [-5.0, 0.0, 0.22],
-            );
+            let s_bot = to_world(screw_x, 0.015, -1.52);
+            let s_top = to_world(screw_x, 0.048, -1.52);
+            push_cylinder_revolved(verts, s_bot, s_top, 0.11, 0.095, 12, [-5.0, 0.0, 0.24]);
         }
-        // Iconic glowing crimson hardware LED pip in outer top corner
-        push_transformed_box(
-            verts,
-            -0.13, 0.13, 0.01, 0.06, -0.13, 0.13,
-            to_world(side * 2.48, 0.0, -1.42), [0.0, yaw, 0.0],
-            [-3.0, 2.0, 0.1],
-        );
-        // Subtle front accent strip
-        push_transformed_box(
-            verts,
-            -2.55, 2.55, -0.18, -0.11, 2.01, 2.06,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-3.0, 0.0, 0.1],
-        );
-        // Brushed silver TRRS jack plug protruding from top inner edge
+
+        // Recessed circular dark bezel + small jeweled corner status LED lens
+        let led_pos = to_world(side * 2.26, 0.015, -1.24);
+        let led_bezel_top = to_world(side * 2.26, 0.038, -1.24);
+        let led_dome_top = to_world(side * 2.26, 0.052, -1.24);
+        push_cylinder_revolved(verts, led_pos, led_bezel_top, 0.115, 0.105, 14, [-2.0, 0.0, 0.45]);
+        push_cylinder_revolved(verts, led_bezel_top, led_dome_top, 0.078, 0.055, 14, [-3.0, 2.0, 0.14]);
+
+        // Stepped 16-sided revolved brushed-aluminum TRRS plug + brass collar + rubber boot
         let jack_x = -side * 1.92;
-        push_transformed_box(
-            verts,
-            -0.13, 0.13, -0.18, -0.02, -0.78, 0.0,
-            to_world(jack_x, 0.0, -1.85), [0.0, yaw, 0.0],
-            [-4.0, 0.0, 0.18],
-        );
+        let j0 = to_world(jack_x, -0.12, -1.48);
+        let j1 = to_world(jack_x, -0.12, -1.62);
+        let j2 = to_world(jack_x, -0.12, -2.14);
+        let j3 = to_world(jack_x, -0.12, -2.42);
+        push_cylinder_revolved(verts, j0, j1, 0.135, 0.135, 16, [-5.0, 0.0, 0.22]); // subtle brass ring
+        push_cylinder_revolved(verts, j1, j2, 0.145, 0.138, 16, [-4.0, 0.0, 0.18]); // machined silver barrel
+        push_cylinder_revolved(verts, j2, j3, 0.112, 0.088, 14, [-2.0, 1.0, 0.68]); // tapered strain boot
     }
 
-    // Left-flank USB-C plug housing
-    let left_usb_pos = {
+    // Sleek chamfered left-flank USB-C connector housing
+    let left_usb_a = {
         let c = (-splay).cos();
         let s = (-splay).sin();
-        [-half_gap_x + (-2.88 * c - (-1.05) * s), -0.12, (-2.88 * s + (-1.05) * c) - 0.20]
+        [-half_gap_x + (-2.88 * c - (-0.50) * s), -0.12, (-2.88 * s + (-0.50) * c) - 0.20]
     };
-    push_transformed_box(
-        verts,
-        -0.95, 0.0, -0.13, 0.13, -0.19, 0.19,
-        left_usb_pos, [0.0, splay, 0.0],
-        [-2.0, 1.0, 0.55],
-    );
+    let left_usb_b = {
+        let c = (-splay).cos();
+        let s = (-splay).sin();
+        [-half_gap_x + (-3.65 * c - (-0.50) * s), -0.12, (-3.65 * s + (-0.50) * c) - 0.20]
+    };
+    push_cylinder_revolved(verts, left_usb_a, left_usb_b, 0.14, 0.11, 14, [-2.0, 1.0, 0.58]);
 
-    // 3D Curved Braided TRRS Interconnect Cable arching naturally between split halves
-    let p_start = {
+    // Smooth 32-segment Bishop-frame cubic Bezier braided TRRS interconnect cable
+    // whose exit tangents match the rotated left/right plugs exactly (zero kink!).
+    let p0 = {
         let c = (-splay).cos();
         let s = (-splay).sin();
-        [-half_gap_x + (1.92 * c - (-2.62) * s), -0.10, (1.92 * s + (-2.62) * c) - 0.20]
+        [-half_gap_x + (1.92 * c - (-2.38) * s), -0.12, (1.92 * s + (-2.38) * c) - 0.20]
     };
-    let p_end = {
+    let t0 = {
+        let c = (-splay).cos();
+        let s = (-splay).sin();
+        [s * 2.15, 0.06, -c * 2.15]
+    };
+    let p3 = {
         let c = splay.cos();
         let s = splay.sin();
-        [half_gap_x + (-1.92 * c - (-2.62) * s), -0.10, (-1.92 * s + (-2.62) * c) - 0.20]
+        [half_gap_x + (-1.92 * c - (-2.38) * s), -0.12, (-1.92 * s + (-2.38) * c) - 0.20]
     };
-    let segs = 14usize;
-    let mut prev = p_start;
-    for i in 1..=segs {
-        let t = (i as f32) / (segs as f32);
-        let x = p_start[0] + (p_end[0] - p_start[0]) * t;
-        let z = p_start[2] - (t * std::f32::consts::PI).sin() * 1.45;
-        let y = -0.10 + (t * std::f32::consts::PI).sin() * 0.08;
-        let cur = [x, y, z];
-        push_cable_segment(verts, prev, cur, 0.075, [-2.0, 1.0, 0.72]);
-        prev = cur;
-    }
+    let t3 = {
+        let c = splay.cos();
+        let s = splay.sin();
+        [s * 2.15, 0.06, -c * 2.15]
+    };
+    let p1 = [p0[0] + t0[0], p0[1] + t0[1], p0[2] + t0[2]];
+    let p2 = [p3[0] + t3[0], p3[1] + t3[1], p3[2] + t3[2]];
+    push_bezier_cable(verts, p0, p1, p2, p3, 0.072, 32, 12, [-2.0, 1.0, 0.62]);
 }
 
 fn build_corne42_chassis(verts: &mut Vec<MeshVertex>) {
     let gap = 4.65f32;
     let splay = 0.12f32;
+    let left_outline: [[f32; 2]; 6] = [
+        [-3.45, -1.78],
+        [3.95, -1.78],
+        [3.95, 3.30],
+        [0.45, 3.30],
+        [0.45, 2.02],
+        [-3.45, 2.02],
+    ];
     for side in [-1.0f32, 1.0f32] {
         let yaw = -side * splay;
         let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
@@ -1367,48 +2333,45 @@ fn build_corne42_chassis(verts: &mut Vec<MeshVertex>) {
             let s = (side * splay).sin();
             [side * gap + (lx * c - lz * s), ly, (lx * s + lz * c) - 0.15]
         };
-        // Main 6-col Corne plate + inner OLED microcontroller deck
-        let (x0, x1) = if side < 0.0 { (-3.45, 3.95) } else { (-3.95, 3.45) };
-        push_transformed_box(
-            verts, x0, x1, -0.32, 0.02, -1.78, 2.02,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.34],
+        let outline: Vec<[f32; 2]> = if side < 0.0 {
+            left_outline.to_vec()
+        } else {
+            left_outline.iter().rev().map(|&[x, z]| [-x, z]).collect()
+        };
+        let rounded = fillet_polygon_2d(&outline, 0.22, 3);
+        push_extruded_beveled_polygon(
+            verts, &rounded, -0.32, 0.02, 0.065, 0.055,
+            to_world(0.0, 0.0, 0.0), yaw, [-1.0, 0.0, 0.34], [-1.0, 1.0, 0.20],
         );
-        // Thumb deck wing
-        let tx0 = if side < 0.0 { 0.45 } else { -3.95 };
-        let tx1 = if side < 0.0 { 3.95 } else { -0.45 };
-        push_transformed_box(
-            verts, tx0, tx1, -0.32, 0.02, 1.65, 3.30,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.34],
-        );
-        // Glossy tinted OLED screen glass on inner edge of each Corne half!
+        // Glossy tinted OLED screen glass on inner edge of each Corne half
         let oled_x = -side * 3.42;
         push_transformed_box(
             verts, -0.42, 0.42, 0.02, 0.16, -1.25, 0.55,
             to_world(oled_x, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-6.0, 0.0, 0.08],
-        );
-        // Underglow diffuser strip
-        push_transformed_box(
-            verts, -3.2, 3.2, -0.26, -0.18, 2.01, 2.08,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-3.0, 0.0, 0.1],
+            [-6.0, 0.0, 0.06],
         );
     }
-    // Braided TRRS bridge
-    let mut prev = [-1.40, -0.12, -1.85];
-    for i in 1..=12 {
-        let t = (i as f32) / 12.0;
-        let cur = [-1.40 + 2.80 * t, -0.12, -1.85 - (t * std::f32::consts::PI).sin() * 1.15];
-        push_cable_segment(verts, prev, cur, 0.072, [-2.0, 1.0, 0.72]);
-        prev = cur;
-    }
+    push_bezier_cable(
+        verts,
+        [-1.40, -0.12, -1.85],
+        [-1.25, -0.06, -3.25],
+        [1.25, -0.06, -3.25],
+        [1.40, -0.12, -1.85],
+        0.070, 28, 12, [-2.0, 1.0, 0.62],
+    );
 }
 
 fn build_sweep34_chassis(verts: &mut Vec<MeshVertex>) {
     let gap = 3.95f32;
     let splay = 0.24f32;
+    let left_outline: [[f32; 2]; 6] = [
+        [-2.58, -1.70],
+        [2.58, -1.70],
+        [3.05, 3.05],
+        [0.75, 3.05],
+        [0.75, 2.15],
+        [-2.58, 2.15],
+    ];
     for side in [-1.0f32, 1.0f32] {
         let yaw = -side * splay;
         let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
@@ -1416,31 +2379,33 @@ fn build_sweep34_chassis(verts: &mut Vec<MeshVertex>) {
             let s = (side * splay).sin();
             [side * gap + (lx * c - lz * s), ly, (lx * s + lz * c) - 0.15]
         };
-        // Ultra-thin 3mm frameless Sweep PCB plate
-        push_transformed_box(
-            verts, -2.58, 2.58, -0.16, 0.02, -1.70, 2.15,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.36],
+        let outline: Vec<[f32; 2]> = if side < 0.0 {
+            left_outline.to_vec()
+        } else {
+            left_outline.iter().rev().map(|&[x, z]| [-x, z]).collect()
+        };
+        let rounded = fillet_polygon_2d(&outline, 0.24, 3);
+        push_extruded_beveled_polygon(
+            verts, &rounded, -0.16, 0.02, 0.045, 0.04,
+            to_world(0.0, 0.0, 0.0), yaw, [-1.0, 0.0, 0.38], [-1.0, 1.0, 0.22],
         );
-        let tx0 = if side < 0.0 { 0.75 } else { -3.05 };
-        let tx1 = if side < 0.0 { 3.05 } else { -0.75 };
-        push_transformed_box(
-            verts, tx0, tx1, -0.16, 0.02, 1.75, 3.05,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.36],
-        );
-        // Tiny amber wireless status LED
-        push_transformed_box(
-            verts, -0.10, 0.10, 0.01, 0.05, -0.10, 0.10,
-            to_world(-side * 2.1, 0.0, -1.35), [0.0, yaw, 0.0],
-            [-3.0, 1.0, 0.1],
-        );
+        let l0 = to_world(-side * 2.1, 0.015, -1.35);
+        let l1 = to_world(-side * 2.1, 0.048, -1.35);
+        push_cylinder_revolved(verts, l0, l1, 0.08, 0.06, 12, [-3.0, 1.0, 0.14]);
     }
 }
 
 fn build_sofle58_chassis(verts: &mut Vec<MeshVertex>) {
     let gap = 4.75f32;
     let splay = 0.11f32;
+    let left_outline: [[f32; 2]; 6] = [
+        [-3.35, -2.35],
+        [3.98, -2.35],
+        [4.05, 3.65],
+        [-0.25, 3.65],
+        [-0.25, 2.42],
+        [-3.35, 2.42],
+    ];
     for side in [-1.0f32, 1.0f32] {
         let yaw = -side * splay;
         let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
@@ -1448,102 +2413,88 @@ fn build_sofle58_chassis(verts: &mut Vec<MeshVertex>) {
             let s = (side * splay).sin();
             [side * gap + (lx * c - lz * s), ly, (lx * s + lz * c) - 0.10]
         };
-        let (x0, x1) = if side < 0.0 { (-3.35, 3.98) } else { (-3.98, 3.35) };
-        push_transformed_box(
-            verts, x0, x1, -0.36, 0.02, -2.35, 2.42,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.32],
+        let outline: Vec<[f32; 2]> = if side < 0.0 {
+            left_outline.to_vec()
+        } else {
+            left_outline.iter().rev().map(|&[x, z]| [-x, z]).collect()
+        };
+        let rounded = fillet_polygon_2d(&outline, 0.22, 3);
+        push_extruded_beveled_polygon(
+            verts, &rounded, -0.36, 0.02, 0.065, 0.055,
+            to_world(0.0, 0.0, 0.0), yaw, [-1.0, 0.0, 0.32], [-1.0, 1.0, 0.20],
         );
-        let tx0 = if side < 0.0 { -0.25 } else { -4.05 };
-        let tx1 = if side < 0.0 { 4.05 } else { 0.25 };
-        push_transformed_box(
-            verts, tx0, tx1, -0.36, 0.02, 2.10, 3.65,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.32],
-        );
-        // OLED cover glass on inner upper corner
         let oled_x = -side * 3.45;
         push_transformed_box(
             verts, -0.40, 0.40, 0.02, 0.18, -1.95, -0.15,
             to_world(oled_x, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-6.0, 0.0, 0.08],
+            [-6.0, 0.0, 0.06],
         );
-        // REAL 3D Machined Brushed-Silver Cylindrical Rotary Encoder Knob!
+        // Smooth 24-sided CNC machined rotary encoder knob with chamfered crown
         let knob_base = to_world(-side * 3.48, 0.02, 1.25);
-        let knob_top = [knob_base[0], knob_base[1] + 0.56, knob_base[2]];
-        push_cable_segment(verts, knob_base, knob_top, 0.34, [-4.0, 0.0, 0.16]);
-        push_transformed_box(
-            verts, -0.26, 0.26, 0.54, 0.60, -0.26, 0.26,
-            knob_base, [0.0, yaw, 0.0],
-            [-4.0, 0.0, 0.16],
-        );
-        push_transformed_box(
-            verts, -3.1, 3.1, -0.26, -0.18, 2.41, 2.48,
-            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
-            [-3.0, 0.0, 0.1],
-        );
+        let knob_mid = [knob_base[0], knob_base[1] + 0.50, knob_base[2]];
+        let knob_top = [knob_base[0], knob_base[1] + 0.58, knob_base[2]];
+        push_cylinder_revolved(verts, knob_base, knob_mid, 0.36, 0.35, 24, [-4.0, 0.0, 0.18]);
+        push_cylinder_revolved(verts, knob_mid, knob_top, 0.35, 0.29, 24, [-4.0, 0.0, 0.14]);
     }
-    let mut prev = [-1.40, -0.14, -2.35];
-    for i in 1..=12 {
-        let t = (i as f32) / 12.0;
-        let cur = [-1.40 + 2.80 * t, -0.14, -2.35 - (t * std::f32::consts::PI).sin() * 1.1];
-        push_cable_segment(verts, prev, cur, 0.075, [-2.0, 1.0, 0.72]);
-        prev = cur;
-    }
+    push_bezier_cable(
+        verts,
+        [-1.40, -0.14, -2.35],
+        [-1.25, -0.08, -3.70],
+        [1.25, -0.08, -3.70],
+        [1.40, -0.14, -2.35],
+        0.072, 28, 12, [-2.0, 1.0, 0.62],
+    );
 }
 
 fn build_ortho48_chassis(verts: &mut Vec<MeshVertex>) {
-    push_chamfered_prism(
-        verts, -6.58, 6.58, -0.48, -0.02, -2.42, 2.42, 0.14, 0.10,
-        [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16],
+    let rect_poly = fillet_polygon_2d(
+        &[[-6.58, -2.42], [6.58, -2.42], [6.58, 2.42], [-6.58, 2.42]],
+        0.24, 4,
     );
-    push_box(verts, -6.22, 6.22, -0.05, 0.01, -2.10, 2.10, [-2.0, 0.0, 0.85]);
-    // 4 machined silver corner hex standoffs
+    push_extruded_beveled_polygon(
+        verts, &rect_poly, -0.48, -0.02, 0.12, 0.09,
+        [0.0, 0.0, 0.0], 0.0, [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.18],
+    );
+    push_box(verts, -6.22, 6.22, -0.05, 0.01, -2.10, 2.10, [-2.0, 0.0, 0.80]);
     for (sx, sz) in [(-6.34, -2.18), (6.34, -2.18), (-6.34, 2.18), (6.34, 2.18)] {
-        push_box(verts, sx - 0.12, sx + 0.12, -0.02, 0.10, sz - 0.12, sz + 0.12, [-4.0, 0.0, 0.18]);
+        push_cylinder_revolved(verts, [sx, -0.02, sz], [sx, 0.09, sz], 0.13, 0.11, 6, [-4.0, 0.0, 0.18]);
     }
-    push_box(verts, -6.10, 6.10, -0.28, -0.20, 2.41, 2.48, [-3.0, 1.0, 0.1]);
 }
 
 fn build_alice_chassis(verts: &mut Vec<MeshVertex>) {
     let angle = 0.19f32;
+    let wing = fillet_polygon_2d(
+        &[[-4.15, -2.85], [4.15, -2.85], [4.15, 2.85], [-4.15, 2.85]],
+        0.24, 3,
+    );
     for side in [-1.0f32, 1.0f32] {
         let yaw = -side * angle;
-        push_transformed_box(
-            verts,
-            -4.15, 4.15, -0.50, 0.02, -2.85, 2.85,
-            [side * 3.85, 0.0, 0.0], [0.0, yaw, 0.0],
-            [-1.0, 0.0, 0.30],
+        push_extruded_beveled_polygon(
+            verts, &wing, -0.50, 0.02, 0.10, 0.08,
+            [side * 3.85, 0.0, 0.0], yaw, [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.18],
         );
     }
-    // Central angled bridge & glowing LED telemetry spine
-    push_chamfered_prism(
-        verts, -2.8, 2.8, -0.50, 0.02, -2.65, 2.95, 0.12, 0.08,
-        [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.16],
+    let bridge = fillet_polygon_2d(
+        &[[-2.80, -2.65], [2.80, -2.65], [2.80, 2.95], [-2.80, 2.95]],
+        0.20, 3,
     );
-    push_box(verts, -0.10, 0.10, 0.02, 0.08, -2.20, 1.45, [-3.0, 1.0, 0.1]);
-    push_box(verts, -2.6, 2.6, -0.30, -0.22, 2.94, 3.01, [-3.0, 0.0, 0.1]);
+    push_extruded_beveled_polygon(
+        verts, &bridge, -0.50, 0.015, 0.10, 0.08,
+        [0.0, 0.0, 0.0], 0.0, [-1.0, 0.0, 0.30], [-1.0, 1.0, 0.18],
+    );
+    push_box(verts, -0.07, 0.07, 0.02, 0.065, -2.15, 1.40, [-3.0, 1.0, 0.14]);
 }
 
 fn build_dactyl_chassis(verts: &mut Vec<MeshVertex>) {
     let tent_roll = 0.28f32;
     let yaw_splay = 0.18f32;
     for side in [-1.0f32, 1.0f32] {
-        // Sculpted tented dark titanium keywell base shell
         push_transformed_box(
             verts,
             -2.95, 2.95, -0.45, 0.05, -2.35, 2.35,
             [side * 3.85, 0.56, -0.25], [0.0, -side * yaw_splay, -side * tent_roll],
             [-1.0, 0.0, 0.32],
         );
-        // Under-shell glowing neural conduit rail
-        push_transformed_box(
-            verts,
-            -2.65, 2.65, -0.50, -0.42, 2.32, 2.40,
-            [side * 3.85, 0.56, -0.25], [0.0, -side * yaw_splay, -side * tent_roll],
-            [-3.0, 0.0, 0.1],
-        );
-        // Suspended thumb cluster pod housing
         push_transformed_box(
             verts,
             -1.25, 1.25, -0.32, 0.02, -0.75, 0.75,
@@ -1551,86 +2502,632 @@ fn build_dactyl_chassis(verts: &mut Vec<MeshVertex>) {
             [-1.0, 0.0, 0.32],
         );
     }
-    // Braided dark optical bridge cable linking left & right Dactyl shells
-    let mut prev = [-1.45f32, 0.28, -2.15];
-    for i in 1..=10 {
-        let t = (i as f32) / 10.0;
-        let cur = [
-            -1.45 + 2.90 * t,
-            0.28 - (t * std::f32::consts::PI).sin() * 0.12,
-            -2.15 - (t * std::f32::consts::PI).sin() * 0.85,
-        ];
-        push_cable_segment(verts, prev, cur, 0.08, [-2.0, 1.0, 0.65]);
-        prev = cur;
-    }
+    push_bezier_cable(
+        verts,
+        [-1.45, 0.28, -2.15],
+        [-1.15, 0.18, -3.35],
+        [1.15, 0.18, -3.35],
+        [1.45, 0.28, -2.15],
+        0.075, 24, 12, [-2.0, 1.0, 0.62],
+    );
 }
 
-fn push_keycap_with_pose(verts: &mut Vec<MeshVertex>, pose: &KeyTransform3D) {
+/// Sculpted Rounded-Squircle Mechanical Keycap:
+/// - Watertight 24-vertex rounded-rectangle perimeter across 4 smooth-shaded vertical rings
+///   (recessed base skirt -> tapered wall -> curved fillet shoulder -> rounded lip)
+/// - 7×7 smooth analytical concave finger dish (MBK spherical scoop for low-profile, Cherry cylindrical for tall)
+/// - Planar top-down UVs `[0..1] × [0..1]` for distortion-free 3D UV-mapped legends
+/// - CPU-baked inter-key crevice AO + optional 3D physical homing bar on `F` and `J`!
+fn push_keycap_with_pose(
+    verts: &mut Vec<MeshVertex>,
+    pose: &KeyTransform3D,
+    all_poses: &[KeyTransform3D],
+    has_home_bump: bool,
+) {
     let kid = pose.key_index as f32;
     let hw = pose.width * 0.5;
     let hd = pose.depth * 0.5;
 
-    // Diffuser collar seated right below keycap
+    // Subtle recessed smoky switch housing seated under skirt (part = 3.0)
     push_transformed_box(
         verts,
-        -hw + 0.03, hw - 0.03, 0.01, 0.075, -hd + 0.03, hd - 0.03,
+        -hw + 0.055, hw - 0.055, 0.005, 0.055, -hd + 0.055, hd - 0.055,
         pose.center, pose.rot_xyz,
-        [kid, 3.0, 0.25],
+        [kid, 3.0, 0.62],
     );
 
-    let y_bot = 0.065;
-    let y_mid = if pose.low_profile { pose.cap_height * 0.72 } else { pose.cap_height * 0.80 };
+    let y_bot = 0.045;
     let y_top = pose.cap_height;
-    let y_dish = if pose.low_profile { pose.cap_height - 0.014 } else { pose.cap_height - 0.032 };
-    let ins_mid = if pose.low_profile { 0.035 } else { 0.068 };
-    let ins_top = if pose.low_profile { 0.070 } else { 0.118 };
+    let y_mid = if pose.low_profile { y_top * 0.66 } else { y_top * 0.72 };
+    let y_sh = if pose.low_profile { y_top * 0.89 } else { y_top * 0.91 };
+    let ins_mid = if pose.low_profile { 0.032 } else { 0.068 };
+    let ins_sh = if pose.low_profile { 0.052 } else { 0.096 };
+    let ins_top = if pose.low_profile { 0.076 } else { 0.122 };
+    let top_hw = (hw - ins_top).max(0.10);
+    let top_hd = (hd - ins_top).max(0.10);
+    let base_r = (hw.min(hd) * 0.25).clamp(0.065, 0.13);
+    let top_r = (base_r * 0.82).min(top_hw * 0.48).min(top_hd * 0.48);
+    let scoop_depth = if pose.low_profile { 0.026 } else { 0.042 };
 
-    let xf = |p: [f32; 3]| pose.transform_point(p);
+    // Map 7×7 grid coords (sx, sz) in [-1..1] onto a smooth rounded rectangle of half-size (rhw, rhd) & corner r
+    let map_rounded_rect = |sx: f32, sz: f32, rhw: f32, rhd: f32, r: f32| -> (f32, f32) {
+        let m = sx.abs().max(sz.abs());
+        if m < 1e-5 {
+            return (0.0, 0.0);
+        }
+        // Boundary point along ray from origin onto the rounded rectangle
+        let bx = (sx / m) * rhw;
+        let bz = (sz / m) * rhd;
+        let cx = (rhw - r).max(0.0);
+        let cz = (rhd - r).max(0.0);
+        let dx = bx.abs() - cx;
+        let dz = bz.abs() - cz;
+        let (rx, rz) = if dx > 0.0 && dz > 0.0 {
+            let len = (dx * dx + dz * dz).sqrt().max(1e-5);
+            ((cx + (dx / len) * r) * bx.signum(), (cz + (dz / len) * r) * bz.signum())
+        } else {
+            (bx, bz)
+        };
+        (rx * m, rz * m)
+    };
 
-    let b = [
-        xf([-hw, y_bot, -hd]),
-        xf([hw, y_bot, -hd]),
-        xf([hw, y_bot, hd]),
-        xf([-hw, y_bot, hd]),
+    // Ordered 24 CCW boundary indices (ix, iz) around the 7×7 grid (0..=6)
+    let mut ring_coords: [(usize, usize); 24] = [(0, 0); 24];
+    let mut k = 0usize;
+    for ix in 0..6 { ring_coords[k] = (ix, 0); k += 1; }
+    for iz in 0..6 { ring_coords[k] = (6, iz); k += 1; }
+    for ix in (1..=6).rev() { ring_coords[k] = (ix, 6); k += 1; }
+    for iz in (1..=6).rev() { ring_coords[k] = (0, iz); k += 1; }
+
+    // Precompute neighbor proximity AO on the 24 perimeter directions (darkens crevices between adjacent caps!)
+    let mut dir_ao = [0.46f32; 24];
+    for (ri, &(ix, iz)) in ring_coords.iter().enumerate() {
+        let sx = (ix as f32) / 3.0 - 1.0;
+        let sz = (iz as f32) / 3.0 - 1.0;
+        let (px, pz) = map_rounded_rect(sx, sz, hw, hd, base_r);
+        let wp = pose.transform_point([px, y_bot, pz]);
+        let mut min_d = 1.4f32;
+        for other in all_poses {
+            if other.key_index == pose.key_index {
+                continue;
+            }
+            let d = (wp[0] - other.center[0]).hypot(wp[2] - other.center[2])
+                - (other.width.min(other.depth) * 0.5);
+            if d < min_d {
+                min_d = d;
+            }
+        }
+        dir_ao[ri] = 0.24 + 0.34 * smoothstep_f32(0.02, 0.55, min_d);
+    }
+
+    // Build 4 smooth vertical rings (24 vertices each) with continuous outward/upward blended normals
+    let ring_specs: [(f32, f32, f32, f32, f32, f32); 4] = [
+        (hw, hd, base_r, y_bot, 0.08, 0.0),                        // Ring 0: base skirt
+        (hw - ins_mid, hd - ins_mid, base_r * 0.94, y_mid, 0.16, 0.45), // Ring 1: lower shoulder
+        (hw - ins_sh, hd - ins_sh, base_r * 0.88, y_sh, 0.52, 0.85),    // Ring 2: fillet mid
+        (top_hw, top_hd, top_r, y_top, 0.90, 1.0),                      // Ring 3: top dish lip
     ];
-    let m = [
-        xf([-hw + ins_mid, y_mid, -hd + ins_mid]),
-        xf([hw - ins_mid, y_mid, -hd + ins_mid]),
-        xf([hw - ins_mid, y_mid, hd - ins_mid]),
-        xf([-hw + ins_mid, y_mid, hd - ins_mid]),
-    ];
-    let t = [
-        xf([-hw + ins_top, y_top, -hd + ins_top]),
-        xf([hw - ins_top, y_top, -hd + ins_top]),
-        xf([hw - ins_top, y_top, hd - ins_top]),
-        xf([-hw + ins_top, y_top, hd - ins_top]),
-    ];
-    let center = xf([0.0, y_dish, 0.0]);
+
+    let mut rings_pos = [[[0.0f32; 3]; 24]; 4];
+    let mut rings_nrm = [[[0.0f32; 3]; 24]; 4];
+    let mut rings_ao = [[1.0f32; 24]; 4];
+
+    for (r_idx, &(rhw, rhd, rr, ry, up_tilt, ao_blend)) in ring_specs.iter().enumerate() {
+        for (i, &(ix, iz)) in ring_coords.iter().enumerate() {
+            let sx = (ix as f32) / 3.0 - 1.0;
+            let sz = (iz as f32) / 3.0 - 1.0;
+            let (px, pz) = map_rounded_rect(sx, sz, rhw, rhd, rr);
+            rings_pos[r_idx][i] = pose.transform_point([px, ry, pz]);
+
+            // Outward smooth rounded-rect normal blended with vertical fillet tilt
+            let cx = (rhw - rr).max(0.0);
+            let cz = (rhd - rr).max(0.0);
+            let ox = (px.abs() - cx).max(0.0) * px.signum();
+            let oz = (pz.abs() - cz).max(0.0) * pz.signum();
+            let out_2d = if ox.abs() + oz.abs() > 1e-4 {
+                let l = ox.hypot(oz);
+                (ox / l, oz / l)
+            } else if (px / rhw).abs() > (pz / rhd).abs() {
+                (px.signum(), 0.0)
+            } else {
+                (0.0, pz.signum())
+            };
+            let local_n = normalize3([out_2d.0 * (1.0 - up_tilt), up_tilt, out_2d.1 * (1.0 - up_tilt)]);
+            rings_nrm[r_idx][i] = pose.transform_normal(local_n);
+            rings_ao[r_idx][i] = dir_ao[i] + (1.0 - dir_ao[i]) * ao_blend;
+        }
+    }
 
     let meta_skirt = [kid, 0.0, 0.52];
-    let meta_bevel = [kid, 1.0, 0.16];
-    let meta_dish = [kid, 2.0, 0.36];
+    let meta_bevel = [kid, 1.0, 0.28];
+    let meta_dish = [kid, 2.0, 0.45];
 
-    // Skirt
-    push_quad_flat(verts, b[1], b[0], m[0], m[1], meta_skirt);
-    push_quad_flat(verts, b[2], b[1], m[1], m[2], meta_skirt);
-    push_quad_flat(verts, b[3], b[2], m[2], m[3], meta_skirt);
-    push_quad_flat(verts, b[0], b[3], m[3], m[0], meta_skirt);
-    // 4-way chamfer bevels
-    push_quad_flat(verts, m[1], m[0], t[0], t[1], meta_bevel);
-    push_quad_flat(verts, m[2], m[1], t[1], t[2], meta_bevel);
-    push_quad_flat(verts, m[3], m[2], t[2], t[3], meta_bevel);
-    push_quad_flat(verts, m[0], m[3], t[3], t[0], meta_bevel);
-    // Sculpted dish with transformed smooth normals
-    let n_c = pose.transform_normal([0.0, 1.0, 0.0]);
-    let n0 = pose.transform_normal([0.13, 0.98, 0.13]);
-    let n1 = pose.transform_normal([-0.13, 0.98, 0.13]);
-    let n2 = pose.transform_normal([-0.13, 0.98, -0.13]);
-    let n3 = pose.transform_normal([0.13, 0.98, -0.13]);
-    push_tri_smooth(verts, t[0], t[3], center, n0, n3, n_c, meta_dish);
-    push_tri_smooth(verts, t[3], t[2], center, n3, n2, n_c, meta_dish);
-    push_tri_smooth(verts, t[2], t[1], center, n2, n1, n_c, meta_dish);
-    push_tri_smooth(verts, t[1], t[0], center, n1, n0, n_c, meta_dish);
+    // Connect Ring 0 -> 1 (skirt), Ring 1 -> 2 (lower fillet), Ring 2 -> 3 (upper lip fillet)
+    // Winding verified outward CCW: for CCW top ring around +Y (ix++ on -Z edge = +X dir),
+    // bottom->top outward quad is (r_lo[j], r_lo[i], r_hi[i], r_hi[j])!
+    for seg in 0..3usize {
+        let meta = if seg == 0 { meta_skirt } else { meta_bevel };
+        for i in 0..24usize {
+            let j = (i + 1) % 24;
+            let p0 = rings_pos[seg][j];
+            let p1 = rings_pos[seg][i];
+            let p2 = rings_pos[seg + 1][i];
+            let p3 = rings_pos[seg + 1][j];
+            let n0 = rings_nrm[seg][j];
+            let n1 = rings_nrm[seg][i];
+            let n2 = rings_nrm[seg + 1][i];
+            let n3 = rings_nrm[seg + 1][j];
+            let a0 = [0.0, 0.0, rings_ao[seg][j]];
+            let a1 = [0.0, 0.0, rings_ao[seg][i]];
+            let a2 = [0.0, 0.0, rings_ao[seg + 1][i]];
+            let a3 = [0.0, 0.0, rings_ao[seg + 1][j]];
+            verts.push(MeshVertex { pos: p0, normal: n0, meta, uv_ao: a0 });
+            verts.push(MeshVertex { pos: p1, normal: n1, meta, uv_ao: a1 });
+            verts.push(MeshVertex { pos: p2, normal: n2, meta, uv_ao: a2 });
+            verts.push(MeshVertex { pos: p0, normal: n0, meta, uv_ao: a0 });
+            verts.push(MeshVertex { pos: p2, normal: n2, meta, uv_ao: a2 });
+            verts.push(MeshVertex { pos: p3, normal: n3, meta, uv_ao: a3 });
+        }
+    }
+
+    // 7×7 Smooth Analytical Concave Finger Dish Grid (stitched watertight to Ring 3!)
+    let mut grid_pos = [[[0.0f32; 3]; 7]; 7];
+    let mut grid_nrm = [[[0.0f32; 3]; 7]; 7];
+    let mut grid_uv = [[[0.0f32; 3]; 7]; 7];
+
+    for iz in 0..7usize {
+        for ix in 0..7usize {
+            let sx = (ix as f32) / 3.0 - 1.0;
+            let sz = (iz as f32) / 3.0 - 1.0;
+            let (px, pz) = map_rounded_rect(sx, sz, top_hw, top_hd, top_r);
+            let ux = (px / top_hw).clamp(-1.0, 1.0);
+            let uz = (pz / top_hd).clamp(-1.0, 1.0);
+            let fx_s = (1.0 - ux * ux).max(0.0);
+            let fz_s = (1.0 - uz * uz).max(0.0);
+            let (dy, dydx, dydz) = if pose.low_profile {
+                // Smooth MBK spherical scoop
+                let d = -scoop_depth * fx_s * fz_s;
+                let gx = 2.0 * scoop_depth * ux * fz_s / top_hw;
+                let gz = 2.0 * scoop_depth * uz * fx_s / top_hd;
+                (d, gx, gz)
+            } else {
+                // Smooth Cherry cylindrical-spherical hybrid scoop
+                let z_term = 1.0 - 0.38 * uz * uz;
+                let d = -scoop_depth * fx_s * z_term;
+                let gx = 2.0 * scoop_depth * ux * z_term / top_hw;
+                let gz = 2.0 * scoop_depth * 0.38 * uz * fx_s / top_hd;
+                (d, gx, gz)
+            };
+            let is_border = ix == 0 || ix == 6 || iz == 0 || iz == 6;
+            let py = if is_border { y_top } else { y_top + dy };
+            let local_n = if is_border {
+                normalize3([px * 0.14 / top_hw, 1.0, pz * 0.14 / top_hd])
+            } else {
+                normalize3([-dydx, 1.0, -dydz])
+            };
+            grid_pos[iz][ix] = pose.transform_point([px, py, pz]);
+            grid_nrm[iz][ix] = pose.transform_normal(local_n);
+            // Planar undistorted UV [0..1] across top dish (v=0 at -Z top edge, v=1 at +Z bottom edge)
+            let u = (px / (2.0 * top_hw) + 0.5).clamp(0.0, 1.0);
+            let v = (pz / (2.0 * top_hd) + 0.5).clamp(0.0, 1.0);
+            let dish_ao = 0.94 + 0.06 * (1.0 - fx_s * fz_s);
+            grid_uv[iz][ix] = [u, v, dish_ao];
+        }
+    }
+
+    for iz in 0..6usize {
+        for ix in 0..6usize {
+            let p00 = grid_pos[iz][ix];
+            let p10 = grid_pos[iz][ix + 1];
+            let p11 = grid_pos[iz + 1][ix + 1];
+            let p01 = grid_pos[iz + 1][ix];
+            let n00 = grid_nrm[iz][ix];
+            let n10 = grid_nrm[iz][ix + 1];
+            let n11 = grid_nrm[iz + 1][ix + 1];
+            let n01 = grid_nrm[iz + 1][ix];
+            let u00 = grid_uv[iz][ix];
+            let u10 = grid_uv[iz][ix + 1];
+            let u11 = grid_uv[iz + 1][ix + 1];
+            let u01 = grid_uv[iz + 1][ix];
+            // Upward (+Y) CCW winding: (p00, p01, p11) and (p00, p11, p10)
+            verts.push(MeshVertex { pos: p00, normal: n00, meta: meta_dish, uv_ao: u00 });
+            verts.push(MeshVertex { pos: p01, normal: n01, meta: meta_dish, uv_ao: u01 });
+            verts.push(MeshVertex { pos: p11, normal: n11, meta: meta_dish, uv_ao: u11 });
+            verts.push(MeshVertex { pos: p00, normal: n00, meta: meta_dish, uv_ao: u00 });
+            verts.push(MeshVertex { pos: p11, normal: n11, meta: meta_dish, uv_ao: u11 });
+            verts.push(MeshVertex { pos: p10, normal: n10, meta: meta_dish, uv_ao: u10 });
+        }
+    }
+
+    // Physical 3D tactile homing bar on F and J positioned cleanly at z = +0.66 * top_hd (zero legend overlap!)
+    if has_home_bump {
+        let bar_hw = (top_hw * 0.34).clamp(0.10, 0.16);
+        let bar_hd = 0.024f32;
+        let bar_z = top_hd * 0.68;
+        let bar_y0 = y_top - scoop_depth * 0.45;
+        let bar_y1 = y_top + 0.016;
+        push_transformed_box(
+            verts,
+            -bar_hw, bar_hw,
+            bar_y0, bar_y1,
+            bar_z - bar_hd, bar_z + bar_hd,
+            pose.center, pose.rot_xyz,
+            [kid, 4.0, 0.28],
+        );
+    }
+}
+
+/// Round sharp polygon corners with smooth circular fillets (eliminates boxy 90-degree CNC silhouettes).
+fn fillet_polygon_2d(pts: &[[f32; 2]], radius: f32, arc_steps: usize) -> Vec<[f32; 2]> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(n * (arc_steps + 2));
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let curr = pts[i];
+        let next = pts[(i + 1) % n];
+        let v1 = [prev[0] - curr[0], prev[1] - curr[1]];
+        let v2 = [next[0] - curr[0], next[1] - curr[1]];
+        let l1 = v1[0].hypot(v1[1]);
+        let l2 = v2[0].hypot(v2[1]);
+        if l1 < 1e-4 || l2 < 1e-4 {
+            out.push(curr);
+            continue;
+        }
+        let d = radius.min(l1 * 0.38).min(l2 * 0.38);
+        let p_in = [curr[0] + v1[0] * (d / l1), curr[1] + v1[1] * (d / l1)];
+        let p_out = [curr[0] + v2[0] * (d / l2), curr[1] + v2[1] * (d / l2)];
+        // Smooth quadratic Bezier corner fillet (exact tangent continuity, works on both convex & reflex corners!)
+        for s in 0..=arc_steps {
+            let t = (s as f32) / (arc_steps as f32);
+            let mt = 1.0 - t;
+            let x = mt * mt * p_in[0] + 2.0 * mt * t * curr[0] + t * t * p_out[0];
+            let z = mt * mt * p_in[1] + 2.0 * mt * t * curr[1] + t * t * p_out[1];
+            out.push([x, z]);
+        }
+    }
+    out
+}
+
+/// Robust ear-clipping 2D polygon triangulator (handles concave split-keyboard outlines cleanly, zero crates).
+fn triangulate_polygon_2d(poly: &[[f32; 2]]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    // Compute signed area in (x, z) to orient consistently
+    let mut area2 = 0.0f32;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let sign = if area2 >= 0.0 { 1.0f32 } else { -1.0f32 };
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::with_capacity(n.saturating_sub(2));
+
+    let cross2 = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let pt_in_tri = |p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> bool {
+        let c1 = cross2(a, b, p) * sign;
+        let c2 = cross2(b, c, p) * sign;
+        let c3 = cross2(c, a, p) * sign;
+        c1 >= -1e-5 && c2 >= -1e-5 && c3 >= -1e-5
+    };
+
+    let mut guard = n * n + 8;
+    while idx.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let ia = idx[(i + m - 1) % m];
+            let ib = idx[i];
+            let ic = idx[(i + 1) % m];
+            let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
+            if cross2(a, b, c) * sign <= 1e-5 {
+                continue;
+            }
+            let mut any_inside = false;
+            for &id in &idx {
+                if id == ia || id == ib || id == ic {
+                    continue;
+                }
+                if pt_in_tri(poly[id], a, b, c) {
+                    any_inside = true;
+                    break;
+                }
+            }
+            if !any_inside {
+                tris.push([ia, ib, ic]);
+                idx.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if idx.len() == 3 {
+        tris.push([idx[0], idx[1], idx[2]]);
+    }
+    tris
+}
+
+/// Extrude any 2D polygon into a solid CNC-chamfered 3D hardware chassis slab (zero coplanar overlaps!).
+#[allow(clippy::too_many_arguments)]
+fn push_extruded_beveled_polygon(
+    verts: &mut Vec<MeshVertex>,
+    poly: &[[f32; 2]],
+    y_bot: f32,
+    y_top: f32,
+    bev_xz: f32,
+    bev_y: f32,
+    origin: [f32; 3],
+    yaw: f32,
+    meta_body: [f32; 3],
+    meta_bevel: [f32; 3],
+) {
+    let n = poly.len();
+    if n < 3 {
+        return;
+    }
+    // Ensure positive signed area in (x, z) (so outward normal in XZ is (dz, -dx) and top +Y winding is (a, c, b)!)
+    let mut area2 = 0.0f32;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let ordered: Vec<[f32; 2]> = if area2 >= 0.0 {
+        poly.to_vec()
+    } else {
+        poly.iter().rev().copied().collect()
+    };
+
+    // Compute per-vertex inward miter offset for crisp top CNC chamfer
+    let mut inner = Vec::with_capacity(n);
+    let mut out_nrms = Vec::with_capacity(n);
+    for i in 0..n {
+        let p_prev = ordered[(i + n - 1) % n];
+        let p_curr = ordered[i];
+        let p_next = ordered[(i + 1) % n];
+        let e1 = [p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]];
+        let e2 = [p_next[0] - p_curr[0], p_next[1] - p_curr[1]];
+        let l1 = e1[0].hypot(e1[1]).max(1e-5);
+        let l2 = e2[0].hypot(e2[1]).max(1e-5);
+        // For positive signed area in (x, z), outward edge normal is (e.z, -e.x)
+        let n1 = [e1[1] / l1, -e1[0] / l1];
+        let n2 = [e2[1] / l2, -e2[0] / l2];
+        let mut avg = [n1[0] + n2[0], n1[1] + n2[1]];
+        let al = avg[0].hypot(avg[1]).max(1e-5);
+        avg[0] /= al;
+        avg[1] /= al;
+        let dot_m = (avg[0] * n1[0] + avg[1] * n1[1]).clamp(0.45, 1.0);
+        let off = (bev_xz / dot_m).min(bev_xz * 1.8);
+        inner.push([p_curr[0] - avg[0] * off, p_curr[1] - avg[1] * off]);
+        out_nrms.push(avg);
+    }
+
+    let ym = (y_top - bev_y).max(y_bot + 0.02);
+    let xf = |p: [f32; 3]| -> [f32; 3] {
+        let r = rotate_euler(p, [0.0, yaw, 0.0]);
+        [origin[0] + r[0], origin[1] + r[1], origin[2] + r[2]]
+    };
+    let xfn = |v: [f32; 3]| -> [f32; 3] { normalize3(rotate_euler(v, [0.0, yaw, 0.0])) };
+
+    // Side vertical walls + 45-deg smooth chamfered bezel rim
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let b0 = xf([ordered[i][0], y_bot, ordered[i][1]]);
+        let b1 = xf([ordered[j][0], y_bot, ordered[j][1]]);
+        let m0 = xf([ordered[i][0], ym, ordered[i][1]]);
+        let m1 = xf([ordered[j][0], ym, ordered[j][1]]);
+        let t0 = xf([inner[i][0], y_top, inner[i][1]]);
+        let t1 = xf([inner[j][0], y_top, inner[j][1]]);
+
+        let sn0 = xfn([out_nrms[i][0], 0.0, out_nrms[i][1]]);
+        let sn1 = xfn([out_nrms[j][0], 0.0, out_nrms[j][1]]);
+        let bn0 = xfn([out_nrms[i][0] * 0.707, 0.707, out_nrms[i][1] * 0.707]);
+        let bn1 = xfn([out_nrms[j][0] * 0.707, 0.707, out_nrms[j][1] * 0.707]);
+
+        // Outward winding verified against +Y up & positive XZ area: (b1, b0, m0, m1)
+        let ao_b = [0.0, 0.0, 0.56];
+        let ao_m = [0.0, 0.0, 0.92];
+        let ao_t = [0.0, 0.0, 1.0];
+        verts.push(MeshVertex { pos: b1, normal: sn1, meta: meta_body, uv_ao: ao_b });
+        verts.push(MeshVertex { pos: b0, normal: sn0, meta: meta_body, uv_ao: ao_b });
+        verts.push(MeshVertex { pos: m0, normal: sn0, meta: meta_body, uv_ao: ao_m });
+        verts.push(MeshVertex { pos: b1, normal: sn1, meta: meta_body, uv_ao: ao_b });
+        verts.push(MeshVertex { pos: m0, normal: sn0, meta: meta_body, uv_ao: ao_m });
+        verts.push(MeshVertex { pos: m1, normal: sn1, meta: meta_body, uv_ao: ao_m });
+
+        verts.push(MeshVertex { pos: m1, normal: bn1, meta: meta_bevel, uv_ao: ao_m });
+        verts.push(MeshVertex { pos: m0, normal: bn0, meta: meta_bevel, uv_ao: ao_m });
+        verts.push(MeshVertex { pos: t0, normal: bn0, meta: meta_bevel, uv_ao: ao_t });
+        verts.push(MeshVertex { pos: m1, normal: bn1, meta: meta_bevel, uv_ao: ao_m });
+        verts.push(MeshVertex { pos: t0, normal: bn0, meta: meta_bevel, uv_ao: ao_t });
+        verts.push(MeshVertex { pos: t1, normal: bn1, meta: meta_bevel, uv_ao: ao_t });
+    }
+
+    // Top face (+Y) & bottom face (-Y) via ear-clipping triangulation
+    let tris = triangulate_polygon_2d(&inner);
+    let n_up = [0.0, 1.0, 0.0];
+    let n_dn = [0.0, -1.0, 0.0];
+    for [ia, ib, ic] in tris {
+        // Positive XZ area -> cross((b-a), (c-a)).y = -(area2) < 0, so reverse to (a, c, b) for +Y!
+        let ta = xf([inner[ia][0], y_top, inner[ia][1]]);
+        let tb = xf([inner[ib][0], y_top, inner[ib][1]]);
+        let tc = xf([inner[ic][0], y_top, inner[ic][1]]);
+        verts.push(MeshVertex { pos: ta, normal: n_up, meta: meta_body, uv_ao: [0.0, 0.0, 1.0] });
+        verts.push(MeshVertex { pos: tc, normal: n_up, meta: meta_body, uv_ao: [0.0, 0.0, 1.0] });
+        verts.push(MeshVertex { pos: tb, normal: n_up, meta: meta_body, uv_ao: [0.0, 0.0, 1.0] });
+
+        let ba = xf([ordered[ia][0], y_bot, ordered[ia][1]]);
+        let bb = xf([ordered[ib][0], y_bot, ordered[ib][1]]);
+        let bc = xf([ordered[ic][0], y_bot, ordered[ic][1]]);
+        verts.push(MeshVertex { pos: ba, normal: n_dn, meta: meta_body, uv_ao: [0.0, 0.0, 0.45] });
+        verts.push(MeshVertex { pos: bb, normal: n_dn, meta: meta_body, uv_ao: [0.0, 0.0, 0.45] });
+        verts.push(MeshVertex { pos: bc, normal: n_dn, meta: meta_body, uv_ao: [0.0, 0.0, 0.45] });
+    }
+}
+
+/// Smooth-shaded revolved cylinder/frustum with end caps (TRRS plugs, screws, rotary knobs, LED bezels).
+#[allow(clippy::too_many_arguments)]
+fn push_cylinder_revolved(
+    verts: &mut Vec<MeshVertex>,
+    a: [f32; 3],
+    b: [f32; 3],
+    r_a: f32,
+    r_b: f32,
+    sides: usize,
+    meta: [f32; 3],
+) {
+    let axis = sub3(b, a);
+    let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    if len < 1e-5 || sides < 3 {
+        return;
+    }
+    let dir = [axis[0] / len, axis[1] / len, axis[2] / len];
+    let up = if dir[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let u_ax = normalize3(cross3(dir, up));
+    let v_ax = normalize3(cross3(dir, u_ax));
+
+    let mut ring_a = Vec::with_capacity(sides);
+    let mut ring_b = Vec::with_capacity(sides);
+    let mut ring_n = Vec::with_capacity(sides);
+    let slope = (r_a - r_b) / len;
+    for i in 0..sides {
+        let ang = (i as f32) / (sides as f32) * std::f32::consts::TAU;
+        let (sa, ca) = ang.sin_cos();
+        let rad_n = [u_ax[0] * ca + v_ax[0] * sa, u_ax[1] * ca + v_ax[1] * sa, u_ax[2] * ca + v_ax[2] * sa];
+        ring_a.push([a[0] + rad_n[0] * r_a, a[1] + rad_n[1] * r_a, a[2] + rad_n[2] * r_a]);
+        ring_b.push([b[0] + rad_n[0] * r_b, b[1] + rad_n[1] * r_b, b[2] + rad_n[2] * r_b]);
+        ring_n.push(normalize3([
+            rad_n[0] + dir[0] * slope,
+            rad_n[1] + dir[1] * slope,
+            rad_n[2] + dir[2] * slope,
+        ]));
+    }
+    let uv = [0.0, 0.0, 1.0];
+    let neg_dir = [-dir[0], -dir[1], -dir[2]];
+    for i in 0..sides {
+        let j = (i + 1) % sides;
+        // Side quad (CCW outward)
+        verts.push(MeshVertex { pos: ring_a[i], normal: ring_n[i], meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_a[j], normal: ring_n[j], meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_b[j], normal: ring_n[j], meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_a[i], normal: ring_n[i], meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_b[j], normal: ring_n[j], meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_b[i], normal: ring_n[i], meta, uv_ao: uv });
+        // Top cap at `b`
+        verts.push(MeshVertex { pos: b, normal: dir, meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_b[i], normal: dir, meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_b[j], normal: dir, meta, uv_ao: uv });
+        // Bottom cap at `a`
+        verts.push(MeshVertex { pos: a, normal: neg_dir, meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_a[j], normal: neg_dir, meta, uv_ao: uv });
+        verts.push(MeshVertex { pos: ring_a[i], normal: neg_dir, meta, uv_ao: uv });
+    }
+}
+
+/// Smooth mitered cubic Bezier braided cable swept via continuous Bishop (parallel-transport) frames!
+#[allow(clippy::too_many_arguments)]
+fn push_bezier_cable(
+    verts: &mut Vec<MeshVertex>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    radius: f32,
+    segs: usize,
+    sides: usize,
+    meta: [f32; 3],
+) {
+    let eval = |t: f32| -> [f32; 3] {
+        let mt = 1.0 - t;
+        let b0 = mt * mt * mt;
+        let b1 = 3.0 * mt * mt * t;
+        let b2 = 3.0 * mt * t * t;
+        let b3 = t * t * t;
+        [
+            b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+            b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+            b0 * p0[2] + b1 * p1[2] + b2 * p2[2] + b3 * p3[2],
+        ]
+    };
+
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        pts.push(eval((i as f32) / (segs as f32)));
+    }
+
+    let mut rings_pos: Vec<Vec<[f32; 3]>> = Vec::with_capacity(segs + 1);
+    let mut rings_nrm: Vec<Vec<[f32; 3]>> = Vec::with_capacity(segs + 1);
+
+    let prev_t = normalize3(sub3(pts[1], pts[0]));
+    let seed_up = if prev_t[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let mut frame_u = normalize3(cross3(prev_t, seed_up));
+
+    for i in 0..=segs {
+        let cur_t = if i == 0 {
+            normalize3(sub3(pts[1], pts[0]))
+        } else if i == segs {
+            normalize3(sub3(pts[segs], pts[segs - 1]))
+        } else {
+            normalize3(sub3(pts[i + 1], pts[i - 1]))
+        };
+        // Parallel-transport frame_u to stay orthogonal to cur_t without twist flips
+        let d = dot3(frame_u, cur_t);
+        frame_u = normalize3([
+            frame_u[0] - cur_t[0] * d,
+            frame_u[1] - cur_t[1] * d,
+            frame_u[2] - cur_t[2] * d,
+        ]);
+        let frame_v = normalize3(cross3(cur_t, frame_u));
+
+        let mut rp = Vec::with_capacity(sides);
+        let mut rn = Vec::with_capacity(sides);
+        for s in 0..sides {
+            let ang = (s as f32) / (sides as f32) * std::f32::consts::TAU;
+            let (sa, ca) = ang.sin_cos();
+            let n = normalize3([
+                frame_u[0] * ca + frame_v[0] * sa,
+                frame_u[1] * ca + frame_v[1] * sa,
+                frame_u[2] * ca + frame_v[2] * sa,
+            ]);
+            rp.push([
+                pts[i][0] + n[0] * radius,
+                pts[i][1] + n[1] * radius,
+                pts[i][2] + n[2] * radius,
+            ]);
+            rn.push(n);
+        }
+        rings_pos.push(rp);
+        rings_nrm.push(rn);
+    }
+
+    let uv = [0.0, 0.0, 0.90];
+    for i in 0..segs {
+        for s in 0..sides {
+            let ns = (s + 1) % sides;
+            verts.push(MeshVertex { pos: rings_pos[i][s], normal: rings_nrm[i][s], meta, uv_ao: uv });
+            verts.push(MeshVertex { pos: rings_pos[i][ns], normal: rings_nrm[i][ns], meta, uv_ao: uv });
+            verts.push(MeshVertex { pos: rings_pos[i + 1][ns], normal: rings_nrm[i + 1][ns], meta, uv_ao: uv });
+            verts.push(MeshVertex { pos: rings_pos[i][s], normal: rings_nrm[i][s], meta, uv_ao: uv });
+            verts.push(MeshVertex { pos: rings_pos[i + 1][ns], normal: rings_nrm[i + 1][ns], meta, uv_ao: uv });
+            verts.push(MeshVertex { pos: rings_pos[i + 1][s], normal: rings_nrm[i + 1][s], meta, uv_ao: uv });
+        }
+    }
+}
+
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1655,41 +3152,6 @@ fn push_transformed_box(
     push_quad_flat(verts, b[0], b[3], t[3], t[0], meta);
     push_quad_flat(verts, t[0], t[3], t[2], t[1], meta);
     push_quad_flat(verts, b[0], b[1], b[2], b[3], meta);
-}
-
-fn push_cable_segment(
-    verts: &mut Vec<MeshVertex>,
-    a: [f32; 3],
-    b: [f32; 3],
-    radius: f32,
-    meta: [f32; 3],
-) {
-    let dir = normalize3(sub3(b, a));
-    let up = if dir[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
-    let right = normalize3(cross3(dir, up));
-    let real_up = normalize3(cross3(right, dir));
-
-    let sides = 6usize;
-    let ring = |center: [f32; 3]| -> [[f32; 3]; 6] {
-        let mut pts = [[0.0; 3]; 6];
-        for i in 0..sides {
-            let ang = (i as f32) / (sides as f32) * std::f32::consts::TAU;
-            let ca = ang.cos() * radius;
-            let sa = ang.sin() * radius;
-            pts[i] = [
-                center[0] + right[0] * ca + real_up[0] * sa,
-                center[1] + right[1] * ca + real_up[1] * sa,
-                center[2] + right[2] * ca + real_up[2] * sa,
-            ];
-        }
-        pts
-    };
-    let ra = ring(a);
-    let rb = ring(b);
-    for i in 0..sides {
-        let j = (i + 1) % sides;
-        push_quad_flat(verts, ra[i], rb[i], rb[j], ra[j], meta);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1752,28 +3214,13 @@ fn push_quad_flat(
     let e1 = sub3(p1, p0);
     let e2 = sub3(p2, p0);
     let n = normalize3(cross3(e1, e2));
-    verts.push(MeshVertex { pos: p0, normal: n, meta });
-    verts.push(MeshVertex { pos: p1, normal: n, meta });
-    verts.push(MeshVertex { pos: p2, normal: n, meta });
-    verts.push(MeshVertex { pos: p0, normal: n, meta });
-    verts.push(MeshVertex { pos: p2, normal: n, meta });
-    verts.push(MeshVertex { pos: p3, normal: n, meta });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_tri_smooth(
-    verts: &mut Vec<MeshVertex>,
-    p0: [f32; 3],
-    p1: [f32; 3],
-    p2: [f32; 3],
-    n0: [f32; 3],
-    n1: [f32; 3],
-    n2: [f32; 3],
-    meta: [f32; 3],
-) {
-    verts.push(MeshVertex { pos: p0, normal: n0, meta });
-    verts.push(MeshVertex { pos: p1, normal: n1, meta });
-    verts.push(MeshVertex { pos: p2, normal: n2, meta });
+    let uv_ao = [0.0, 0.0, 1.0];
+    verts.push(MeshVertex { pos: p0, normal: n, meta, uv_ao });
+    verts.push(MeshVertex { pos: p1, normal: n, meta, uv_ao });
+    verts.push(MeshVertex { pos: p2, normal: n, meta, uv_ao });
+    verts.push(MeshVertex { pos: p0, normal: n, meta, uv_ao });
+    verts.push(MeshVertex { pos: p2, normal: n, meta, uv_ao });
+    verts.push(MeshVertex { pos: p3, normal: n, meta, uv_ao });
 }
 
 fn rotate_euler(p: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
@@ -1904,7 +3351,13 @@ mod tests {
             assert!(!verts.is_empty(), "{deck:?} produced empty mesh");
             assert_eq!(verts.len() % 3, 0, "{deck:?} vertex count not multiple of 3");
             for v in &verts {
-                for c in v.pos.iter().chain(v.normal.iter()).chain(v.meta.iter()) {
+                for c in v
+                    .pos
+                    .iter()
+                    .chain(v.normal.iter())
+                    .chain(v.meta.iter())
+                    .chain(v.uv_ao.iter())
+                {
                     assert!(c.is_finite(), "{deck:?} contains non-finite vertex component");
                 }
             }

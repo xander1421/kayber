@@ -15,10 +15,13 @@ use keybr_engine::lesson::LessonKeys;
 use keybr_engine::settings::{CameraPreset, CyberFxSettings, DeckModelId};
 
 use crate::cyber_mesh_3d::{
-    CyberMesh3DRenderer, DeckGeometry, DeckMeshUniforms, KeyRole, mat4_look_at, mat4_mul,
-    mat4_perspective, paint_cyber_mesh_3d, project_world_to_rect,
+    CyberMesh3DRenderer, DeckGeometry, DeckMeshUniforms, KeyRole, LegendAtlasMesh,
+    LegendAtlasVertex, mat4_look_at, mat4_mul, mat4_perspective, paint_cyber_mesh_3d,
+    project_world_to_rect,
 };
-use crate::theme::{CyberPalette, blend, lerp_color, scale_alpha, with_alpha};
+use crate::theme::{
+    CyberPalette, blend, lerp_color, mono_medium, mono_semibold, scale_alpha, with_alpha,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct Vec3 {
@@ -86,6 +89,8 @@ pub struct CyberKeyboard3D {
     pub studio_selected_pos: Option<usize>,
     /// Key index clicked on the last frame (clean click without orbit drag).
     pub last_clicked_key: Option<usize>,
+    /// Cached GPU-ready 8×8 UV Legend Atlas mesh (rebuilt ONLY on layout/layer/keymap change).
+    cached_legend_mesh: Option<Arc<LegendAtlasMesh>>,
 }
 
 impl CyberKeyboard3D {
@@ -108,9 +113,9 @@ impl CyberKeyboard3D {
             particles: Vec::with_capacity(192),
             shockwaves: Vec::with_capacity(8),
             yaw: 0.0,
-            pitch: 0.68,
+            pitch: 0.60,
             target_yaw: 0.0,
-            target_pitch: 0.68,
+            target_pitch: 0.60,
             zoom: 1.0,
             recoil_y: 0.0,
             recoil_vel: 0.0,
@@ -124,6 +129,7 @@ impl CyberKeyboard3D {
             focus_dim: 0.0,
             studio_selected_pos: None,
             last_clicked_key: None,
+            cached_legend_mesh: None,
         }
     }
 
@@ -306,17 +312,17 @@ impl CyberKeyboard3D {
             match fx.camera_preset {
                 CameraPreset::CyberdeckIso => {
                     self.target_yaw = 0.0;
-                    self.target_pitch = 0.68;
+                    self.target_pitch = 0.60;
                     self.zoom = 1.0;
                 }
                 CameraPreset::HeroLow => {
-                    self.target_yaw = 0.20;
-                    self.target_pitch = 0.42;
+                    self.target_yaw = 0.18;
+                    self.target_pitch = 0.38;
                     self.zoom = 1.06;
                 }
                 CameraPreset::TacticalTop => {
                     self.target_yaw = 0.0;
-                    self.target_pitch = 1.32;
+                    self.target_pitch = 1.12;
                     self.zoom = 0.96;
                 }
                 CameraPreset::FreeOrbit => {}
@@ -482,51 +488,50 @@ impl CyberKeyboard3D {
         }
         if response.double_clicked() {
             self.target_yaw = 0.0;
-            self.target_pitch = 0.68;
+            self.target_pitch = 0.60;
             self.zoom = 1.0;
         }
 
         // Suppress hover parallax & idle sway while actively typing (`focus_dim` -> 1.0)
-        let motion_scale = 1.0 - 0.90 * focus_dim.clamp(0.0, 1.0);
+        let motion_scale = 1.0 - 0.92 * focus_dim.clamp(0.0, 1.0);
         let mut hover_yaw = 0.0f32;
         let mut hover_pitch = 0.0f32;
         if let Some(hover_pos) = response.hover_pos() {
             if !response.dragged() && fx.fx_intensity > 0.1 && motion_scale > 0.15 {
                 let nx = ((hover_pos.x - rect.center().x) / (rect.width() * 0.5)).clamp(-1.0, 1.0);
                 let ny = ((hover_pos.y - rect.center().y) / (rect.height() * 0.5)).clamp(-1.0, 1.0);
-                hover_yaw = -nx * 0.055 * fx.fx_intensity * motion_scale;
-                hover_pitch = ny * 0.030 * fx.fx_intensity * motion_scale;
+                hover_yaw = -nx * 0.048 * fx.fx_intensity * motion_scale;
+                hover_pitch = ny * 0.025 * fx.fx_intensity * motion_scale;
             }
         }
 
-        let yaw = self.yaw + hover_yaw + (self.clock * 0.45).sin() * 0.014 * fx.fx_intensity * motion_scale;
-        let pitch = (self.pitch + hover_pitch).clamp(0.24, 1.46);
+        let yaw = self.yaw + hover_yaw + (self.clock * 0.42).sin() * 0.010 * fx.fx_intensity * motion_scale;
+        let pitch = (self.pitch + hover_pitch).clamp(0.24, 1.44);
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.5);
 
-        let model_dist_mult = match fx.deck_model {
-            DeckModelId::Sweep34 => 0.88,
-            DeckModelId::Ortho48 => 0.90,
-            DeckModelId::TotemSplit38 => 0.98,
-            DeckModelId::Slab60 => 1.00,
-            DeckModelId::Dactyl2077 => 1.02,
-            DeckModelId::AliceErgo => 1.04,
-            DeckModelId::Corne42 => 1.05,
-            DeckModelId::Sofle58 => 1.12,
-        };
-        let base_dist = (14.2 * model_dist_mult / self.zoom) * (2.65 / aspect).clamp(0.90, 1.52);
+        // Telephoto 27-degree studio product lens + exact projected AABB framing fit
+        // (fills ~80% cleanly on both wide desktop and narrow Hyprland tiles without wide-angle distortion!)
+        let fov_y = 27.0f32.to_radians();
+        let tan_half_y = (fov_y * 0.5).tan();
+        let tan_half_x = tan_half_y * aspect;
+        let (half_w, half_d) = self.geometry.world_half_extents();
+        let dist_for_w = (half_w / (tan_half_x * 0.84)).max(11.0);
+        let proj_h = half_d * pitch.sin().max(0.42) + 0.95;
+        let dist_for_h = (proj_h / (tan_half_y * 0.78)).max(11.0);
+        let base_dist = dist_for_w.max(dist_for_h) / self.zoom;
         let shake_x = if self.glitch_shake > 0.01 {
-            (self.clock * 78.0).sin() * 0.12 * self.glitch_shake
+            (self.clock * 78.0).sin() * 0.10 * self.glitch_shake
         } else {
             0.0
         };
         let eye = [
             base_dist * pitch.cos() * yaw.sin() + shake_x,
-            base_dist * pitch.sin() + self.recoil_y * 0.35,
+            base_dist * pitch.sin() + self.recoil_y * 0.32,
             base_dist * pitch.cos() * yaw.cos(),
         ];
-        let target_y = if fx.deck_model == DeckModelId::Dactyl2077 { 0.35 } else { -0.05 };
-        let target = [0.0, target_y - self.recoil_y * 0.14, 0.15];
-        let proj = mat4_perspective(35.0f32.to_radians(), aspect, 0.5, 80.0);
+        let target_y = if fx.deck_model == DeckModelId::Dactyl2077 { 0.35 } else { -0.02 };
+        let target = [0.0, target_y - self.recoil_y * 0.12, 0.25];
+        let proj = mat4_perspective(fov_y, aspect, 0.5, 95.0);
         let view = mat4_look_at(eye, target, [0.0, 1.0, 0.0]);
         let mvp = mat4_mul(proj, view);
 
@@ -603,6 +608,7 @@ impl CyberKeyboard3D {
 
         let dc = &fx.deck_colors;
         let use_custom = dc.use_custom_colors;
+        let (shadow_boxes, shadow_rots, cable_shadow) = self.geometry.shadow_footprints();
 
         let mut uniforms = DeckMeshUniforms {
             mvp,
@@ -615,22 +621,26 @@ impl CyberKeyboard3D {
             accent_pri: rgb_f32(palette.accent_primary),
             accent_sec: if use_custom { rgb_u8_f32(dc.led_rgb) } else { rgb_f32(palette.accent_secondary) },
             accent_ter: if use_custom { rgb_u8_f32(dc.led_rgb) } else { rgb_f32(palette.accent_tertiary) },
+            shadow_boxes,
+            shadow_rots,
+            cable_shadow,
             ..DeckMeshUniforms::default()
         };
 
+        // Restrained physical dynamic point light (calibrated so target caps stay rich & tactile, never blown out!)
         if self.last_strike_energy > 0.08 {
             uniforms.dyn_light_pos = [
                 self.last_strike_pos[0],
                 self.last_strike_pos[1],
                 self.last_strike_pos[2],
-                self.last_strike_energy,
+                self.last_strike_energy * 0.45,
             ];
             uniforms.dyn_light_col = self.last_strike_col;
         } else if let Some(t_idx) = expected_idx {
             if let Some(pose) = self.geometry.key_pose(t_idx) {
                 let [kx, ky, kz] = pose.top_world(0.0);
-                let pulse = 1.05 + 0.25 * (self.clock * 5.0).sin();
-                uniforms.dyn_light_pos = [kx, ky + 0.90, kz, pulse * fx.fx_intensity];
+                let pulse = 0.90 + 0.18 * (self.clock * 4.5).sin();
+                uniforms.dyn_light_pos = [kx, ky + 0.72, kz, pulse * 0.34 * fx.fx_intensity];
                 uniforms.dyn_light_col = rgb_f32(palette.accent_primary);
             }
         }
@@ -667,6 +677,10 @@ impl CyberKeyboard3D {
         };
 
         let default_spring = KeySpring::default();
+        // Collect per-key legend text & aspect ratios so we can cache-bake the 3D UV Legend Atlas cleanly!
+        let mut legend_specs: Vec<(usize, String, Option<String>, bool, f32)> =
+            Vec::with_capacity(layout.keys.len());
+
         for (idx, key) in layout.keys.iter().enumerate() {
             if idx >= 64 {
                 break;
@@ -688,9 +702,8 @@ impl CyberKeyboard3D {
             } else {
                 key_scaffold(eff_char, is_expected)
             };
-            let role = self
-                .geometry
-                .key_pose(idx)
+            let pose_opt = self.geometry.key_pose(idx);
+            let role = pose_opt
                 .map(|p| p.role)
                 .unwrap_or(if key.is_modifier { KeyRole::Modifier } else { KeyRole::Alpha });
 
@@ -701,31 +714,34 @@ impl CyberKeyboard3D {
                     KeyRole::Accent => rgb_u8_c32(dc.accent_key_rgb),
                 }
             } else {
-                palette.key_top
+                match role {
+                    KeyRole::Alpha => palette.key_top,
+                    KeyRole::Modifier => palette.key_body,
+                    KeyRole::Accent => blend(palette.key_top, palette.accent_primary, 0.72),
+                }
             };
 
             let mut tint = base_cap;
-            let mut glow = if use_custom && role == KeyRole::Accent { 0.36 } else { 0.04f32 };
+            let mut glow = if use_custom && role == KeyRole::Accent { 0.14 } else { 0.02f32 };
 
-            // On non-base layers, dim transparent/none keys so real layer bindings stand out cleanly
             if display_layer_idx > 0 {
                 if let Some(b) = slot_binding {
                     if matches!(b.kind, BindingKind::Trans | BindingKind::None) {
-                        tint = blend(base_cap, palette.key_locked, 0.56);
-                        glow = 0.01;
+                        tint = blend(base_cap, palette.key_locked, 0.62);
+                        glow = 0.0;
                     } else if b.kind == BindingKind::Held {
-                        tint = blend(base_cap, palette.accent_secondary, 0.45);
-                        glow = 0.55;
+                        tint = blend(base_cap, palette.accent_secondary, 0.42);
+                        glow = 0.48;
                     } else {
                         tint = blend(base_cap, palette.accent_secondary, 0.16);
-                        glow = 0.14;
+                        glow = 0.12;
                     }
                 }
             } else if let Some(heat_map) = heat_override {
                 if let Some(&h) = heat_map.get(&key.index) {
                     let hc = lerp_color(palette.accent_secondary, palette.accent_primary, h as f32);
-                    tint = blend(base_cap, hc, (0.16 + h * 0.56) as f32);
-                    glow = 0.10 + (h as f32) * 0.60;
+                    tint = blend(base_cap, hc, (0.14 + h * 0.50) as f32);
+                    glow = 0.08 + (h as f32) * 0.52;
                 }
             } else if fx.show_heatmap_on_deck {
                 if let (Some(lk_map), Some(ch)) = (lesson_keys, eff_char) {
@@ -733,70 +749,151 @@ impl CyberKeyboard3D {
                         let cc = palette.confidence_color(lk.confidence, lk.is_included);
                         if !lk.is_included {
                             tint = blend(base_cap, palette.key_locked, 0.62);
-                            glow = 0.01;
+                            glow = 0.0;
                         } else if lk.is_focused {
-                            tint = blend(base_cap, palette.accent_primary, 0.34);
-                            glow = 0.44;
+                            tint = blend(base_cap, palette.accent_primary, 0.30);
+                            glow = 0.38;
                         } else {
-                            tint = blend(base_cap, cc, 0.30);
-                            glow = 0.18;
+                            tint = blend(base_cap, cc, 0.28);
+                            glow = 0.16;
                         }
                     }
                 }
             }
 
             if sp.ripple_glow > 0.02 {
-                tint = blend(tint, palette.accent_secondary, sp.ripple_glow * 0.28);
-                glow = glow.max(sp.ripple_glow * 0.65);
+                tint = blend(tint, palette.accent_secondary, sp.ripple_glow * 0.22);
+                glow = glow.max(sp.ripple_glow * 0.48);
             }
             if sp.hit_glow > 0.02 {
-                tint = blend(tint, palette.success, sp.hit_glow * 0.48);
-                glow = glow.max(sp.hit_glow * 0.95);
+                tint = blend(tint, palette.success, sp.hit_glow * 0.38);
+                glow = glow.max(sp.hit_glow * 0.78);
             }
             if sp.err_glow > 0.02 {
-                tint = blend(tint, palette.danger, sp.err_glow * 0.68);
-                glow = glow.max(sp.err_glow * 0.95);
+                tint = blend(tint, palette.danger, sp.err_glow * 0.58);
+                glow = glow.max(sp.err_glow * 0.85);
             }
             if is_hold_target {
-                let pulse = 0.65 + 0.35 * (self.clock * 4.5).sin();
-                tint = blend(tint, palette.accent_secondary, 0.52 + 0.18 * pulse);
-                glow = glow.max(0.72 + 0.26 * pulse);
+                let pulse = 0.55 + 0.45 * (self.clock * 4.2).sin();
+                tint = blend(tint, palette.accent_secondary, 0.42 + 0.12 * pulse);
+                glow = glow.max(0.55 + 0.22 * pulse);
             }
             if is_tap_target {
-                let strength = 0.20 + 0.80 * scaffold;
-                let pulse = 0.65 + 0.35 * (self.clock * 5.0).sin();
-                tint = blend(tint, palette.accent_primary, (0.48 + 0.18 * pulse) * strength);
-                glow = glow.max((0.75 + 0.28 * pulse) * strength);
+                let strength = 0.24 + 0.76 * scaffold;
+                let pulse = 0.55 + 0.45 * (self.clock * 4.5).sin();
+                // Restrained target tint keeps PBT cap deeply saturated & legible (no cream blowout!)
+                tint = blend(tint, palette.accent_primary, (0.34 + 0.14 * pulse) * strength);
+                glow = glow.max((0.55 + 0.24 * pulse) * strength);
             }
 
+            let (primary_text, sub_text, is_dim_trans) = if let Some(b) = slot_binding {
+                let dim_t = matches!(b.kind, BindingKind::Trans | BindingKind::None);
+                let pri = if is_hold_target && b.kind == BindingKind::Held {
+                    "HOLD".to_string()
+                } else {
+                    compact_cap_label(b.primary_label())
+                };
+                let sub = if is_hold_target && display_layer_idx > 0 && b.kind != BindingKind::Held {
+                    Some("HOLD".to_string())
+                } else {
+                    b.secondary_hold_label().map(compact_cap_label)
+                };
+                (pri, sub, dim_t)
+            } else {
+                (compact_cap_label(&key.label), None, false)
+            };
+
+            let mut pri_col = if is_expected && scaffold > 0.25 {
+                contrast_legend_c32(tint)
+            } else if is_dim_trans {
+                with_alpha(palette.text_muted, 110)
+            } else if display_layer_idx > 0 {
+                contrast_legend_c32(tint)
+            } else if use_custom {
+                match role {
+                    KeyRole::Alpha => rgb_u8_c32(dc.alpha_legend_rgb),
+                    KeyRole::Modifier => rgb_u8_c32(dc.mod_legend_rgb),
+                    KeyRole::Accent => contrast_legend_c32(tint),
+                }
+            } else {
+                contrast_legend_c32(tint)
+            };
+
+            let sub_col = if is_expected && scaffold > 0.25 {
+                with_alpha(contrast_legend_c32(tint), 220)
+            } else if is_dim_trans {
+                with_alpha(palette.text_muted, 95)
+            } else if use_custom && role == KeyRole::Alpha {
+                with_alpha(rgb_u8_c32(dc.alpha_legend_rgb), 195)
+            } else {
+                with_alpha(contrast_legend_c32(tint), 195)
+            };
+
+            let mut pri_alpha = (pri_col.a() as f32) / 255.0;
+            if fx.mastery_blank_caps
+                && display_layer_idx == 0
+                && !key.is_modifier
+                && !is_expected
+                && heat_override.is_none()
+            {
+                pri_alpha *= 0.12 + 0.88 * scaffold;
+            }
+            let sub_alpha = (sub_col.a() as f32) / 255.0 * if sub_text.is_some() { 1.0 } else { 0.0 };
+            pri_col = Color32::from_rgb(pri_col.r(), pri_col.g(), pri_col.b());
+
             let rgb = rgb_f32(tint);
+            let prgb = rgb_f32(pri_col);
+            let srgb = rgb_f32(sub_col);
             uniforms.key_depth[idx] = sp.depth;
-            uniforms.key_glow[idx] = glow;
-            uniforms.key_tint[idx] = [rgb[0], rgb[1], rgb[2], 1.0];
+            uniforms.key_tint[idx] = [rgb[0], rgb[1], rgb[2], glow];
+            uniforms.key_leg_pri[idx] = [prgb[0], prgb[1], prgb[2], pri_alpha];
+            uniforms.key_leg_sub[idx] = [srgb[0], srgb[1], srgb[2], sub_alpha];
+
+            if let Some(pose) = pose_opt {
+                let ins_top = if pose.low_profile { 0.076 } else { 0.122 };
+                let top_hw = (pose.width * 0.5 - ins_top).max(0.10);
+                let top_hd = (pose.depth * 0.5 - ins_top).max(0.10);
+                let aspect = (top_hw / top_hd).max(0.5);
+                legend_specs.push((idx, primary_text, sub_text, key.is_modifier, aspect));
+            }
+        }
+
+        // Build/cache the 1024×1024 8×8 3D UV Legend Atlas mesh ONLY when layout, layer, keymap, or font atlas changes!
+        let font_res = ui.fonts_mut(|f| f.font_image_resolution());
+        let atlas_hash = hash_legend_specs(fx.deck_model, display_layer_idx, font_res, &legend_specs);
+        let need_rebuild = self
+            .cached_legend_mesh
+            .as_ref()
+            .map_or(true, |m| m.hash != atlas_hash);
+        if need_rebuild {
+            self.cached_legend_mesh = Some(Arc::new(build_legend_atlas_mesh(
+                ui,
+                atlas_hash,
+                &legend_specs,
+            )));
         }
 
         let painter = ui.painter_at(rect);
 
-        // 1. REAL GPU 3D DEPTH-BUFFERED POLYHEDRAL MESH DRAW PASS (hot-swaps deck VBO on demand!)
-        paint_cyber_mesh_3d(&painter, rect, &self.mesh_renderer, Arc::clone(&self.geometry), uniforms);
+        // 1. REAL GPU 3D 4× MSAA HDR POLYHEDRAL MESH + 3D UV LEGENDS + DESK SHADOW-CATCHER PASS!
+        paint_cyber_mesh_3d(
+            &painter,
+            rect,
+            &self.mesh_renderer,
+            Arc::clone(&self.geometry),
+            uniforms,
+            self.cached_legend_mesh.clone(),
+        );
 
-        // 2. Depth-sorted keycap legends (with tap + hold sub-legends!), homing bars, and 3D Holo Finger Arcs
+        // 2. Depth-aware hover/click picking & Holo Finger Guide Arcs (legends & homing bars are now REAL 3D!)
         let est_key_px = (rect.width() / 22.0).clamp(24.0, 40.0);
-        let base_font = (est_key_px * 0.39).round().clamp(11.0, 15.0);
-        let mod_font = (base_font * 0.62).round().clamp(8.0, 10.5);
-        let sub_font = (base_font * 0.48).round().clamp(7.0, 8.5);
-        let font_main = FontId::monospace(base_font);
-        let font_mod = FontId::monospace(mod_font);
-        let font_sub = FontId::monospace(sub_font);
-
         let hover_pos = if focus_dim < 0.30 {
             response.hover_pos().or_else(|| response.interact_pointer_pos())
         } else {
             None
         };
         let mut hovered_key: Option<usize> = None;
-        let mut legend_queue: Vec<(f32, Pos2, String, Option<String>, FontId, Color32, Color32)> =
-            Vec::with_capacity(layout.keys.len());
+        let mut hovered_z = f32::INFINITY;
 
         for (idx, key) in layout.keys.iter().enumerate() {
             let Some(pose) = self.geometry.key_pose(idx) else {
@@ -824,96 +921,17 @@ impl CyberKeyboard3D {
             if let Some((center_2d, ndc_z)) = project_world_to_rect(&mvp, top_world, rect) {
                 if let Some(hp) = hover_pos {
                     let hit_w = est_key_px * pose.width * 0.48;
-                    if (hp.x - center_2d.x).abs() < hit_w && (hp.y - center_2d.y).abs() < est_key_px * 0.46 {
+                    if (hp.x - center_2d.x).abs() < hit_w
+                        && (hp.y - center_2d.y).abs() < est_key_px * 0.46
+                        && ndc_z < hovered_z
+                    {
                         hovered_key = Some(idx);
+                        hovered_z = ndc_z;
                     }
                 }
 
-                let (primary_text, sub_text, is_dim_trans) = if let Some(b) = slot_binding {
-                    let dim_t = matches!(b.kind, BindingKind::Trans | BindingKind::None);
-                    let pri = if is_hold_target && b.kind == BindingKind::Held {
-                        "HOLD".to_string()
-                    } else {
-                        compact_cap_label(b.primary_label())
-                    };
-                    let sub = if is_hold_target && display_layer_idx > 0 && b.kind != BindingKind::Held {
-                        Some("HOLD".to_string())
-                    } else {
-                        b.secondary_hold_label().map(compact_cap_label)
-                    };
-                    (pri, sub, dim_t)
-                } else {
-                    (key.label.clone(), None, false)
-                };
-
-                let mut label_color = if is_expected && scaffold > 0.25 {
-                    Color32::from_rgb(8, 10, 14)
-                } else if is_dim_trans {
-                    with_alpha(palette.text_muted, 95)
-                } else if display_layer_idx > 0 {
-                    palette.text_primary
-                } else if use_custom {
-                    match pose.role {
-                        KeyRole::Alpha => rgb_u8_c32(dc.alpha_legend_rgb),
-                        KeyRole::Modifier => rgb_u8_c32(dc.mod_legend_rgb),
-                        KeyRole::Accent => with_alpha(contrast_legend(dc.accent_key_rgb), 205),
-                    }
-                } else if key.is_modifier {
-                    palette.text_secondary
-                } else {
-                    with_alpha(palette.text_primary, 232)
-                };
-
-                let sub_color = if is_expected && scaffold > 0.25 {
-                    Color32::from_rgb(16, 22, 30)
-                } else if is_hold_target {
-                    Color32::from_rgb(8, 12, 18)
-                } else if use_custom && pose.role == KeyRole::Alpha {
-                    with_alpha(palette.bg_void, 175)
-                } else {
-                    with_alpha(palette.accent_secondary, 210)
-                };
-
-                // Optional Mastery Blank Caps: fade mastered alpha legends cleanly into stealth blank caps
-                if fx.mastery_blank_caps
-                    && display_layer_idx == 0
-                    && !key.is_modifier
-                    && !is_expected
-                    && heat_override.is_none()
-                {
-                    label_color = scale_alpha(label_color, 0.12 + 0.88 * scaffold);
-                }
-
-                let is_long = primary_text.chars().count() > 2;
-                let fid = if key.is_modifier || is_long {
-                    font_mod.clone()
-                } else {
-                    font_main.clone()
-                };
-                legend_queue.push((ndc_z, center_2d, primary_text, sub_text, fid, label_color, sub_color));
-
-                // High-contrast tactile homing bars on F and J transformed in key-local 3D space!
-                if key.is_home_bump {
-                    let h_y = pose.cap_height + 0.012 - sp.depth.clamp(-0.05, 1.15) * 0.22;
-                    let p_l = pose.transform_point([-0.17, h_y, 0.23]);
-                    let p_r = pose.transform_point([0.17, h_y, 0.23]);
-                    if let (Some((hl, _)), Some((hr, _))) = (
-                        project_world_to_rect(&mvp, p_l, rect),
-                        project_world_to_rect(&mvp, p_r, rect),
-                    ) {
-                        let bar_col = if is_expected {
-                            Color32::from_rgb(10, 12, 16)
-                        } else if use_custom {
-                            blend(rgb_u8_c32(dc.alpha_legend_rgb), palette.accent_primary, 0.35)
-                        } else {
-                            palette.accent_primary
-                        };
-                        painter.line_segment([hl, hr], Stroke::new(2.0, bar_col));
-                    }
-                }
-
-                // Confidence-adaptive 3D target reticle + real Holo Finger Guide Arc from home-row anchor!
-                if is_expected && fx.fx_intensity > 0.1 && (scaffold > 0.12 || is_error_state) {
+                // Subtle 3D target bevel highlight + Holo Finger Guide Arc from home-row anchor
+                if is_expected && fx.fx_intensity > 0.1 && (scaffold > 0.14 || is_error_state) {
                     let cue_col = if is_hold_target && !is_tap_target {
                         palette.accent_secondary
                     } else if fx.finger_guides {
@@ -921,43 +939,30 @@ impl CyberKeyboard3D {
                     } else {
                         palette.accent_primary
                     };
-                    let pulse = 0.5 + 0.5 * (self.clock * 5.0).sin();
-                    let y_b = pose.cap_height - sp.depth.clamp(-0.05, 1.15) * 0.22;
-                    let y_t = y_b + 0.36 + 0.08 * pulse;
-                    let rx = pose.width * 0.36;
-                    let rz = pose.depth * 0.36;
+                    let y_b = pose.cap_height + 0.015 - sp.depth.clamp(-0.05, 1.15) * 0.22;
+                    let rx = pose.width * 0.42;
+                    let rz = pose.depth * 0.42;
                     let corners_b = [
                         pose.transform_point([-rx, y_b, -rz]),
                         pose.transform_point([rx, y_b, -rz]),
                         pose.transform_point([rx, y_b, rz]),
                         pose.transform_point([-rx, y_b, rz]),
                     ];
-                    let corners_t = [
-                        pose.transform_point([-rx, y_t, -rz]),
-                        pose.transform_point([rx, y_t, -rz]),
-                        pose.transform_point([rx, y_t, rz]),
-                        pose.transform_point([-rx, y_t, rz]),
-                    ];
-                    let beam_alpha = (68.0 * fx.fx_intensity * scaffold) as u8;
-                    let ring_alpha = (195.0 * fx.fx_intensity * scaffold) as u8;
+                    let ring_alpha = (185.0 * fx.fx_intensity * scaffold) as u8;
                     let mut ring = Vec::with_capacity(4);
-                    for i in 0..4 {
-                        if let (Some((bp, _)), Some((tp, _))) = (
-                            project_world_to_rect(&mvp, corners_b[i], rect),
-                            project_world_to_rect(&mvp, corners_t[i], rect),
-                        ) {
-                            painter.line_segment([bp, tp], Stroke::new(1.0, with_alpha(cue_col, beam_alpha)));
-                            ring.push(tp);
+                    for c3 in corners_b {
+                        if let Some((bp, _)) = project_world_to_rect(&mvp, c3, rect) {
+                            ring.push(bp);
                         }
                     }
                     if ring.len() == 4 {
                         painter.add(Shape::closed_line(
                             ring,
-                            Stroke::new(1.4, with_alpha(cue_col, ring_alpha)),
+                            Stroke::new(1.5, with_alpha(cue_col, ring_alpha)),
                         ));
                     }
 
-                    // 3D parabolic Holo Finger Guide Arc from home-row anchor to target tap key
+                    // Smooth 14-segment 3D parabolic Holo Finger Guide Arc from home-row anchor
                     if is_tap_target && fx.finger_guides && (scaffold > 0.25 || is_error_state) {
                         if let Some(anchor_code) = home_anchor_code(eff_finger) {
                             if let Some(a_idx) = layout.keys.iter().position(|k| k.code == anchor_code) {
@@ -965,10 +970,10 @@ impl CyberKeyboard3D {
                                     if let Some(a_pose) = self.geometry.key_pose(a_idx) {
                                         let p0 = a_pose.top_world(0.0);
                                         let p1 = pose.top_world(sp.depth);
-                                        let mut arc_pts = Vec::with_capacity(8);
-                                        for s in 0..=7 {
-                                            let t = (s as f32) / 7.0;
-                                            let lift = (t * std::f32::consts::PI).sin() * 0.72;
+                                        let mut arc_pts = Vec::with_capacity(15);
+                                        for s in 0..=14 {
+                                            let t = (s as f32) / 14.0;
+                                            let lift = (t * std::f32::consts::PI).sin() * 0.64;
                                             let wp = [
                                                 p0[0] + (p1[0] - p0[0]) * t,
                                                 p0[1] + (p1[1] - p0[1]) * t + lift,
@@ -979,10 +984,10 @@ impl CyberKeyboard3D {
                                             }
                                         }
                                         if arc_pts.len() >= 2 {
-                                            let arc_a = (155.0 * fx.fx_intensity * scaffold) as u8;
+                                            let arc_a = (135.0 * fx.fx_intensity * scaffold) as u8;
                                             painter.add(Shape::line(
                                                 arc_pts,
-                                                Stroke::new(1.6, with_alpha(cue_col, arc_a)),
+                                                Stroke::new(1.5, with_alpha(cue_col, arc_a)),
                                             ));
                                         }
                                     }
@@ -991,29 +996,6 @@ impl CyberKeyboard3D {
                         }
                     }
                 }
-            }
-        }
-
-        // Paint keycap legends back-to-front by NDC depth so front caps never lose legend legibility
-        legend_queue.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, pos, text, sub_opt, fid, col, sub_col) in legend_queue {
-            if let Some(sub) = sub_opt {
-                painter.text(
-                    Pos2::new(pos.x, pos.y - 3.6),
-                    Align2::CENTER_CENTER,
-                    &text,
-                    fid,
-                    col,
-                );
-                painter.text(
-                    Pos2::new(pos.x, pos.y + 5.8),
-                    Align2::CENTER_CENTER,
-                    &sub,
-                    font_sub.clone(),
-                    sub_col,
-                );
-            } else {
-                painter.text(pos, Align2::CENTER_CENTER, &text, fid, col);
             }
         }
 
@@ -1074,18 +1056,18 @@ impl CyberKeyboard3D {
             }
         }
 
-        // 4. Clean centered hardware, layer-chord & anatomical finger callout pill
+        // 4. Clean minimal target / chord indicator (measured width, no permanent orbit instruction clutter)
         if fx.finger_guides {
-            let cap_alpha = 1.0 - 0.55 * focus_dim.clamp(0.0, 1.0);
-            let target_part = if let (Some(km), Some(ov)) =
+            let cap_alpha = 1.0 - 0.65 * focus_dim.clamp(0.0, 1.0);
+            let tag_opt: Option<String> = if let (Some(km), Some(ov)) =
                 (active_km, layer_override.filter(|&i| i < active_km.map_or(0, |k| k.layers.len())))
             {
                 let lname = km
                     .layers
                     .get(ov)
-                    .map(|l| l.name.to_uppercase())
-                    .unwrap_or_else(|| format!("LAYER {ov}"));
-                format!("INSPECTING [{lname}]  ·  ")
+                    .map(|l| l.name.clone())
+                    .unwrap_or_else(|| format!("Layer {ov}"));
+                Some(format!("Layer {lname}  ·  {}", fx.deck_model.label()))
             } else if let Some(ref chord) = active_chord {
                 let finger_lbl = expected_idx
                     .and_then(|i| {
@@ -1094,30 +1076,30 @@ impl CyberKeyboard3D {
                             .and_then(|p| p.finger_override)
                             .or_else(|| layout.keys.get(i).map(|k| k.finger))
                     })
-                    .map(|f| f.label().to_uppercase())
+                    .map(|f| f.label().to_string())
                     .unwrap_or_default();
                 let target_ch = expected_char
                     .map(|c| {
                         if c == ' ' {
-                            "SPACE".to_string()
+                            "Space".to_string()
                         } else {
                             c.to_ascii_uppercase().to_string()
                         }
                     })
                     .unwrap_or_else(|| chord.tap_label.clone());
                 if chord.hold_labels.is_empty() {
-                    format!("TARGET [{target_ch}] · {finger_lbl}  ·  ")
+                    Some(format!("{target_ch}  ·  {finger_lbl}"))
                 } else {
                     let holds = chord.hold_labels.join(" + ");
                     let layer_prefix = if chord.layer_idx > 0 {
-                        format!("LAYER [{}] · ", chord.layer_name.to_uppercase())
+                        format!("{} · ", chord.layer_name)
                     } else {
                         String::new()
                     };
-                    format!(
-                        "{layer_prefix}HOLD [{holds}] + TAP [{}] -> [{target_ch}] · {finger_lbl}  ·  ",
-                        chord.tap_label.to_uppercase()
-                    )
+                    Some(format!(
+                        "{layer_prefix}Hold {holds} + {tap} → {target_ch}  ·  {finger_lbl}",
+                        tap = chord.tap_label
+                    ))
                 }
             } else {
                 expected_idx
@@ -1128,39 +1110,175 @@ impl CyberKeyboard3D {
                             .key_pose(i)
                             .and_then(|p| p.finger_override)
                             .unwrap_or(k.finger);
-                        format!("TARGET [{}] · {}  ·  ", k.label, f.label().to_uppercase())
+                        format!("{}  ·  {}", k.label, f.label())
                     })
-                    .unwrap_or_default()
             };
-            let tag = format!(
-                "{target_part}{}  ·  DRAG TO ORBIT · DBL-CLICK RESET",
-                fx.deck_model.label().to_uppercase()
-            );
-            let pill_w = (tag.len() as f32 * 6.3 + 22.0).min(rect.width() - 16.0);
-            let pill = egui::Rect::from_center_size(
-                Pos2::new(rect.center().x, rect.bottom() - 14.0),
-                Vec2::new(pill_w, 20.0),
-            );
-            painter.rect_filled(pill, 4.0, scale_alpha(with_alpha(palette.bg_void, 185), cap_alpha));
-            painter.rect_stroke(
-                pill,
-                4.0,
-                Stroke::new(1.0, scale_alpha(palette.border_subtle(), cap_alpha)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                pill.center(),
-                Align2::CENTER_CENTER,
-                tag,
-                FontId::monospace(10.0),
-                scale_alpha(palette.text_secondary, cap_alpha),
-            );
+            if let Some(tag) = tag_opt {
+                let fid = mono_medium(11.0);
+                let col = scale_alpha(palette.text_secondary, cap_alpha);
+                let galley = ui.fonts_mut(|f| f.layout_no_wrap(tag, fid, col));
+                let pill_w = (galley.size().x + 22.0).min(rect.width() - 16.0);
+                let pill = egui::Rect::from_center_size(
+                    Pos2::new(rect.center().x, rect.bottom() - 13.0),
+                    Vec2::new(pill_w, 22.0),
+                );
+                painter.rect_filled(
+                    pill,
+                    6.0,
+                    scale_alpha(with_alpha(palette.panel_bg, 200), cap_alpha),
+                );
+                painter.rect_stroke(
+                    pill,
+                    6.0,
+                    Stroke::new(1.0, scale_alpha(palette.border_subtle(), cap_alpha)),
+                    egui::StrokeKind::Inside,
+                );
+                let text_pos = Pos2::new(
+                    pill.center().x - galley.size().x * 0.5,
+                    pill.center().y - galley.size().y * 0.5,
+                );
+                painter.galley(text_pos, galley, col);
+            }
+        }
+
+        if response.hovered() && focus_dim < 0.25 {
+            response.clone().on_hover_text("Drag to orbit · Scroll to zoom · Double-click to reset");
         }
 
         if response.clicked() {
             self.last_clicked_key = hovered_key;
         }
         hovered_key
+    }
+}
+
+fn hash_legend_specs(
+    model: DeckModelId,
+    layer_idx: usize,
+    font_res: [usize; 2],
+    specs: &[(usize, String, Option<String>, bool, f32)],
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, model as u64 + 1);
+    mix(&mut h, layer_idx as u64 + 17);
+    mix(&mut h, font_res[0] as u64);
+    mix(&mut h, font_res[1] as u64);
+    for (idx, pri, sub, is_mod, aspect) in specs {
+        mix(&mut h, *idx as u64);
+        mix(&mut h, if *is_mod { 1 } else { 0 });
+        mix(&mut h, (*aspect * 100.0) as u64);
+        for &b in pri.as_bytes() {
+            mix(&mut h, b as u64);
+        }
+        mix(&mut h, 0xff);
+        if let Some(s) = sub {
+            for &b in s.as_bytes() {
+                mix(&mut h, b as u64);
+            }
+        }
+        mix(&mut h, 0xfe);
+    }
+    h
+}
+
+/// Tessellate all 64 keycap primary & hold sub-legends into a single `1024×1024` 8×8 UV Legend Atlas mesh
+/// using `egui`'s own live font texture (`TextureId::default()`) — ZERO extra crates, 0.00ms/frame cached!
+fn build_legend_atlas_mesh(
+    ui: &mut egui::Ui,
+    hash: u64,
+    specs: &[(usize, String, Option<String>, bool, f32)],
+) -> LegendAtlasMesh {
+    let ppp = ui.ctx().pixels_per_point();
+    let mut verts: Vec<LegendAtlasVertex> = Vec::with_capacity(2048);
+    let mut indices: Vec<u32> = Vec::with_capacity(3072);
+
+    let mut append_text = |text: &str,
+                           fid: FontId,
+                           cell_cx: f32,
+                           cell_cy: f32,
+                           max_w: f32,
+                           max_h: f32,
+                           key_aspect: f32,
+                           chan: [f32; 2]| {
+        if text.is_empty() {
+            return;
+        }
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), fid, Color32::WHITE));
+        let grect = galley.rect;
+        if grect.width() <= 0.1 || grect.height() <= 0.1 {
+            return;
+        }
+        let gcenter = grect.center();
+        let fit = ((max_w * key_aspect) / grect.width())
+            .min(max_h / grect.height())
+            .min(1.0);
+        let sx = fit / key_aspect;
+        let sy = fit;
+
+        let shape = egui::Shape::Text(egui::epaint::TextShape::new(
+            Pos2::ZERO,
+            galley,
+            Color32::WHITE,
+        ));
+        let clipped = vec![egui::epaint::ClippedShape {
+            clip_rect: egui::Rect::EVERYTHING,
+            shape,
+            transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
+        }];
+        let prims = ui.ctx().tessellate(clipped, ppp);
+        for cp in prims {
+            if let egui::epaint::Primitive::Mesh(mesh) = cp.primitive {
+                if mesh.texture_id != egui::TextureId::default() {
+                    continue;
+                }
+                let base = verts.len() as u32;
+                for v in &mesh.vertices {
+                    let ax = cell_cx + (v.pos.x - gcenter.x) * sx;
+                    let ay = cell_cy + (v.pos.y - gcenter.y) * sy;
+                    verts.push(LegendAtlasVertex {
+                        pos: [ax, ay],
+                        uv: [v.uv.x, v.uv.y],
+                        chan,
+                    });
+                }
+                for &i in &mesh.indices {
+                    indices.push(base + i);
+                }
+            }
+        }
+    };
+
+    for (idx, pri, sub_opt, is_mod, aspect) in specs {
+        if *idx >= 64 {
+            continue;
+        }
+        let col = (*idx & 7) as f32;
+        let row = (*idx >> 3) as f32;
+        let x0 = col * 128.0;
+        let y0 = row * 128.0;
+        let cx = x0 + 64.0;
+        let long_pri = pri.chars().count() > 2 || *is_mod;
+
+        if let Some(sub) = sub_opt {
+            let pri_fid = if long_pri { mono_semibold(30.0) } else { mono_semibold(40.0) };
+            let sub_fid = mono_medium(23.0);
+            // Primary sits cleanly in upper 34% of cap; sub sits at 65% (well above 3D homing bar at 84%!)
+            append_text(pri, pri_fid, cx, y0 + 42.0, 94.0, 44.0, *aspect, [1.0, 0.0]);
+            append_text(sub, sub_fid, cx, y0 + 82.0, 92.0, 28.0, *aspect, [0.0, 1.0]);
+        } else {
+            let pri_fid = if long_pri { mono_semibold(32.0) } else { mono_semibold(46.0) };
+            append_text(pri, pri_fid, cx, y0 + 60.0, 96.0, 56.0, *aspect, [1.0, 0.0]);
+        }
+    }
+
+    LegendAtlasMesh {
+        hash,
+        verts,
+        indices,
     }
 }
 
@@ -1198,12 +1316,12 @@ fn rgb_u8_c32(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-fn contrast_legend(bg: [u8; 3]) -> Color32 {
-    let luma = 0.299 * (bg[0] as f32) + 0.587 * (bg[1] as f32) + 0.114 * (bg[2] as f32);
-    if luma > 110.0 {
-        Color32::from_rgb(14, 16, 20)
+fn contrast_legend_c32(bg: Color32) -> Color32 {
+    let luma = 0.299 * (bg.r() as f32) + 0.587 * (bg.g() as f32) + 0.114 * (bg.b() as f32);
+    if luma > 118.0 {
+        Color32::from_rgb(15, 18, 22)
     } else {
-        Color32::from_rgb(240, 244, 248)
+        Color32::from_rgb(242, 245, 249)
     }
 }
 
