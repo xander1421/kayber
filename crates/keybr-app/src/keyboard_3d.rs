@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Align2, Color32, FontId, Pos2, Sense, Shape, Stroke, Vec2};
 use keybr_engine::keyboard::{Finger, KeyboardLayout};
+use keybr_engine::keymap::{BindingKind, CustomKeymap, ResolvedChord};
 use keybr_engine::lesson::LessonKeys;
 use keybr_engine::settings::{CameraPreset, CyberFxSettings, DeckModelId};
 
@@ -124,6 +125,54 @@ impl CyberKeyboard3D {
         if self.geometry.model != deck_model {
             self.geometry = Arc::new(DeckGeometry::build(deck_model, layout));
         }
+    }
+
+    pub fn geometry_slot_count(&self) -> usize {
+        self.geometry.matrix_slots.len()
+    }
+
+    pub fn pos_for_key_index(&self, key_idx: usize) -> Option<usize> {
+        self.geometry.pos_for_key_index(key_idx)
+    }
+
+    /// Resolve a typed character to `(primary_key_idx, held_trigger_key_indices)` respecting any
+    /// active multi-layer keymap whose key count matches the current 3D deck geometry.
+    pub fn resolve_key_for_char(
+        &self,
+        layout: &KeyboardLayout,
+        keymap: Option<&CustomKeymap>,
+        ch: char,
+    ) -> (Option<usize>, Vec<usize>) {
+        if let Some(km) = keymap {
+            if km.key_count() > 0 && km.key_count() == self.geometry.matrix_slots.len() {
+                if let Some(chord) = km.resolve_char(ch) {
+                    let primary = self.geometry.slot_key_index(chord.key_pos);
+                    let holds: Vec<usize> = chord
+                        .hold_positions
+                        .iter()
+                        .filter_map(|&p| self.geometry.slot_key_index(p))
+                        .collect();
+                    return (primary, holds);
+                }
+            }
+        }
+        (layout.find_char(ch).map(|(i, _)| i), Vec::new())
+    }
+
+    /// Resolve physical Backspace key index respecting any active multi-layer keymap.
+    pub fn resolve_backspace_key(
+        &self,
+        layout: &KeyboardLayout,
+        keymap: Option<&CustomKeymap>,
+    ) -> Option<usize> {
+        if let Some(km) = keymap {
+            if km.key_count() > 0 && km.key_count() == self.geometry.matrix_slots.len() {
+                if let Some(pos) = km.find_backspace_pos() {
+                    return self.geometry.slot_key_index(pos);
+                }
+            }
+        }
+        layout.keys.iter().position(|k| k.code == "Backspace")
     }
 
     pub fn destroy(&mut self, gl: &glow::Context) {
@@ -372,7 +421,49 @@ impl CyberKeyboard3D {
         focus_dim: f32,
         is_error_state: bool,
     ) -> Option<usize> {
+        self.show_with_keymap(
+            ui,
+            height,
+            layout,
+            lesson_keys,
+            heat_override,
+            expected_char,
+            combo_streak,
+            wpm_energy,
+            palette,
+            fx,
+            focus_dim,
+            is_error_state,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_keymap(
+        &mut self,
+        ui: &mut egui::Ui,
+        height: f32,
+        layout: &KeyboardLayout,
+        lesson_keys: Option<&LessonKeys>,
+        heat_override: Option<&HashMap<usize, f64>>,
+        expected_char: Option<char>,
+        combo_streak: usize,
+        wpm_energy: f32,
+        palette: CyberPalette,
+        fx: &CyberFxSettings,
+        focus_dim: f32,
+        is_error_state: bool,
+        custom_keymap: Option<&CustomKeymap>,
+        layer_override: Option<usize>,
+    ) -> Option<usize> {
         self.ensure_geometry(fx.deck_model, layout);
+
+        let active_km = custom_keymap.filter(|km| {
+            !km.layers.is_empty()
+                && km.key_count() > 0
+                && km.key_count() == self.geometry.matrix_slots.len()
+        });
 
         let desired_size = Vec2::new(ui.available_width().max(320.0), height);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
@@ -432,18 +523,61 @@ impl CyberKeyboard3D {
         let view = mat4_look_at(eye, target, [0.0, 1.0, 0.0]);
         let mvp = mat4_mul(proj, view);
 
-        let expected_target = expected_char.and_then(|c| layout.find_char(c));
-        let expected_idx = expected_target.map(|(i, _)| i);
-        let shift_needed = expected_target.map(|(_, s)| s).unwrap_or(false);
-        let shift_idx = if shift_needed {
-            let is_left = expected_idx
-                .and_then(|i| layout.keys.get(i))
-                .map(|k| k.finger.hand() == keybr_engine::keyboard::Hand::Left)
-                .unwrap_or(false);
-            let want = if is_left { "ShiftRight" } else { "ShiftLeft" };
-            layout.keys.iter().position(|k| k.code == want)
+        let active_chord: Option<ResolvedChord> = active_km
+            .zip(expected_char)
+            .and_then(|(km, c)| km.resolve_char(c));
+
+        let display_layer_idx: usize = if let Some(km) = active_km {
+            if let Some(ov) = layer_override.filter(|&i| i < km.layers.len()) {
+                ov
+            } else {
+                active_chord.as_ref().map(|c| c.layer_idx).unwrap_or(0)
+            }
         } else {
-            None
+            0
+        };
+
+        let (expected_idx, hold_indices): (Option<usize>, Vec<usize>) = if let Some(km) = active_km {
+            if let Some(ov) = layer_override.filter(|&i| i < km.layers.len()) {
+                // When inspecting a specific layer manually, highlight its trigger thumb(s)
+                let holds = km
+                    .layer_triggers(ov)
+                    .into_iter()
+                    .filter_map(|p| self.geometry.slot_key_index(p))
+                    .collect();
+                let exp = active_chord
+                    .as_ref()
+                    .filter(|c| c.layer_idx == ov)
+                    .and_then(|c| self.geometry.slot_key_index(c.key_pos));
+                (exp, holds)
+            } else if let Some(ref chord) = active_chord {
+                let exp = self.geometry.slot_key_index(chord.key_pos);
+                let holds = chord
+                    .hold_positions
+                    .iter()
+                    .filter_map(|&p| self.geometry.slot_key_index(p))
+                    .collect();
+                (exp, holds)
+            } else {
+                let fallback = expected_char.and_then(|c| layout.find_char(c)).map(|(i, _)| i);
+                (fallback, Vec::new())
+            }
+        } else {
+            let expected_target = expected_char.and_then(|c| layout.find_char(c));
+            let exp_idx = expected_target.map(|(i, _)| i);
+            let shift_needed = expected_target.map(|(_, s)| s).unwrap_or(false);
+            let mut holds = Vec::new();
+            if shift_needed {
+                let is_left = exp_idx
+                    .and_then(|i| layout.keys.get(i))
+                    .map(|k| k.finger.hand() == keybr_engine::keyboard::Hand::Left)
+                    .unwrap_or(false);
+                let want = if is_left { "ShiftRight" } else { "ShiftLeft" };
+                if let Some(si) = layout.keys.iter().position(|k| k.code == want) {
+                    holds.push(si);
+                }
+            }
+            (exp_idx, holds)
         };
 
         let dc = &fx.deck_colors;
@@ -517,8 +651,22 @@ impl CyberKeyboard3D {
                 break;
             }
             let sp = self.springs.get(idx).unwrap_or(&default_spring);
-            let is_expected = expected_idx == Some(idx) || shift_idx == Some(idx);
-            let scaffold = key_scaffold(key.normal, is_expected);
+            let slot_binding = active_km.and_then(|km| {
+                let pos = self.geometry.pos_for_key_index(idx)?;
+                km.layers.get(display_layer_idx)?.keys.get(pos)
+            });
+            let eff_char = slot_binding
+                .map(|b| b.output_char())
+                .unwrap_or(key.normal);
+
+            let is_tap_target = expected_idx == Some(idx);
+            let is_hold_target = hold_indices.contains(&idx);
+            let is_expected = is_tap_target || is_hold_target;
+            let scaffold = if display_layer_idx > 0 || is_hold_target {
+                1.0
+            } else {
+                key_scaffold(eff_char, is_expected)
+            };
             let role = self
                 .geometry
                 .key_pose(idx)
@@ -538,14 +686,28 @@ impl CyberKeyboard3D {
             let mut tint = base_cap;
             let mut glow = if use_custom && role == KeyRole::Accent { 0.36 } else { 0.04f32 };
 
-            if let Some(heat_map) = heat_override {
+            // On non-base layers, dim transparent/none keys so real layer bindings stand out cleanly
+            if display_layer_idx > 0 {
+                if let Some(b) = slot_binding {
+                    if matches!(b.kind, BindingKind::Trans | BindingKind::None) {
+                        tint = blend(base_cap, palette.key_locked, 0.56);
+                        glow = 0.01;
+                    } else if b.kind == BindingKind::Held {
+                        tint = blend(base_cap, palette.accent_secondary, 0.45);
+                        glow = 0.55;
+                    } else {
+                        tint = blend(base_cap, palette.accent_secondary, 0.16);
+                        glow = 0.14;
+                    }
+                }
+            } else if let Some(heat_map) = heat_override {
                 if let Some(&h) = heat_map.get(&key.index) {
                     let hc = lerp_color(palette.accent_secondary, palette.accent_primary, h as f32);
                     tint = blend(base_cap, hc, (0.16 + h * 0.56) as f32);
                     glow = 0.10 + (h as f32) * 0.60;
                 }
             } else if fx.show_heatmap_on_deck {
-                if let (Some(lk_map), Some(ch)) = (lesson_keys, key.normal) {
+                if let (Some(lk_map), Some(ch)) = (lesson_keys, eff_char) {
                     if let Some(lk) = lk_map.find(ch as u32) {
                         let cc = palette.confidence_color(lk.confidence, lk.is_included);
                         if !lk.is_included {
@@ -574,7 +736,12 @@ impl CyberKeyboard3D {
                 tint = blend(tint, palette.danger, sp.err_glow * 0.68);
                 glow = glow.max(sp.err_glow * 0.95);
             }
-            if is_expected {
+            if is_hold_target {
+                let pulse = 0.65 + 0.35 * (self.clock * 4.5).sin();
+                tint = blend(tint, palette.accent_secondary, 0.52 + 0.18 * pulse);
+                glow = glow.max(0.72 + 0.26 * pulse);
+            }
+            if is_tap_target {
                 let strength = 0.20 + 0.80 * scaffold;
                 let pulse = 0.65 + 0.35 * (self.clock * 5.0).sin();
                 tint = blend(tint, palette.accent_primary, (0.48 + 0.18 * pulse) * strength);
@@ -592,16 +759,19 @@ impl CyberKeyboard3D {
         // 1. REAL GPU 3D DEPTH-BUFFERED POLYHEDRAL MESH DRAW PASS (hot-swaps deck VBO on demand!)
         paint_cyber_mesh_3d(&painter, rect, &self.mesh_renderer, Arc::clone(&self.geometry), uniforms);
 
-        // 2. Depth-sorted keycap legends, high-contrast homing bars, and 3D Holo Finger Guide Arcs!
+        // 2. Depth-sorted keycap legends (with tap + hold sub-legends!), homing bars, and 3D Holo Finger Arcs
         let est_key_px = (rect.width() / 22.0).clamp(24.0, 40.0);
         let base_font = (est_key_px * 0.39).round().clamp(11.0, 15.0);
         let mod_font = (base_font * 0.64).round().clamp(8.5, 10.5);
+        let sub_font = (base_font * 0.54).round().clamp(7.5, 9.0);
         let font_main = FontId::monospace(base_font);
         let font_mod = FontId::monospace(mod_font);
+        let font_sub = FontId::monospace(sub_font);
 
         let hover_pos = if focus_dim < 0.30 { response.hover_pos() } else { None };
         let mut hovered_key: Option<usize> = None;
-        let mut legend_queue: Vec<(f32, Pos2, &str, FontId, Color32)> = Vec::with_capacity(layout.keys.len());
+        let mut legend_queue: Vec<(f32, Pos2, String, Option<String>, FontId, Color32, Color32)> =
+            Vec::with_capacity(layout.keys.len());
 
         for (idx, key) in layout.keys.iter().enumerate() {
             let Some(pose) = self.geometry.key_pose(idx) else {
@@ -609,8 +779,21 @@ impl CyberKeyboard3D {
             };
             let sp = self.springs.get(idx).unwrap_or(&default_spring);
             let top_world = pose.top_world(sp.depth);
-            let is_expected = expected_idx == Some(idx) || shift_idx == Some(idx);
-            let scaffold = key_scaffold(key.normal, is_expected);
+            let slot_binding = active_km.and_then(|km| {
+                let pos = self.geometry.pos_for_key_index(idx)?;
+                km.layers.get(display_layer_idx)?.keys.get(pos)
+            });
+            let eff_char = slot_binding
+                .map(|b| b.output_char())
+                .unwrap_or(key.normal);
+            let is_tap_target = expected_idx == Some(idx);
+            let is_hold_target = hold_indices.contains(&idx);
+            let is_expected = is_tap_target || is_hold_target;
+            let scaffold = if display_layer_idx > 0 || is_hold_target {
+                1.0
+            } else {
+                key_scaffold(eff_char, is_expected)
+            };
             let eff_finger = pose.finger_override.unwrap_or(key.finger);
 
             if let Some((center_2d, ndc_z)) = project_world_to_rect(&mvp, top_world, rect) {
@@ -621,8 +804,29 @@ impl CyberKeyboard3D {
                     }
                 }
 
+                let (primary_text, sub_text, is_dim_trans) = if let Some(b) = slot_binding {
+                    let dim_t = matches!(b.kind, BindingKind::Trans | BindingKind::None);
+                    let pri = if is_hold_target && b.kind == BindingKind::Held {
+                        "HOLD".to_string()
+                    } else {
+                        compact_cap_label(b.primary_label())
+                    };
+                    let sub = if is_hold_target && display_layer_idx > 0 && b.kind != BindingKind::Held {
+                        Some("HOLD".to_string())
+                    } else {
+                        b.secondary_hold_label().map(compact_cap_label)
+                    };
+                    (pri, sub, dim_t)
+                } else {
+                    (key.label.clone(), None, false)
+                };
+
                 let mut label_color = if is_expected && scaffold > 0.25 {
                     Color32::from_rgb(8, 10, 14)
+                } else if is_dim_trans {
+                    with_alpha(palette.text_muted, 95)
+                } else if display_layer_idx > 0 {
+                    palette.text_primary
                 } else if use_custom {
                     match pose.role {
                         KeyRole::Alpha => rgb_u8_c32(dc.alpha_legend_rgb),
@@ -635,17 +839,33 @@ impl CyberKeyboard3D {
                     with_alpha(palette.text_primary, 232)
                 };
 
+                let sub_color = if is_expected && scaffold > 0.25 {
+                    Color32::from_rgb(16, 22, 30)
+                } else if is_hold_target {
+                    Color32::from_rgb(8, 12, 18)
+                } else if use_custom && pose.role == KeyRole::Alpha {
+                    with_alpha(palette.bg_void, 175)
+                } else {
+                    with_alpha(palette.accent_secondary, 210)
+                };
+
                 // Optional Mastery Blank Caps: fade mastered alpha legends cleanly into stealth blank caps
-                if fx.mastery_blank_caps && !key.is_modifier && !is_expected && heat_override.is_none() {
+                if fx.mastery_blank_caps
+                    && display_layer_idx == 0
+                    && !key.is_modifier
+                    && !is_expected
+                    && heat_override.is_none()
+                {
                     label_color = scale_alpha(label_color, 0.12 + 0.88 * scaffold);
                 }
 
-                let fid = if key.is_modifier {
+                let is_long = primary_text.chars().count() > 2;
+                let fid = if key.is_modifier || is_long {
                     font_mod.clone()
                 } else {
                     font_main.clone()
                 };
-                legend_queue.push((ndc_z, center_2d, &key.label, fid, label_color));
+                legend_queue.push((ndc_z, center_2d, primary_text, sub_text, fid, label_color, sub_color));
 
                 // High-contrast tactile homing bars on F and J transformed in key-local 3D space!
                 if key.is_home_bump {
@@ -669,7 +889,9 @@ impl CyberKeyboard3D {
 
                 // Confidence-adaptive 3D target reticle + real Holo Finger Guide Arc from home-row anchor!
                 if is_expected && fx.fx_intensity > 0.1 && (scaffold > 0.12 || is_error_state) {
-                    let cue_col = if fx.finger_guides {
+                    let cue_col = if is_hold_target && !is_tap_target {
+                        palette.accent_secondary
+                    } else if fx.finger_guides {
                         finger_color(eff_finger, palette)
                     } else {
                         palette.accent_primary
@@ -710,8 +932,8 @@ impl CyberKeyboard3D {
                         ));
                     }
 
-                    // 3D parabolic Holo Finger Guide Arc from home-row anchor to target key
-                    if fx.finger_guides && (scaffold > 0.25 || is_error_state) {
+                    // 3D parabolic Holo Finger Guide Arc from home-row anchor to target tap key
+                    if is_tap_target && fx.finger_guides && (scaffold > 0.25 || is_error_state) {
                         if let Some(anchor_code) = home_anchor_code(eff_finger) {
                             if let Some(a_idx) = layout.keys.iter().position(|k| k.code == anchor_code) {
                                 if a_idx != idx {
@@ -749,38 +971,57 @@ impl CyberKeyboard3D {
 
         // Paint keycap legends back-to-front by NDC depth so front caps never lose legend legibility
         legend_queue.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, pos, text, fid, col) in legend_queue {
-            painter.text(pos, Align2::CENTER_CENTER, text, fid, col);
+        for (_, pos, text, sub_opt, fid, col, sub_col) in legend_queue {
+            if let Some(sub) = sub_opt {
+                painter.text(
+                    Pos2::new(pos.x, pos.y - 3.0),
+                    Align2::CENTER_CENTER,
+                    &text,
+                    fid,
+                    col,
+                );
+                painter.text(
+                    Pos2::new(pos.x, pos.y + 6.0),
+                    Align2::CENTER_CENTER,
+                    &sub,
+                    font_sub.clone(),
+                    sub_col,
+                );
+            } else {
+                painter.text(pos, Align2::CENTER_CENTER, &text, fid, col);
+            }
         }
 
-        // Unmapped key callout when practicing numbers/code symbols on a 34/38-key split deck
-        if let Some(e_idx) = expected_idx {
-            if self.geometry.key_pose(e_idx).is_none() {
-                if let Some(k) = layout.keys.get(e_idx) {
-                    let msg = format!(
-                        "LAYER KEY (NOT ON {}): [{}] · {}",
-                        fx.deck_model.label().to_uppercase(),
-                        k.label,
-                        k.finger.label().to_uppercase()
-                    );
-                    let pill = egui::Rect::from_center_size(
-                        Pos2::new(rect.center().x, rect.top() + 18.0),
-                        Vec2::new((msg.len() as f32 * 6.8 + 20.0).min(rect.width() - 24.0), 22.0),
-                    );
-                    painter.rect_filled(pill, 4.0, with_alpha(palette.panel_bg_elevated, 225));
-                    painter.rect_stroke(
-                        pill,
-                        4.0,
-                        Stroke::new(1.0, palette.border_focus()),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.text(
-                        pill.center(),
-                        Align2::CENTER_CENTER,
-                        msg,
-                        FontId::monospace(10.5),
-                        palette.accent_primary,
-                    );
+        // Unmapped key callout when practicing numbers/code symbols on a compact split deck without a matching keymap
+        if active_chord.is_none() {
+            if let Some(e_idx) = expected_idx {
+                if self.geometry.key_pose(e_idx).is_none() {
+                    if let Some(k) = layout.keys.get(e_idx) {
+                        let msg = format!(
+                            "LAYER KEY (NOT ON {}): [{}] · {}",
+                            fx.deck_model.label().to_uppercase(),
+                            k.label,
+                            k.finger.label().to_uppercase()
+                        );
+                        let pill = egui::Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.top() + 18.0),
+                            Vec2::new((msg.len() as f32 * 6.8 + 20.0).min(rect.width() - 24.0), 22.0),
+                        );
+                        painter.rect_filled(pill, 4.0, with_alpha(palette.panel_bg_elevated, 225));
+                        painter.rect_stroke(
+                            pill,
+                            4.0,
+                            Stroke::new(1.0, palette.border_focus()),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            pill.center(),
+                            Align2::CENTER_CENTER,
+                            msg,
+                            FontId::monospace(10.5),
+                            palette.accent_primary,
+                        );
+                    }
                 }
             }
         }
@@ -808,20 +1049,64 @@ impl CyberKeyboard3D {
             }
         }
 
-        // 4. Clean centered hardware & anatomical finger callout pill (unboxed stage — no edge brackets!)
+        // 4. Clean centered hardware, layer-chord & anatomical finger callout pill
         if fx.finger_guides {
             let cap_alpha = 1.0 - 0.55 * focus_dim.clamp(0.0, 1.0);
-            let target_part = expected_idx
-                .and_then(|i| layout.keys.get(i).map(|k| (i, k)))
-                .map(|(i, k)| {
-                    let f = self
-                        .geometry
-                        .key_pose(i)
-                        .and_then(|p| p.finger_override)
-                        .unwrap_or(k.finger);
-                    format!("TARGET [{}] · {}  ·  ", k.label, f.label().to_uppercase())
-                })
-                .unwrap_or_default();
+            let target_part = if let (Some(km), Some(ov)) =
+                (active_km, layer_override.filter(|&i| i < active_km.map_or(0, |k| k.layers.len())))
+            {
+                let lname = km
+                    .layers
+                    .get(ov)
+                    .map(|l| l.name.to_uppercase())
+                    .unwrap_or_else(|| format!("LAYER {ov}"));
+                format!("INSPECTING [{lname}]  ·  ")
+            } else if let Some(ref chord) = active_chord {
+                let finger_lbl = expected_idx
+                    .and_then(|i| {
+                        self.geometry
+                            .key_pose(i)
+                            .and_then(|p| p.finger_override)
+                            .or_else(|| layout.keys.get(i).map(|k| k.finger))
+                    })
+                    .map(|f| f.label().to_uppercase())
+                    .unwrap_or_default();
+                let target_ch = expected_char
+                    .map(|c| {
+                        if c == ' ' {
+                            "SPACE".to_string()
+                        } else {
+                            c.to_ascii_uppercase().to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| chord.tap_label.clone());
+                if chord.hold_labels.is_empty() {
+                    format!("TARGET [{target_ch}] · {finger_lbl}  ·  ")
+                } else {
+                    let holds = chord.hold_labels.join(" + ");
+                    let layer_prefix = if chord.layer_idx > 0 {
+                        format!("LAYER [{}] · ", chord.layer_name.to_uppercase())
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{layer_prefix}HOLD [{holds}] + TAP [{}] -> [{target_ch}] · {finger_lbl}  ·  ",
+                        chord.tap_label.to_uppercase()
+                    )
+                }
+            } else {
+                expected_idx
+                    .and_then(|i| layout.keys.get(i).map(|k| (i, k)))
+                    .map(|(i, k)| {
+                        let f = self
+                            .geometry
+                            .key_pose(i)
+                            .and_then(|p| p.finger_override)
+                            .unwrap_or(k.finger);
+                        format!("TARGET [{}] · {}  ·  ", k.label, f.label().to_uppercase())
+                    })
+                    .unwrap_or_default()
+            };
             let tag = format!(
                 "{target_part}{}  ·  DRAG TO ORBIT · DBL-CLICK RESET",
                 fx.deck_model.label().to_uppercase()
@@ -901,5 +1186,39 @@ pub fn finger_color(finger: Finger, palette: CyberPalette) -> Color32 {
         Finger::LeftMiddle | Finger::RightMiddle => palette.success,
         Finger::LeftIndex | Finger::RightIndex => palette.accent_secondary,
         Finger::LeftThumb | Finger::RightThumb => palette.accent_primary,
+    }
+}
+
+/// Shorten verbose ZMK / keymap-drawer labels strictly for crisp 3D keycap face rendering.
+fn compact_cap_label(raw: &str) -> String {
+    let s = raw.trim();
+    match s.to_ascii_uppercase().as_str() {
+        "STUDIO UNLOCK" => "UNLK".into(),
+        "BOOT LOADER" | "BOOTLOADER" => "BOOT".into(),
+        "PLAY PAUSE" => "PLAY".into(),
+        "BT CLR" => "BTx".into(),
+        "BT NXT" => "BT+".into(),
+        "BT PRV" => "BT-".into(),
+        "OUT TOG" => "OUT".into(),
+        "VOL DN" => "V-".into(),
+        "VOL UP" => "V+".into(),
+        "PG UP" => "PgU".into(),
+        "PG DN" => "PgD".into(),
+        "LSHFT" | "RSHFT" | "SHIFT" => "SHFT".into(),
+        "SPACE" => "SPC".into(),
+        "BSPC" | "BACKSPACE" => "BKSP".into(),
+        "LEFT" => "←".into(),
+        "RIGHT" => "→".into(),
+        "UP" => "↑".into(),
+        "DOWN" => "↓".into(),
+        "KP +" => "+".into(),
+        "KP -" => "-".into(),
+        "KP *" => "*".into(),
+        "KP /" => "/".into(),
+        other if other.starts_with("KP ") && other.len() == 4 => other[3..].to_string(),
+        _ if s.starts_with("AltGr+") => format!("AG{}", &s[6..].trim()),
+        _ if s.starts_with("Sft+ AltGr+") => format!("SA{}", &s[11..].trim()),
+        _ if s.chars().count() > 5 => s.chars().take(4).collect(),
+        _ => s.to_string(),
     }
 }

@@ -96,11 +96,15 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         .hint_text("Optional: paste custom prose or code to analyze layout heat live..."),
                 );
             });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            crate::pages::practice::show_keymap_loader_controls(app, ui, palette);
         });
 
         ui.add_space(10.0);
 
-        // 2. Unboxed Centered 3D Key Frequency Heatmap (consistent floating Tier 3 hardware stage!)
+        // 2. Unboxed Centered 3D Key Frequency Heatmap (with live custom keymap layers when loaded!)
         ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new(format!(
@@ -112,7 +116,10 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 .color(palette.text_secondary),
             );
         });
-        app.keyboard_3d.show(
+        if crate::pages::practice::show_keymap_layer_bar(app, ui, palette, 1.0) {
+            ui.add_space(4.0);
+        }
+        app.keyboard_3d.show_with_keymap(
             ui,
             280.0,
             &selected_entry.1,
@@ -123,6 +130,10 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             0.30,
             palette,
             &app.profile.settings.cyber_fx,
+            0.0,
+            false,
+            app.profile.active_keymap(),
+            app.keymap_layer_override,
         );
 
         ui.add_space(10.0);

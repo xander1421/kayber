@@ -7,9 +7,10 @@ use egui::{Align2, FontId, Key, Margin, Pos2, RichText, Stroke, Vec2};
 use keybr_engine::build_model_for_language;
 use keybr_engine::corpus::{LanguageId, typing_quotes};
 use keybr_engine::keyboard::{Finger, KeyboardLayout, LayoutId};
+use keybr_engine::keymap::CustomKeymap;
 use keybr_engine::lesson::{
-    LessonKeys, TypingTestSource, compute_lesson_keys, effective_target_wpm,
-    generate_lesson_text_adaptive, generate_typing_test_text_from_source,
+    LessonKeys, LessonType, TypingTestSource, compute_lesson_keys, effective_target_wpm,
+    generate_lesson_text_for_keymap, generate_typing_test_text_from_source,
 };
 use keybr_engine::phonetic::PhoneticModel;
 use keybr_engine::race::{CyberRace, GhostReplay, RacePhase};
@@ -172,6 +173,10 @@ pub struct KeybrApp {
     pub profile_selected_cp: Option<u32>,
     pub layout_preview_id: LayoutId,
     pub layout_compare_text: String,
+    pub keymap_layer_override: Option<usize>,
+    pub keymap_paste_buffer: String,
+    pub show_keymap_paste: bool,
+    pub keymap_status: String,
     pub hs_filter_layout: Option<LayoutId>,
     pub hs_filter_mode: Option<TextKind>,
     pub hs_sort_by_wpm: bool,
@@ -201,11 +206,55 @@ pub struct KeybrApp {
 
 impl KeybrApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let profile: ProfileState = cc
+        #[allow(unused_mut)]
+        let mut profile: ProfileState = cc
             .storage
             .and_then(|s| s.get_string(STORAGE_KEY))
             .and_then(|raw| ProfileState::from_json(&raw).ok())
             .unwrap_or_default();
+
+        let mut keymap_status = String::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if profile.keymap_path.is_empty() {
+                if let Some(default_path) = default_totem_keymap_path() {
+                    profile.keymap_path = default_path;
+                }
+            }
+            if !profile.keymap_path.is_empty() {
+                let expanded = expand_tilde(&profile.keymap_path);
+                if let Ok(raw) = std::fs::read_to_string(&expanded) {
+                    let hint = std::path::Path::new(&expanded)
+                        .file_stem()
+                        .and_then(|s| s.to_str());
+                    match CustomKeymap::parse(&raw, hint) {
+                        Ok(km) => {
+                            keymap_status = format!(
+                                "Loaded {} ({} layers · {} keys) from {}",
+                                km.name,
+                                km.layers.len(),
+                                km.key_count(),
+                                profile.keymap_path
+                            );
+                            profile.custom_keymap = Some(km);
+                        }
+                        Err(e) => {
+                            keymap_status = format!("Keymap parse warning: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        if keymap_status.is_empty() {
+            if let Some(ref km) = profile.custom_keymap {
+                keymap_status = format!(
+                    "Loaded {} ({} layers · {} keys)",
+                    km.name,
+                    km.layers.len(),
+                    km.key_count()
+                );
+            }
+        }
 
         let shader_renderer = cc.gl.as_ref().and_then(|gl| match CyberShaderRenderer::new(gl) {
             Ok(r) => Some(r),
@@ -243,12 +292,13 @@ impl KeybrApp {
             .unwrap_or(profile.settings.lesson.target_wpm * 5.0);
         let mut book_cursor = profile.book_word_cursor;
         let mut custom_cursor = profile.custom_word_cursor;
-        let practice_text = generate_lesson_text_adaptive(
+        let practice_text = generate_lesson_text_for_keymap(
             &model,
             &lesson_keys,
             Some(&bigram_stats),
             &[],
             &[],
+            profile.active_keymap(),
             recent_cpm,
             now_unix,
             &profile.settings.lesson,
@@ -348,6 +398,10 @@ impl KeybrApp {
             race_was_pb: false,
             profile_selected_cp: None,
             layout_compare_text: String::new(),
+            keymap_layer_override: None,
+            keymap_paste_buffer: String::new(),
+            show_keymap_paste: false,
+            keymap_status,
             hs_filter_layout: None,
             hs_filter_mode: None,
             hs_sort_by_wpm: false,
@@ -442,12 +496,18 @@ impl KeybrApp {
             self.effective_target_wpm() * 5.0
         };
         let now_unix = self.now_unix_ms();
-        let text = generate_lesson_text_adaptive(
+        let active_km = self
+            .profile
+            .keymap_enabled
+            .then_some(self.profile.custom_keymap.as_ref())
+            .flatten();
+        let text = generate_lesson_text_for_keymap(
             &self.model,
             &self.lesson_keys,
             Some(&self.bigram_stats),
             &self.remediation_words,
             &self.active_drill_chars,
+            active_km,
             recent_cpm,
             now_unix,
             &self.profile.settings.lesson,
@@ -458,6 +518,81 @@ impl KeybrApp {
         self.remediation_words.clear();
         self.word_had_error = false;
         self.practice_input = TextInput::new(&text, self.profile.settings.input);
+    }
+
+    /// Load and parse a `keymap-drawer` YAML or ZMK `.keymap` file from disk (native builds).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_keymap_from_path(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            self.keymap_status = "Enter a path to keymap.yaml or .keymap first.".to_string();
+            return;
+        }
+        let expanded = expand_tilde(trimmed);
+        match std::fs::read_to_string(&expanded) {
+            Ok(raw) => {
+                let hint = std::path::Path::new(&expanded)
+                    .file_stem()
+                    .and_then(|s| s.to_str());
+                self.profile.keymap_path = trimmed.to_string();
+                self.load_keymap_from_text(&raw, hint);
+            }
+            Err(err) => {
+                self.keymap_status = format!("Failed to read {trimmed}: {err}");
+            }
+        }
+    }
+
+    /// Parse and activate a `keymap-drawer` YAML or ZMK `.keymap` string (native + WASM).
+    pub fn load_keymap_from_text(&mut self, raw: &str, name_hint: Option<&str>) {
+        match CustomKeymap::parse(raw, name_hint) {
+            Ok(km) => {
+                let count = km.key_count();
+                let layers = km.layers.len();
+                let name = km.name.clone();
+                // Auto-match compact deck geometry if user loaded a 38/34/42-key map
+                if count == 38 && self.keyboard_3d.geometry_slot_count() != 38 {
+                    self.profile.settings.cyber_fx.deck_model = DeckModelId::TotemSplit38;
+                } else if count == 42 && self.keyboard_3d.geometry_slot_count() != 42 {
+                    self.profile.settings.cyber_fx.deck_model = DeckModelId::Corne42;
+                } else if count == 34 && self.keyboard_3d.geometry_slot_count() != 34 {
+                    self.profile.settings.cyber_fx.deck_model = DeckModelId::Sweep34;
+                }
+                self.profile.custom_keymap = Some(km);
+                self.profile.keymap_enabled = true;
+                self.keymap_layer_override = None;
+                self.keymap_status = format!("Loaded {name} ({layers} layers · {count} keys)");
+                if self.profile.settings.lesson.lesson_type == LessonType::Symbols {
+                    self.regenerate_practice_lesson();
+                }
+            }
+            Err(err) => {
+                self.keymap_status = format!("Parse error: {err}");
+            }
+        }
+    }
+
+    pub fn load_builtin_totem_keymap(&mut self) {
+        let km = CustomKeymap::builtin_totem_38();
+        self.profile.settings.cyber_fx.deck_model = DeckModelId::TotemSplit38;
+        self.keymap_status = format!(
+            "Loaded built-in {} ({} layers · {} keys)",
+            km.name,
+            km.layers.len(),
+            km.key_count()
+        );
+        self.profile.custom_keymap = Some(km);
+        self.profile.keymap_enabled = true;
+        self.keymap_layer_override = None;
+        if self.profile.settings.lesson.lesson_type == LessonType::Symbols {
+            self.regenerate_practice_lesson();
+        }
+    }
+
+    pub fn clear_custom_keymap(&mut self) {
+        self.profile.custom_keymap = None;
+        self.keymap_layer_override = None;
+        self.keymap_status = "Cleared custom keymap (using standard layout).".to_string();
     }
 
     pub fn reset_typing_test(&mut self) {
@@ -573,7 +708,10 @@ impl KeybrApp {
                     }
                     self.last_input_clock = self.clock;
                     self.audio.play_backspace(self.profile.settings.cyber_fx.sound_enabled);
-                    if let Some(bk_idx) = self.layout.keys.iter().position(|k| k.code == "Backspace") {
+                    if let Some(bk_idx) = self
+                        .keyboard_3d
+                        .resolve_backspace_key(&self.layout, self.profile.active_keymap())
+                    {
                         self.keyboard_3d.trigger_neutral_key(&self.layout, bk_idx);
                     }
                     let target_input = match self.page {
@@ -640,7 +778,14 @@ impl KeybrApp {
         };
 
         self.last_input_clock = self.clock;
-        let key_idx_opt = self.layout.find_char(ch).map(|(i, _)| i);
+        let (key_idx_opt, hold_idxs) = self.keyboard_3d.resolve_key_for_char(
+            &self.layout,
+            self.profile.active_keymap(),
+            ch,
+        );
+        for h_idx in hold_idxs {
+            self.keyboard_3d.trigger_neutral_key(&self.layout, h_idx);
+        }
 
         match feedback {
             Feedback::Failed => {
@@ -1051,7 +1196,14 @@ impl KeybrApp {
                     if now_done > self.replay_last_step_idx {
                         let fx_cfg = self.profile.settings.cyber_fx.clone();
                         for ev in &replay.events[self.replay_last_step_idx..now_done] {
-                            let k_idx_opt = self.layout.find_char(ev.ch).map(|(i, _)| i);
+                            let (k_idx_opt, hold_idxs) = self.keyboard_3d.resolve_key_for_char(
+                                &self.layout,
+                                self.profile.active_keymap(),
+                                ev.ch,
+                            );
+                            for h_idx in hold_idxs {
+                                self.keyboard_3d.trigger_neutral_key(&self.layout, h_idx);
+                            }
                             if let Some(k_idx) = k_idx_opt {
                                 self.keyboard_3d.trigger_key(
                                     &self.layout,
@@ -1450,4 +1602,29 @@ fn paint_local_ad_slot(ui: &mut egui::Ui, slot_id: &str, label: &str, palette: C
         FontId::monospace(9.0),
         with_alpha(palette.accent_secondary, 140),
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_totem_keymap_path() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    for rel in [
+        ".config/totem-overlay/keymap.yaml",
+        ".config/keybr-rs/keymap.yaml",
+    ] {
+        let full = std::path::Path::new(&home).join(rel);
+        if full.is_file() {
+            return Some(format!("~/{rel}"));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{home}/{rest}");
+        }
+    }
+    path.to_string()
 }

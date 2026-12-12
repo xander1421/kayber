@@ -80,12 +80,22 @@ pub struct DeckGeometry {
     pub model: DeckModelId,
     /// Sparse table indexed by `KeyboardLayout::keys` index (`None` if key omitted on compact split deck).
     pub keys: Vec<Option<KeyTransform3D>>,
+    /// Ordered ZMK/QMK physical matrix slot -> `KeyboardLayout::keys` index (e.g., 38 slots for `TotemSplit38`).
+    pub matrix_slots: Vec<usize>,
 }
 
 impl DeckGeometry {
     pub fn build(model: DeckModelId, layout: &KeyboardLayout) -> Self {
         let mut keys = vec![None; layout.keys.len()];
         let find_code = |code: &str| layout.keys.iter().position(|k| k.code == code);
+        let mut matrix_slots: Vec<usize> = Vec::new();
+        let push_slots = |slots: &mut Vec<usize>, codes: &[&str]| {
+            for &c in codes {
+                if let Some(idx) = find_code(c) {
+                    slots.push(idx);
+                }
+            }
+        };
 
         match model {
             DeckModelId::Slab60 => {
@@ -265,6 +275,16 @@ impl DeckGeometry {
                         });
                     }
                 }
+                // Canonical 38-key ZMK Totem matrix order: 10 + 10 + 12 (outer pinky wings) + 6 thumbs
+                push_slots(
+                    &mut matrix_slots,
+                    &[
+                        "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP",
+                        "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon",
+                        "ShiftLeft", "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "Quote",
+                        "AltLeft", "Space", "Tab", "Enter", "Backspace", "ShiftRight",
+                    ],
+                );
             }
             DeckModelId::Corne42 => {
                 // Iconic 42-key CRKBD Corne Split (6 columns x 3 rows + 3 thumb keys per half + OLED screens!)
@@ -350,6 +370,16 @@ impl DeckGeometry {
                         });
                     }
                 }
+                // Canonical 42-key Corne CRKBD matrix order: 12 + 12 + 12 + 6 thumbs
+                push_slots(
+                    &mut matrix_slots,
+                    &[
+                        "Tab", "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP", "Backspace",
+                        "CapsLock", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon", "Quote",
+                        "ShiftLeft", "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "ShiftRight",
+                        "ControlLeft", "AltLeft", "Space", "Enter", "AltRight", "ControlRight",
+                    ],
+                );
             }
             DeckModelId::Sweep34 => {
                 // Ultralight 34-key Ferris Sweep split (5x3 + 2 curved thumb keys, aggressive pinky drop!)
@@ -413,6 +443,16 @@ impl DeckGeometry {
                         });
                     }
                 }
+                // Canonical 34-key Ferris Sweep matrix order: 10 + 10 + 10 + 4 thumbs
+                push_slots(
+                    &mut matrix_slots,
+                    &[
+                        "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP",
+                        "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon",
+                        "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash",
+                        "ShiftLeft", "Space", "Backspace", "Enter",
+                    ],
+                );
             }
             DeckModelId::Ortho48 => {
                 let grid_rows: [[&str; 12]; 4] = [
@@ -647,14 +687,36 @@ impl DeckGeometry {
                         });
                     }
                 }
+                // 34-key Dactyl keywell matrix order: 10 + 10 + 10 + 4 thumbs
+                push_slots(
+                    &mut matrix_slots,
+                    &[
+                        "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP",
+                        "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon",
+                        "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash",
+                        "ShiftLeft", "Space", "Enter", "Backspace",
+                    ],
+                );
             }
         }
 
-        Self { model, keys }
+        Self {
+            model,
+            keys,
+            matrix_slots,
+        }
     }
 
     pub fn key_pose(&self, key_index: usize) -> Option<&KeyTransform3D> {
         self.keys.get(key_index).and_then(|o| o.as_ref())
+    }
+
+    pub fn slot_key_index(&self, matrix_pos: usize) -> Option<usize> {
+        self.matrix_slots.get(matrix_pos).copied()
+    }
+
+    pub fn pos_for_key_index(&self, key_index: usize) -> Option<usize> {
+        self.matrix_slots.iter().position(|&idx| idx == key_index)
     }
 }
 
@@ -1845,6 +1907,25 @@ mod tests {
                 for c in v.pos.iter().chain(v.normal.iter()).chain(v.meta.iter()) {
                     assert!(c.is_finite(), "{deck:?} contains non-finite vertex component");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn split_decks_map_exact_unique_matrix_slots() {
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        for (deck, expected) in [
+            (DeckModelId::TotemSplit38, 38usize),
+            (DeckModelId::Corne42, 42usize),
+            (DeckModelId::Sweep34, 34usize),
+            (DeckModelId::Dactyl2077, 34usize),
+        ] {
+            let geom = DeckGeometry::build(deck, &layout);
+            assert_eq!(geom.matrix_slots.len(), expected, "{deck:?} slot count");
+            let unique: std::collections::HashSet<usize> = geom.matrix_slots.iter().copied().collect();
+            assert_eq!(unique.len(), expected, "{deck:?} duplicate slots");
+            for &idx in &geom.matrix_slots {
+                assert!(geom.key_pose(idx).is_some(), "{deck:?} slot idx {idx} missing pose");
             }
         }
     }

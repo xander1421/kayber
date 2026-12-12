@@ -314,7 +314,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         } else {
             None
         };
-        app.keyboard_3d.show_with_focus(
+        app.keyboard_3d.show_with_keymap(
             ui,
             deck_h,
             &app.layout,
@@ -331,6 +331,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             &app.profile.settings.cyber_fx,
             app.focus_dim,
             app.test_input.has_error_state(),
+            app.profile.active_keymap(),
+            None,
         );
     });
 }

@@ -149,7 +149,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         // 4. Unboxed Centered 3D Hardware Keyboard
         let deck_h = (ui.available_height() - 8.0).clamp(210.0, 340.0);
-        app.keyboard_3d.show_with_focus(
+        app.keyboard_3d.show_with_keymap(
             ui,
             deck_h,
             &app.layout,
@@ -166,6 +166,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             &app.profile.settings.cyber_fx,
             app.focus_dim,
             app.race_input.has_error_state(),
+            app.profile.active_keymap(),
+            None,
         );
     });
 }

@@ -466,7 +466,12 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             );
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+
+        // Optional compact Layer Switcher Strip when a matching multi-layer keymap is active
+        if show_keymap_layer_bar(app, ui, palette, focus_alpha) {
+            ui.add_space(4.0);
+        }
 
         // 4. Hero #2: Unboxed Centered Real-3D GPU Hardware Keyboard (`SHELL_MAX_W = 1040px`)
         let deck_h = (ui.available_height() - 6.0).clamp(260.0, 440.0);
@@ -475,7 +480,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         } else {
             app.practice_input.expected_char()
         };
-        let hovered_key = app.keyboard_3d.show_with_focus(
+        let hovered_key = app.keyboard_3d.show_with_keymap(
             ui,
             deck_h,
             &app.layout,
@@ -488,39 +493,62 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             &app.profile.settings.cyber_fx,
             app.focus_dim,
             app.practice_input.has_error_state(),
+            app.profile.active_keymap(),
+            app.keymap_layer_override,
         );
 
         if let Some(h_idx) = hovered_key {
-            if let Some(k) = app.layout.keys.get(h_idx) {
-                if let Some(ch) = k.normal {
-                    if let Some(lk) = app.lesson_keys.find(ch as u32) {
-                        egui::Tooltip::always_open(
-                            ui.ctx().clone(),
-                            ui.layer_id(),
-                            egui::Id::unique("deck3d_key_tip"),
-                            egui::PopupAnchor::Pointer,
-                        )
-                        .show(|ui| {
-                            let wpm_s = lk
-                                .current_wpm()
-                                .map(|w| format!("{w:.1} WPM"))
-                                .unwrap_or_else(|| "uncalibrated".into());
-                            let conf_s = lk
-                                .confidence
-                                .map(|c| format!("{:.0}%", c * 100.0))
-                                .unwrap_or_else(|| "—".into());
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}] · {} · {wpm_s} · conf {conf_s}",
-                                    k.label,
-                                    k.finger.label()
-                                ))
-                                .monospace()
-                                .size(11.0),
-                            );
-                        });
-                    }
+            let km_tip = app.profile.active_keymap().and_then(|km| {
+                if km.key_count() != app.keyboard_3d.geometry_slot_count() {
+                    return None;
                 }
+                let pos = app.keyboard_3d.pos_for_key_index(h_idx)?;
+                Some(km.describe_slot(pos))
+            });
+            let alpha_tip = app.layout.keys.get(h_idx).and_then(|k| {
+                let ch = app
+                    .profile
+                    .active_keymap()
+                    .and_then(|km| {
+                        let pos = app.keyboard_3d.pos_for_key_index(h_idx)?;
+                        km.base_layer()?.keys.get(pos)?.output_char()
+                    })
+                    .or(k.normal)?;
+                let lk = app.lesson_keys.find(ch as u32)?;
+                let wpm_s = lk
+                    .current_wpm()
+                    .map(|w| format!("{w:.1} WPM"))
+                    .unwrap_or_else(|| "uncalibrated".into());
+                let conf_s = lk
+                    .confidence
+                    .map(|c| format!("{:.0}%", c * 100.0))
+                    .unwrap_or_else(|| "—".into());
+                Some(format!(
+                    "[{}] · {} · {wpm_s} · conf {conf_s}",
+                    ch.to_ascii_uppercase(),
+                    k.finger.label()
+                ))
+            });
+            if km_tip.is_some() || alpha_tip.is_some() {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    ui.layer_id(),
+                    egui::Id::unique("deck3d_key_tip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    if let Some(ref line) = alpha_tip {
+                        ui.label(RichText::new(line).monospace().size(11.0));
+                    }
+                    if let Some(ref line) = km_tip {
+                        ui.label(
+                            RichText::new(line)
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.accent_secondary),
+                        );
+                    }
+                });
             }
         }
     });
@@ -1202,6 +1230,11 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
             ui.checkbox(&mut fx.adaptive_scaffolding, RichText::new("Fade Mastered Cues").monospace().size(11.0));
             ui.checkbox(&mut fx.mastery_blank_caps, RichText::new("Blank Mastered Caps").monospace().size(11.0));
         });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+        show_keymap_loader_controls(app, ui, palette);
     });
 
     if dirty_layout {
@@ -1217,6 +1250,215 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
     }
     if preview_sound {
         app.play_sound_preview();
+    }
+}
+
+/// Compact centered 3D layer switcher bar (`AUTO | BASE | NAVI | SYM | ADJ`) shown when
+/// a multi-layer custom keymap matches the active physical deck.
+pub fn show_keymap_layer_bar(
+    app: &mut KeybrApp,
+    ui: &mut egui::Ui,
+    palette: CyberPalette,
+    focus_alpha: f32,
+) -> bool {
+    let Some(km) = app.profile.active_keymap() else {
+        return false;
+    };
+    if km.layers.is_empty() || km.key_count() != app.keyboard_3d.geometry_slot_count() {
+        return false;
+    }
+    let km_name = km.name.clone();
+    let layer_names: Vec<String> = km.layers.iter().map(|l| l.short_name.clone()).collect();
+
+    let est_w = (km_name.len() as f32 * 6.5)
+        + 115.0
+        + layer_names
+            .iter()
+            .map(|n| n.len() as f32 * 6.8 + 18.0)
+            .sum::<f32>();
+    let pad = ((ui.available_width() - est_w) * 0.5).max(0.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if pad > 0.0 {
+            ui.add_space(pad);
+        }
+        ui.label(
+            RichText::new(format!("KEYMAP [{km_name}] · LAYER:"))
+                .monospace()
+                .size(10.0)
+                .color(scale_alpha(palette.text_muted, focus_alpha)),
+        );
+        let auto_on = app.keymap_layer_override.is_none();
+        if ui
+            .selectable_label(
+                auto_on,
+                RichText::new("AUTO")
+                    .monospace()
+                    .size(10.0)
+                    .color(scale_alpha(
+                        if auto_on {
+                            palette.accent_primary
+                        } else {
+                            palette.text_secondary
+                        },
+                        focus_alpha,
+                    )),
+            )
+            .on_hover_text("Automatically flip 3D deck layer to match next character chord")
+            .clicked()
+        {
+            app.keymap_layer_override = None;
+        }
+        for (idx, lname) in layer_names.iter().enumerate() {
+            let active = app.keymap_layer_override == Some(idx);
+            if ui
+                .selectable_label(
+                    active,
+                    RichText::new(lname)
+                        .monospace()
+                        .size(10.0)
+                        .color(scale_alpha(
+                            if active {
+                                palette.accent_secondary
+                            } else {
+                                palette.text_secondary
+                            },
+                            focus_alpha,
+                        )),
+                )
+                .clicked()
+            {
+                app.keymap_layer_override = if active { None } else { Some(idx) };
+            }
+        }
+    });
+    true
+}
+
+/// Shared custom multi-layer keymap loader UI (`keymap-drawer` YAML & ZMK `.keymap`).
+pub fn show_keymap_loader_controls(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("KEYMAP READER (YAML / ZMK):")
+                .monospace()
+                .strong()
+                .size(10.5)
+                .color(palette.accent_secondary),
+        );
+        if app.profile.custom_keymap.is_some() {
+            ui.checkbox(
+                &mut app.profile.keymap_enabled,
+                RichText::new("Active").monospace().size(10.5),
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.profile.keymap_path)
+                    .desired_width(240.0)
+                    .hint_text("~/.config/totem-overlay/keymap.yaml or .keymap"),
+            );
+            let path_clone = app.profile.keymap_path.clone();
+            if ui
+                .button(RichText::new("LOAD / RELOAD").monospace().size(10.5))
+                .on_hover_text("Read keymap-drawer YAML or ZMK .keymap from disk")
+                .clicked()
+            {
+                app.load_keymap_from_path(&path_clone);
+            }
+        }
+
+        if ui
+            .button(RichText::new("TOTEM 38 PRESET").monospace().size(10.5))
+            .on_hover_text("Load built-in 4-layer Totem 38 keymap (BASE/NAVI/SYM/ADJ)")
+            .clicked()
+        {
+            app.load_builtin_totem_keymap();
+        }
+        if ui
+            .selectable_label(
+                app.show_keymap_paste,
+                RichText::new("PASTE YAML/ZMK").monospace().size(10.5),
+            )
+            .clicked()
+        {
+            app.show_keymap_paste = !app.show_keymap_paste;
+        }
+        if app.profile.custom_keymap.is_some()
+            && ui
+                .button(RichText::new("CLEAR").monospace().size(10.5))
+                .clicked()
+        {
+            app.clear_custom_keymap();
+        }
+    });
+
+    if !app.keymap_status.is_empty() {
+        let is_err = app.keymap_status.contains("error")
+            || app.keymap_status.contains("Failed")
+            || app.keymap_status.contains("warning");
+        ui.label(
+            RichText::new(&app.keymap_status)
+                .monospace()
+                .size(10.0)
+                .color(if is_err {
+                    palette.warning
+                } else {
+                    palette.success
+                }),
+        );
+    }
+
+    if let Some(km) = app.profile.active_keymap() {
+        let deck_slots = app.keyboard_3d.geometry_slot_count();
+        if deck_slots > 0 && km.key_count() != deck_slots {
+            ui.label(
+                RichText::new(format!(
+                    "Note: loaded keymap has {} keys, active 3D deck ({}) has {} matrix slots — switch DECK to match.",
+                    km.key_count(),
+                    app.profile.settings.cyber_fx.deck_model.label(),
+                    deck_slots
+                ))
+                .monospace()
+                .size(10.0)
+                .color(palette.warning),
+            );
+        }
+    }
+
+    if app.show_keymap_paste {
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut app.keymap_paste_buffer)
+                .desired_rows(5)
+                .desired_width(f32::INFINITY)
+                .hint_text("Paste keymap-drawer YAML (keymap.yaml) or ZMK .keymap devicetree here..."),
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .button(
+                    RichText::new("APPLY PASTED KEYMAP")
+                        .monospace()
+                        .size(10.5)
+                        .color(palette.accent_primary),
+                )
+                .clicked()
+            {
+                let buf = app.keymap_paste_buffer.clone();
+                app.load_keymap_from_text(&buf, None);
+                if !app.keymap_status.contains("error") {
+                    app.show_keymap_paste = false;
+                }
+            }
+            if ui
+                .button(RichText::new("CLOSE").monospace().size(10.5))
+                .clicked()
+            {
+                app.show_keymap_paste = false;
+            }
+        });
     }
 }
 

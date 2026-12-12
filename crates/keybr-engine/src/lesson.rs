@@ -5,12 +5,15 @@
 //! - Polynomial learning-rate forecast (1..3 deg over latest session, R² >= 0.5, remaining lessons)
 //! - All 6 keybr lesson modes: Guided, WordList, Books, Custom, Code, Numbers (Benford's law)
 
+use std::collections::{HashSet, VecDeque};
+
 use serde::{Deserialize, Serialize};
 
 use crate::corpus::{
     LanguageId, code_snippets, public_domain_books, typing_quotes, word_lexicon,
 };
 use crate::keyboard::KeyboardLayout;
+use crate::keymap::CustomKeymap;
 use crate::math::{Polynomial, polynomial_regression, r_squared};
 use crate::phonetic::{Letter, LetterFilter, PhoneticModel};
 use crate::result::{
@@ -31,16 +34,18 @@ pub enum LessonType {
     Custom,
     Code,
     Numbers,
+    Symbols,
 }
 
 impl LessonType {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Guided,
         Self::WordList,
         Self::Books,
         Self::Custom,
         Self::Code,
         Self::Numbers,
+        Self::Symbols,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -51,6 +56,7 @@ impl LessonType {
             Self::Custom => "Custom",
             Self::Code => "Code",
             Self::Numbers => "Numbers",
+            Self::Symbols => "Layers",
         }
     }
 
@@ -58,7 +64,7 @@ impl LessonType {
         match self {
             Self::Guided => TextKind::Generated,
             Self::WordList | Self::Books | Self::Custom => TextKind::Natural,
-            Self::Code => TextKind::Code,
+            Self::Code | Self::Symbols => TextKind::Code,
             Self::Numbers => TextKind::Numbers,
         }
     }
@@ -461,6 +467,38 @@ pub fn generate_lesson_text_adaptive(
     custom_word_cursor: &mut usize,
     rng: &mut Rng,
 ) -> String {
+    generate_lesson_text_for_keymap(
+        model,
+        lesson_keys,
+        bigram_stats,
+        remediation_words,
+        drill_chars,
+        None,
+        recent_cpm,
+        now_unix_ms,
+        settings,
+        book_word_cursor,
+        custom_word_cursor,
+        rng,
+    )
+}
+
+/// Adaptive lesson generator with optional multi-layer `CustomKeymap` support for `LessonType::Symbols`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_lesson_text_for_keymap(
+    model: &PhoneticModel,
+    lesson_keys: &LessonKeys,
+    bigram_stats: Option<&BigramStatsMap>,
+    remediation_words: &[String],
+    drill_chars: &[char],
+    custom_keymap: Option<&CustomKeymap>,
+    recent_cpm: f64,
+    now_unix_ms: i64,
+    settings: &LessonSettings,
+    book_word_cursor: &mut usize,
+    custom_word_cursor: &mut usize,
+    rng: &mut Rng,
+) -> String {
     let base_target_chars = 100 + (settings.length_factor.clamp(0.0, 2.0) * 100.0).round() as usize;
     let target_chars = if settings.lesson_type == LessonType::Guided {
         let burst_secs = 24.0 + settings.length_factor.clamp(0.0, 2.0) * 18.0;
@@ -574,44 +612,66 @@ pub fn generate_lesson_text_adaptive(
 
             let mut words: Vec<String> = Vec::new();
             let mut chars_acc = 0usize;
-            let mut last = String::new();
-
-            // Immediate interleaved corrective re-encoding for up to 3 missed words from previous burst:
-            // pattern: `missed -> anchor -> missed`
-            for missed in remediation_words.iter().take(3) {
-                let clean: String = missed
-                    .chars()
-                    .filter(|c| c.is_ascii_alphabetic())
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
-                if clean.len() >= 2 && anchor_filter.matches_word(&clean) && chars_acc + clean.len() * 2 + 12 < target_chars {
-                    let anchor = pick_from(&anchor_filter, &anchor_dict, rng);
-                    chars_acc += clean.len() + anchor.len() + clean.len() + 3;
-                    words.push(clean.clone());
-                    words.push(anchor);
-                    words.push(clean.clone());
-                    last = clean;
+            let recent_cap = (anchor_dict.len() / 2).clamp(1, 6);
+            let mut recent: VecDeque<String> = VecDeque::with_capacity(recent_cap + 1);
+            let push_recent = |recent: &mut VecDeque<String>, w: &str| {
+                if recent.len() >= recent_cap {
+                    recent.pop_front();
                 }
-            }
+                recent.push_back(w.to_string());
+            };
 
-            while chars_acc < target_chars {
-                let roll = rng.next_f64();
-                let mut raw_word = String::new();
-                for _ in 0..3 {
-                    let candidate = if roll < acq_prob {
-                        pick_from(&focus_filter, &focus_dict, rng)
-                    } else if roll < acq_prob + review_prob {
-                        pick_from(&review_filter, &review_dict, rng)
-                    } else {
-                        pick_from(&anchor_filter, &anchor_dict, rng)
-                    };
-                    if candidate != last {
-                        raw_word = candidate;
-                        break;
+            // Filter missed words for spaced corrective re-encoding: when `natural_words` is active,
+            // only accept real dictionary words so leftover Markov pseudo-words never leak back in.
+            let lexicon_set: Option<HashSet<&str>> = settings
+                .natural_words
+                .then(|| lang_lexicon.iter().copied().collect());
+            let mut queued_remediation: VecDeque<String> = remediation_words
+                .iter()
+                .take(3)
+                .filter_map(|missed| {
+                    let clean: String = missed
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
+                    if clean.len() < 2 || !anchor_filter.matches_word(&clean) {
+                        return None;
                     }
-                    raw_word = candidate;
-                }
-                last = raw_word.clone();
+                    if let Some(ref dict_set) = lexicon_set {
+                        if !dict_set.contains(clean.as_str()) {
+                            return None;
+                        }
+                    }
+                    Some(clean)
+                })
+                .collect();
+
+            let mut words_since_remed = 2usize;
+            while chars_acc < target_chars {
+                let raw_word = if words_since_remed >= 4 && !queued_remediation.is_empty() {
+                    words_since_remed = 0;
+                    queued_remediation.pop_front().unwrap()
+                } else {
+                    words_since_remed += 1;
+                    let roll = rng.next_f64();
+                    let mut chosen = String::new();
+                    for _ in 0..8 {
+                        let candidate = if roll < acq_prob {
+                            pick_from(&focus_filter, &focus_dict, rng)
+                        } else if roll < acq_prob + review_prob {
+                            pick_from(&review_filter, &review_dict, rng)
+                        } else {
+                            pick_from(&anchor_filter, &anchor_dict, rng)
+                        };
+                        chosen = candidate;
+                        if !recent.iter().any(|r| r == &chosen) {
+                            break;
+                        }
+                    }
+                    chosen
+                };
+                push_recent(&mut recent, &raw_word);
                 let mangled = mangle_word(
                     &raw_word,
                     settings.capitals_ratio,
@@ -642,16 +702,19 @@ pub fn generate_lesson_text_adaptive(
             let fallback = pool.first().copied().unwrap_or("the");
             let mut words = Vec::new();
             let mut chars_acc = 0usize;
-            let mut last = "";
+            let mut recent: VecDeque<&str> = VecDeque::with_capacity(7);
             while chars_acc < target_chars {
                 let mut pick = *rng.choose(pool).unwrap_or(&fallback);
-                for _ in 0..3 {
-                    if pick != last {
+                for _ in 0..8 {
+                    if !recent.contains(&pick) {
                         break;
                     }
                     pick = *rng.choose(pool).unwrap_or(&fallback);
                 }
-                last = pick;
+                if recent.len() >= 6 {
+                    recent.pop_front();
+                }
+                recent.push_back(pick);
                 let mangled = mangle_word(
                     pick,
                     settings.capitals_ratio,
@@ -728,7 +791,82 @@ pub fn generate_lesson_text_adaptive(
             chosen.join(" ")
         }
         LessonType::Numbers => generate_numbers_lesson(settings.benford_numbers, rng),
+        LessonType::Symbols => generate_symbols_lesson(custom_keymap, target_chars.min(130), rng),
     }
+}
+
+/// Generate targeted split-keyboard layer-chord drills (brackets, operators, quotes, digits, symbols)
+/// drawn directly from the loaded keymap's non-base layers, interleaved with short real anchor words.
+fn generate_symbols_lesson(
+    custom_keymap: Option<&CustomKeymap>,
+    target_chars: usize,
+    rng: &mut Rng,
+) -> String {
+    const FALLBACK_SYMS: &[char] = &[
+        '{', '}', '[', ']', '(', ')', '=', '+', '-', '*', '!', '@', '#', '$', '%', '^', '&', '\'',
+        '"', '\\', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    ];
+    const ANCHORS: &[&str] = &[
+        "key", "val", "idx", "len", "sum", "max", "min", "map", "vec", "cfg", "set", "get", "run",
+        "tag", "row", "col", "bit", "net", "out", "err",
+    ];
+
+    let pool: Vec<char> = custom_keymap
+        .map(CustomKeymap::layer_drill_chars)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| FALLBACK_SYMS.to_vec());
+
+    let has = |c: char| pool.contains(&c);
+    let digits: Vec<char> = pool.iter().copied().filter(|c| c.is_ascii_digit()).collect();
+    let ops: Vec<char> = pool
+        .iter()
+        .copied()
+        .filter(|c| matches!(c, '=' | '+' | '-' | '*' | '/' | '&' | '^' | '%' | '\\'))
+        .collect();
+    let sym_only: Vec<char> = pool
+        .iter()
+        .copied()
+        .filter(|c| !c.is_ascii_digit() && !matches!(c, '{' | '}' | '[' | ']' | '(' | ')'))
+        .collect();
+
+    let mut pairs: Vec<(char, char)> = Vec::new();
+    for (o, c) in [('{', '}'), ('[', ']'), ('(', ')'), ('"', '"'), ('\'', '\'')] {
+        if has(o) && has(c) {
+            pairs.push((o, c));
+        }
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut chars_acc = 0usize;
+    while chars_acc < target_chars {
+        let anchor = *rng.choose(ANCHORS).unwrap_or(&"key");
+        let roll = rng.next_usize(4);
+        let tok = match roll {
+            0 if !pairs.is_empty() => {
+                let &(o, c) = rng.choose(&pairs).unwrap();
+                format!("{o}{anchor}{c}")
+            }
+            1 if !digits.is_empty() && !ops.is_empty() => {
+                let d1 = *rng.choose(&digits).unwrap();
+                let d2 = *rng.choose(&digits).unwrap();
+                let op = *rng.choose(&ops).unwrap();
+                format!("{anchor}{op}{d1}{d2}")
+            }
+            2 if !sym_only.is_empty() => {
+                let s1 = *rng.choose(&sym_only).unwrap();
+                let s2 = *rng.choose(&sym_only).unwrap();
+                format!("{s1}{anchor}{s2}")
+            }
+            _ => {
+                let c1 = *rng.choose(&pool).unwrap_or(&'=');
+                let c2 = *rng.choose(&pool).unwrap_or(&'+');
+                format!("{c1}{c2}{anchor}")
+            }
+        };
+        chars_acc += tok.len() + 1;
+        tokens.push(tok);
+    }
+    tokens.join(" ")
 }
 
 fn generate_numbers_lesson(benford: bool, rng: &mut Rng) -> String {
@@ -1103,5 +1241,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn real_words_mode_filters_pseudo_remediation_and_avoids_short_repeats() {
+        let model = test_model();
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        let stats = KeyStatsMap::build(&model.letters, &[]);
+        let cfg = LessonSettings::default();
+        let lk = compute_lesson_keys(&model, &layout, &stats, &cfg);
+        let dict: HashSet<&str> = english_word_lexicon().iter().copied().collect();
+        let mut rng = Rng::from_seed(77);
+        let mut bc = 0;
+        let mut cc = 0;
+
+        let bad_remed = vec!["anot".to_string(), "tho".to_string(), "not".to_string()];
+        let text = generate_lesson_text_adaptive(
+            &model,
+            &lk,
+            None,
+            &bad_remed,
+            &[],
+            cfg.target_wpm * 5.0,
+            0,
+            &cfg,
+            &mut bc,
+            &mut cc,
+            &mut rng,
+        );
+        let ws: Vec<&str> = text.split_whitespace().collect();
+        assert!(!ws.contains(&"anot"), "pseudo-word remediation leaked: {text}");
+        assert!(!ws.contains(&"tho"), "pseudo-word remediation leaked: {text}");
+        for w in &ws {
+            assert!(dict.contains(w), "non-dict word '{w}' in: {text}");
+        }
+        for pair in ws.windows(2) {
+            assert_ne!(pair[0], pair[1], "adjacent repeat in: {text}");
+        }
+    }
+
+    #[test]
+    fn symbols_mode_uses_loaded_totem_layer_chords() {
+        let model = test_model();
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        let stats = KeyStatsMap::build(&model.letters, &[]);
+        let mut cfg = LessonSettings::default();
+        cfg.lesson_type = LessonType::Symbols;
+        let lk = compute_lesson_keys(&model, &layout, &stats, &cfg);
+        let km = CustomKeymap::builtin_totem_38();
+        let mut rng = Rng::from_seed(123);
+        let mut bc = 0;
+        let mut cc = 0;
+
+        let text = generate_lesson_text_for_keymap(
+            &model,
+            &lk,
+            None,
+            &[],
+            &[],
+            Some(&km),
+            200.0,
+            0,
+            &cfg,
+            &mut bc,
+            &mut cc,
+            &mut rng,
+        );
+        assert!(text.len() > 40);
+        let mut layer_hits = 0usize;
+        for ch in text.chars() {
+            let chord = km
+                .resolve_char(ch)
+                .unwrap_or_else(|| panic!("char '{ch}' in symbols drill must resolve on Totem"));
+            if chord.layer_idx > 0 {
+                layer_hits += 1;
+            }
+        }
+        assert!(layer_hits >= 10, "expected >=10 non-base layer chords, got {layer_hits} in: {text}");
     }
 }

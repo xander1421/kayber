@@ -3,9 +3,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::keyboard::LayoutId;
+use crate::keymap::CustomKeymap;
 use crate::race::GhostReplay;
 use crate::result::{HabitSummary, TextKind, TypingResult, build_daily_buckets_local};
 use crate::settings::{AppSettings, DeckModelId};
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HighScoreEntry {
@@ -21,8 +28,11 @@ pub struct HighScoreEntry {
     pub consistency: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileState {
+    /// Persisted profile schema version (`0` = legacy `e705e06` profile before migration).
+    #[serde(default)]
+    pub schema_version: u32,
     pub settings: AppSettings,
     pub results: Vec<TypingResult>,
     pub high_scores: Vec<HighScoreEntry>,
@@ -33,9 +43,58 @@ pub struct ProfileState {
     pub unlocked_decks: Vec<DeckModelId>,
     #[serde(default)]
     pub sandbox_unlock_all_decks: bool,
+    /// Optional user-loaded multi-layer keymap (`keymap-drawer` YAML or ZMK `.keymap`).
+    #[serde(default)]
+    pub custom_keymap: Option<CustomKeymap>,
+    /// Native file path to reload `custom_keymap` from (auto-discovers `~/.config/totem-overlay/keymap.yaml`).
+    #[serde(default)]
+    pub keymap_path: String,
+    /// Enable/disable the loaded multi-layer keymap overlay on the 3D deck.
+    #[serde(default = "default_true")]
+    pub keymap_enabled: bool,
+}
+
+impl Default for ProfileState {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            settings: AppSettings::default(),
+            results: Vec::new(),
+            high_scores: Vec::new(),
+            book_word_cursor: 0,
+            custom_word_cursor: 0,
+            best_ghost: None,
+            unlocked_decks: Vec::new(),
+            sandbox_unlock_all_decks: false,
+            custom_keymap: None,
+            keymap_path: String::new(),
+            keymap_enabled: true,
+        }
+    }
 }
 
 impl ProfileState {
+    /// One-time migration for persisted profiles from earlier releases.
+    /// Upgrades legacy `schema_version == 0` profiles that stored `natural_words: false`
+    /// from the initial commit before real-words became the default.
+    pub fn migrate(&mut self) -> bool {
+        if self.schema_version >= CURRENT_SCHEMA_VERSION {
+            return false;
+        }
+        if self.schema_version == 0 {
+            self.settings.lesson.natural_words = true;
+        }
+        self.schema_version = CURRENT_SCHEMA_VERSION;
+        true
+    }
+
+    pub fn active_keymap(&self) -> Option<&CustomKeymap> {
+        if self.keymap_enabled {
+            self.custom_keymap.as_ref()
+        } else {
+            None
+        }
+    }
     pub fn best_wpm(&self) -> f64 {
         self.results
             .iter()
@@ -176,7 +235,9 @@ impl ProfileState {
     }
 
     pub fn from_json(data: &str) -> Result<Self, String> {
-        serde_json::from_str(data).map_err(|e| e.to_string())
+        let mut p: Self = serde_json::from_str(data).map_err(|e| e.to_string())?;
+        p.migrate();
+        Ok(p)
     }
 }
 
@@ -270,5 +331,24 @@ mod tests {
         let fr_on_azerty = crate::build_model_for_language(crate::corpus::LanguageId::French, Some(&fr));
         assert!(fr_on_azerty.letters.iter().any(|l| l.ch == 'é' || l.ch == 'è'));
         assert!(fr_on_azerty.letters.iter().all(|l| fr.find_char(l.ch).is_some()));
+    }
+
+    #[test]
+    fn legacy_profile_migrates_natural_words_once_and_preserves_future_opt_out() {
+        let mut legacy = ProfileState::default();
+        legacy.schema_version = 0;
+        legacy.settings.lesson.natural_words = false;
+        let json = legacy.to_json_pretty().unwrap();
+
+        let loaded = ProfileState::from_json(&json).unwrap();
+        assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(loaded.settings.lesson.natural_words);
+
+        // Once migrated to v2, an explicit user opt-out must persist.
+        let mut opted_out = loaded;
+        opted_out.settings.lesson.natural_words = false;
+        let json2 = opted_out.to_json_pretty().unwrap();
+        let reloaded = ProfileState::from_json(&json2).unwrap();
+        assert!(!reloaded.settings.lesson.natural_words);
     }
 }
