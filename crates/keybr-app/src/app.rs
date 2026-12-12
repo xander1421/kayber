@@ -1335,132 +1335,185 @@ impl eframe::App for KeybrApp {
                 });
         }
 
-        // 5. Centered Precision Hardware Top Bar (46px, bottom hairline only, shared SHELL_MAX_W axis)
+        // 5. Centered Precision Hardware Top Bar — 1 row on wide screens, 2 clean non-overlapping rows when narrow
         let nav_alpha_scale = 1.0 - 0.58 * self.focus_dim;
+        let viewport_w = ui.max_rect().width();
+        let compact_nav = viewport_w < 990.0;
         let nav_resp = egui::Panel::top("top_nav_bar")
-            .exact_size(46.0)
             .frame(
                 egui::Frame::new()
                     .fill(with_alpha(palette.panel_bg_elevated, 242))
-                    .inner_margin(Margin::symmetric(16, 8)),
+                    .inner_margin(Margin::symmetric(16, if compact_nav { 6 } else { 9 })),
             )
             .show(ui, |ui| {
-                let panel_bottom = ui.max_rect().bottom();
-                centered_column(ui, SHELL_MAX_W, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                        // Left zone: geometric player identicon + hardware wordmark
-                        paint_identicon(
-                            ui,
-                            &self.profile.settings.player_name,
-                            20.0,
-                            palette,
-                            nav_alpha_scale,
-                        );
-                        ui.label(
-                            RichText::new("KEYBR // MK-IV")
-                                .monospace()
-                                .strong()
-                                .size(13.0)
-                                .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
-                        );
-
-                        // Center zone: balanced single-word navigation tabs
-                        let remaining = (ui.available_width() - 230.0).max(0.0);
-                        let est_tabs_w = 518.0;
-                        let center_pad = ((remaining - est_tabs_w) * 0.5).max(12.0);
-                        ui.add_space(center_pad);
-
-                        for p in Page::ALL {
-                            let active = self.page == p;
-                            let base_col = if active {
-                                palette.text_primary
-                            } else {
-                                palette.text_muted
-                            };
-                            let txt = RichText::new(p.label().to_uppercase())
-                                .monospace()
-                                .size(11.0)
-                                .color(scale_alpha(base_col, nav_alpha_scale));
-                            let resp = ui.add(egui::Label::new(txt).sense(egui::Sense::click()));
-                            if resp.hovered() && !active {
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(resp.rect.left(), panel_bottom - 1.5),
-                                        Pos2::new(resp.rect.right(), panel_bottom - 1.5),
-                                    ],
-                                    Stroke::new(1.0, scale_alpha(palette.text_secondary, 0.5)),
-                                );
-                            }
-                            if active {
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(resp.rect.left(), panel_bottom - 2.0),
-                                        Pos2::new(resp.rect.right(), panel_bottom - 2.0),
-                                    ],
-                                    Stroke::new(
-                                        2.0,
-                                        scale_alpha(palette.accent_primary, nav_alpha_scale),
-                                    ),
-                                );
-                            }
-                            if resp.clicked() {
-                                self.page = p;
-                            }
+                let draw_nav_tabs = |ui: &mut egui::Ui, page: &mut Page, line_y: f32| {
+                    ui.spacing_mut().item_spacing.x = if compact_nav { 11.0 } else { 14.0 };
+                    for p in Page::ALL {
+                        let active = *page == p;
+                        let base_col = if active {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        };
+                        let txt = RichText::new(p.label().to_uppercase())
+                            .monospace()
+                            .size(11.0)
+                            .color(scale_alpha(base_col, nav_alpha_scale));
+                        let resp = ui.add(egui::Label::new(txt).sense(egui::Sense::click()));
+                        let ul_y = line_y.max(resp.rect.bottom() + 2.0);
+                        if resp.hovered() && !active {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(resp.rect.left(), ul_y),
+                                    Pos2::new(resp.rect.right(), ul_y),
+                                ],
+                                Stroke::new(1.0, scale_alpha(palette.text_secondary, 0.5)),
+                            );
                         }
+                        if active {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(resp.rect.left(), ul_y),
+                                    Pos2::new(resp.rect.right(), ul_y),
+                                ],
+                                Stroke::new(
+                                    2.0,
+                                    scale_alpha(palette.accent_primary, nav_alpha_scale),
+                                ),
+                            );
+                        }
+                        if resp.clicked() {
+                            *page = p;
+                        }
+                    }
+                };
 
-                        // Right zone: Audio mute toggle, Theme toggle, quiet 2Hz perf tag
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                let draw_right_controls = |ui: &mut egui::Ui,
+                                           display_cpu_us: f32,
+                                           display_fps: f32,
+                                           theme: &mut ThemeId,
+                                           sound_enabled: &mut bool| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new(format!("{:.0}us", display_cpu_us))
+                            .monospace()
+                            .size(10.5)
+                            .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
+                    )
+                    .on_hover_text(format!(
+                        "CPU frame: {:.0} us · {:.0} FPS",
+                        display_cpu_us, display_fps
+                    ));
+                    if ui
+                        .button(
+                            RichText::new(theme.label().to_uppercase())
+                                .monospace()
+                                .size(10.5)
+                                .color(scale_alpha(palette.text_secondary, nav_alpha_scale)),
+                        )
+                        .clicked()
+                    {
+                        let all = ThemeId::ALL;
+                        let idx = all.iter().position(|&t| t == *theme).unwrap_or(0);
+                        *theme = all[(idx + 1) % all.len()];
+                    }
+                    let snd_on = *sound_enabled;
+                    if ui
+                        .button(
+                            RichText::new(if snd_on { "SFX ON" } else { "MUTE" })
+                                .monospace()
+                                .size(10.5)
+                                .color(scale_alpha(
+                                    if snd_on {
+                                        palette.accent_secondary
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                    nav_alpha_scale,
+                                )),
+                        )
+                        .clicked()
+                    {
+                        *sound_enabled = !snd_on;
+                    }
+                };
+
+                centered_column(ui, SHELL_MAX_W, |ui| {
+                    if !compact_nav {
+                        let panel_bottom = ui.max_rect().bottom();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            paint_identicon(
+                                ui,
+                                &self.profile.settings.player_name,
+                                20.0,
+                                palette,
+                                nav_alpha_scale,
+                            );
                             ui.label(
-                                RichText::new(format!("{:.0}us", self.display_cpu_us))
+                                RichText::new("KEYBR // MK-IV")
                                     .monospace()
-                                    .size(10.5)
-                                    .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
-                            )
-                            .on_hover_text(format!(
-                                "CPU frame: {:.0} us · {:.0} FPS",
-                                self.display_cpu_us, self.display_fps
-                            ));
-                            if ui
-                                .button(
-                                    RichText::new(
-                                        self.profile.settings.theme.label().to_uppercase(),
-                                    )
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(scale_alpha(palette.text_secondary, nav_alpha_scale)),
-                                )
-                                .clicked()
-                            {
-                                let all = ThemeId::ALL;
-                                let idx = all
-                                    .iter()
-                                    .position(|&t| t == self.profile.settings.theme)
-                                    .unwrap_or(0);
-                                self.profile.settings.theme = all[(idx + 1) % all.len()];
-                            }
-                            let snd_on = self.profile.settings.cyber_fx.sound_enabled;
-                            if ui
-                                .button(
-                                    RichText::new(if snd_on { "SFX ON" } else { "MUTE" })
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(scale_alpha(
-                                            if snd_on {
-                                                palette.accent_secondary
-                                            } else {
-                                                palette.text_muted
-                                            },
-                                            nav_alpha_scale,
-                                        )),
-                                )
-                                .clicked()
-                            {
-                                self.profile.settings.cyber_fx.sound_enabled = !snd_on;
-                            }
+                                    .strong()
+                                    .size(13.0)
+                                    .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
+                            );
+
+                            let remaining = (ui.available_width() - 240.0).max(0.0);
+                            let est_tabs_w = 530.0;
+                            let center_pad = ((remaining - est_tabs_w) * 0.5).max(12.0);
+                            ui.add_space(center_pad);
+
+                            draw_nav_tabs(ui, &mut self.page, panel_bottom - 2.0);
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                draw_right_controls(
+                                    ui,
+                                    self.display_cpu_us,
+                                    self.display_fps,
+                                    &mut self.profile.settings.theme,
+                                    &mut self.profile.settings.cyber_fx.sound_enabled,
+                                );
+                            });
                         });
-                    });
+                    } else {
+                        // Row 1: Brand left + SFX/Theme/us right (never collides down to ~420px!)
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            paint_identicon(
+                                ui,
+                                &self.profile.settings.player_name,
+                                18.0,
+                                palette,
+                                nav_alpha_scale,
+                            );
+                            ui.label(
+                                RichText::new("KEYBR // MK-IV")
+                                    .monospace()
+                                    .strong()
+                                    .size(12.5)
+                                    .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                draw_right_controls(
+                                    ui,
+                                    self.display_cpu_us,
+                                    self.display_fps,
+                                    &mut self.profile.settings.theme,
+                                    &mut self.profile.settings.cyber_fx.sound_enabled,
+                                );
+                            });
+                        });
+                        ui.add_space(5.0);
+                        // Row 2: All 9 nav tabs cleanly centered (wraps cleanly on ultra-narrow windows)
+                        let est_tabs_w = 500.0f32;
+                        let avail = ui.available_width();
+                        ui.horizontal_wrapped(|ui| {
+                            if avail > est_tabs_w {
+                                ui.add_space((avail - est_tabs_w) * 0.5);
+                            }
+                            draw_nav_tabs(ui, &mut self.page, 0.0);
+                        });
+                    }
                 });
             });
         // Paint crisp single bottom hairline across top nav panel
@@ -1499,43 +1552,45 @@ impl eframe::App for KeybrApp {
                                 .inner_margin(Margin::symmetric(14, 7))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(&banner.message)
-                                                .monospace()
-                                                .strong()
-                                                .size(11.5)
-                                                .color(palette.accent_primary),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
+                                    crate::theme::responsive_bar_with(
+                                        ui,
+                                        self,
+                                        640.0,
+                                        |_, ui| {
+                                            ui.label(
+                                                RichText::new(&banner.message)
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(palette.accent_primary),
+                                            );
+                                        },
+                                        |app, ui, _| {
+                                            if ui
+                                                .button(RichText::new("DISMISS").monospace().size(10.0))
+                                                .clicked()
+                                            {
+                                                app.unlock_banner = None;
+                                            }
+                                            for deck in &banner.decks {
                                                 if ui
-                                                    .button(RichText::new("DISMISS").monospace().size(10.0))
+                                                    .button(
+                                                        RichText::new(format!(
+                                                            "EQUIP {}",
+                                                            deck.label().to_uppercase()
+                                                        ))
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(palette.accent_primary),
+                                                    )
                                                     .clicked()
                                                 {
-                                                    self.unlock_banner = None;
+                                                    app.profile.settings.cyber_fx.deck_model = *deck;
+                                                    app.unlock_banner = None;
                                                 }
-                                                for deck in &banner.decks {
-                                                    if ui
-                                                        .button(
-                                                            RichText::new(format!(
-                                                                "EQUIP {}",
-                                                                deck.label().to_uppercase()
-                                                            ))
-                                                            .monospace()
-                                                            .size(10.0)
-                                                            .color(palette.accent_primary),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.profile.settings.cyber_fx.deck_model = *deck;
-                                                        self.unlock_banner = None;
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
+                                            }
+                                        },
+                                    );
                                 });
                         });
                         ui.add_space(6.0);

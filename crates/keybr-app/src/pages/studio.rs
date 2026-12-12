@@ -16,7 +16,9 @@ use keybr_engine::zmk_studio::{
 };
 
 use crate::app::KeybrApp;
-use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, with_alpha};
+use crate::theme::{
+    CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, responsive_bar, with_alpha,
+};
 use crate::zmk_transport::{StudioCommand, StudioEvent, ZmkDeviceEntry, ZmkStudioClient};
 
 pub struct StudioState {
@@ -269,6 +271,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     centered_scroll_page(ui, SHELL_MAX_W, |ui| {
         // 1. Connection, Lock Status, and Flash Save/Discard Toolbar
         card_frame(ui, palette.hud_frame(), |ui| {
+            let combo_w = (ui.available_width() * 0.38).clamp(160.0, 250.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("ZMK STUDIO // LIVE")
@@ -287,7 +290,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     .unwrap_or_else(|| "No device selected".into());
                 egui::ComboBox::from_id_salt("zmk_studio_dev_combo")
                     .selected_text(selected_label)
-                    .width(260.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         for (i, dev) in app.studio.devices.iter().enumerate() {
                             ui.selectable_value(
@@ -362,63 +365,14 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         .size(11.0)
                         .color(badge_col),
                 );
-
-                // Flash Controls on the right
-                if app.studio.connected && app.studio.lock_state == LockState::Unlocked {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui
-                            .button(RichText::new("LOCK").monospace().size(10.5))
-                            .on_hover_text("Re-lock ZMK Studio on keyboard")
-                            .clicked()
-                        {
-                            app.studio.client.send(StudioCommand::LockKeyboard);
-                        }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if app.profile.custom_keymap.is_some()
-                            && ui
-                                .button(RichText::new("SYNC YAML").monospace().size(10.5))
-                                .on_hover_text("Write live keymap to keymap.yaml for Hyprland overlay")
-                                .clicked()
-                        {
-                            export_live_yaml(app);
-                        }
-                        if ui
-                            .button(RichText::new("REFRESH").monospace().size(10.5))
-                            .clicked()
-                        {
-                            app.studio.client.send(StudioCommand::RefreshAll);
-                        }
-                        if ui
-                            .add_enabled(
-                                app.studio.unsaved_changes,
-                                egui::Button::new(RichText::new("DISCARD").monospace().size(10.5)),
-                            )
-                            .on_hover_text("Revert all unsaved RAM edits back to saved flash")
-                            .clicked()
-                        {
-                            app.studio.client.send(StudioCommand::DiscardChanges);
-                        }
-                        let save_lbl = if app.studio.unsaved_changes {
-                            "SAVE TO FLASH *"
-                        } else {
-                            "SAVE TO FLASH"
-                        };
-                        let save_col = if app.studio.unsaved_changes {
-                            palette.accent_primary
-                        } else {
-                            palette.text_secondary
-                        };
-                        if ui
-                            .button(RichText::new(save_lbl).monospace().strong().size(11.0).color(save_col))
-                            .on_hover_text("Persist live keymap edits to keyboard NVS flash memory")
-                            .clicked()
-                        {
-                            app.studio.client.send(StudioCommand::SaveChanges);
-                        }
-                    });
-                }
             });
+            // Dedicated Flash Controls row when unlocked — never collides with device bar at any width
+            if app.studio.connected && app.studio.lock_state == LockState::Unlocked {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    draw_studio_flash_buttons(app, ui, palette);
+                });
+            }
 
             if !app.studio.status.is_empty() || !app.studio.last_error.is_empty() {
                 ui.add_space(4.0);
@@ -453,279 +407,415 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         ui.add_space(10.0);
 
-        // 2. Main Studio Workspace: Layers Sidebar (Left) + Interactive 3D/2D Keyboard (Right)
+        // 2. Main Studio Workspace: 2-column on wide windows (>= 860px), stacked compact Layers bar + full-width keyboard when narrow!
         let has_live = app.studio.live_keymap.is_some();
         let can_edit = app.studio.connected && app.studio.lock_state == LockState::Unlocked && has_live;
 
-        ui.horizontal_top(|ui| {
-            // Left Sidebar: Layers Manager (196px)
-            ui.allocate_ui_with_layout(
-                Vec2::new(196.0, 355.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    card_frame(ui, palette.hud_frame(), |ui| {
-                        ui.set_min_height(340.0);
-                        ui.horizontal(|ui| {
-                            let avail = app
-                                .studio
-                                .live_keymap
-                                .as_ref()
-                                .map(|k| k.available_layers)
-                                .unwrap_or(0);
-                            let cur_len = app
-                                .studio
-                                .live_keymap
-                                .as_ref()
-                                .map(|k| k.layers.len())
-                                .or_else(|| app.profile.active_keymap().map(|k| k.layers.len()))
-                                .unwrap_or(0);
-                            let hdr = if avail > 0 {
-                                format!("LAYERS ({cur_len}/{avail})")
-                            } else {
-                                format!("LAYERS ({cur_len})")
-                            };
-                            ui.label(
-                                RichText::new(hdr)
-                                    .monospace()
-                                    .strong()
-                                    .size(11.5)
-                                    .color(palette.accent_secondary),
-                            );
-                            if can_edit {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .small_button(RichText::new("+ ADD").monospace().size(10.0))
-                                        .clicked()
-                                    {
-                                        app.studio.client.send(StudioCommand::AddLayer);
-                                    }
-                                });
-                            }
-                        });
-                        ui.add_space(6.0);
-
-                        let layer_meta: Vec<(usize, u32, String)> = if let Some(ref zmk) = app.studio.live_keymap {
-                            zmk.layers
-                                .iter()
-                                .enumerate()
-                                .map(|(i, l)| {
-                                    let n = if l.name.is_empty() {
-                                        format!("Layer {i}")
-                                    } else {
-                                        l.name.clone()
-                                    };
-                                    (i, l.id, n)
-                                })
-                                .collect()
-                        } else if let Some(km) = app.profile.active_keymap() {
-                            km.layers
-                                .iter()
-                                .enumerate()
-                                .map(|(i, l)| (i, i as u32, l.short_name.clone()))
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-
-                        let total_layers = layer_meta.len();
-                        for (idx, _id, name) in &layer_meta {
-                            let active = app.studio.active_layer_idx == *idx;
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        active,
-                                        RichText::new(format!("{idx}: {name}"))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(if active {
-                                                palette.accent_primary
-                                            } else {
-                                                palette.text_primary
-                                            }),
-                                    )
-                                    .clicked()
-                                {
-                                    app.studio.select_layer(*idx);
-                                }
-                                if can_edit {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            if *idx > 0
-                                                && ui
-                                                    .small_button(RichText::new("x").monospace().size(9.5).color(palette.danger))
-                                                    .on_hover_text("Remove layer")
-                                                    .clicked()
-                                            {
-                                                app.studio
-                                                    .client
-                                                    .send(StudioCommand::RemoveLayer(*idx as u32));
-                                            }
-                                            if *idx + 1 < total_layers
-                                                && ui
-                                                    .small_button(RichText::new("v").monospace().size(9.5))
-                                                    .on_hover_text("Move layer down")
-                                                    .clicked()
-                                            {
-                                                app.studio.client.send(StudioCommand::MoveLayer {
-                                                    start_index: *idx as u32,
-                                                    dest_index: (*idx + 1) as u32,
-                                                });
-                                            }
-                                            if *idx > 0
-                                                && ui
-                                                    .small_button(RichText::new("^").monospace().size(9.5))
-                                                    .on_hover_text("Move layer up")
-                                                    .clicked()
-                                            {
-                                                app.studio.client.send(StudioCommand::MoveLayer {
-                                                    start_index: *idx as u32,
-                                                    dest_index: (*idx - 1) as u32,
-                                                });
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                        }
-
-                        if can_edit {
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("RENAME ACTIVE LAYER")
-                                    .monospace()
-                                    .size(9.5)
-                                    .color(palette.text_muted),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut app.studio.layer_rename_buf)
-                                        .desired_width(108.0),
-                                );
-                                if ui
-                                    .small_button(RichText::new("SET").monospace().size(10.0))
-                                    .clicked()
-                                {
-                                    if let Some(lid) = app.studio.active_layer_id() {
-                                        let new_name = app.studio.layer_rename_buf.trim().to_string();
-                                        app.studio.client.send(StudioCommand::RenameLayer {
-                                            layer_id: lid,
-                                            name: new_name,
-                                        });
-                                    }
-                                }
-                            });
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("KEYBOARD VIEW")
-                                .monospace()
-                                .size(9.5)
-                                .color(palette.text_muted),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(
-                                    !app.studio.use_flat_view,
-                                    RichText::new("3D DECK").monospace().size(10.5),
-                                )
-                                .clicked()
-                            {
-                                app.studio.use_flat_view = false;
-                            }
-                            if ui
-                                .selectable_label(
-                                    app.studio.use_flat_view,
-                                    RichText::new("2D MATRIX").monospace().size(10.5),
-                                )
-                                .clicked()
-                            {
-                                app.studio.use_flat_view = true;
-                            }
-                        });
-                    });
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // Center Stage: Clickable 3D Deck or 2D Split Matrix
-            ui.vertical(|ui| {
-                let active_km = app.profile.active_keymap().cloned();
-                let deck_matches = active_km
-                    .as_ref()
-                    .is_some_and(|km| km.key_count() == app.keyboard_3d.geometry_slot_count());
-
-                if !app.studio.use_flat_view && deck_matches {
-                    app.keyboard_3d.studio_selected_pos = app.studio.selected_key_pos;
-                    let hovered = app.keyboard_3d.show_with_keymap(
-                        ui,
-                        350.0,
-                        &app.layout,
-                        None,
-                        None,
-                        None,
-                        0,
-                        0.25,
-                        palette,
-                        &app.profile.settings.cyber_fx,
-                        0.0,
-                        false,
-                        active_km.as_ref(),
-                        Some(app.studio.active_layer_idx),
-                    );
-                    if let Some(clicked_idx) = app.keyboard_3d.last_clicked_key {
-                        if let Some(pos) = app.keyboard_3d.pos_for_key_index(clicked_idx) {
-                            app.studio.select_key(pos);
-                        }
-                    }
-                    if let Some(h_idx) = hovered {
-                        if let (Some(km), Some(pos)) =
-                            (active_km.as_ref(), app.keyboard_3d.pos_for_key_index(h_idx))
-                        {
-                            egui::Tooltip::always_open(
-                                ui.ctx().clone(),
-                                ui.layer_id(),
-                                egui::Id::unique("studio_3d_key_tip"),
-                                egui::PopupAnchor::Pointer,
-                            )
-                            .show(|ui| {
-                                ui.label(
-                                    RichText::new(km.describe_slot(pos))
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(palette.accent_secondary),
-                                );
-                                ui.label(
-                                    RichText::new("Click keycap to edit binding")
-                                        .monospace()
-                                        .size(9.5)
-                                        .color(palette.text_muted),
-                                );
-                            });
-                        }
-                    }
-                    app.keyboard_3d.studio_selected_pos = None;
-                } else {
-                    card_frame(ui, palette.hud_frame(), |ui| {
-                        ui.set_min_height(340.0);
-                        show_flat_split_matrix(app, ui, palette);
-                    });
-                }
+        if ui.available_width() >= 860.0 {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(196.0, 355.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        show_layers_panel(app, ui, palette, can_edit, false);
+                    },
+                );
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    show_studio_keyboard_stage(app, ui, palette);
+                });
             });
-        });
+        } else {
+            show_layers_panel(app, ui, palette, can_edit, true);
+            ui.add_space(8.0);
+            show_studio_keyboard_stage(app, ui, palette);
+        }
 
         ui.add_space(10.0);
 
         // 3. Bottom Live Key Binding Editor Card
         show_binding_editor(app, ui, palette, can_edit);
     });
+}
+
+fn draw_studio_flash_buttons(
+    app: &mut KeybrApp,
+    ui: &mut egui::Ui,
+    palette: CyberPalette,
+) {
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let save_lbl = if app.studio.unsaved_changes {
+        "SAVE TO FLASH *"
+    } else {
+        "SAVE TO FLASH"
+    };
+    let save_col = if app.studio.unsaved_changes {
+        palette.accent_primary
+    } else {
+        palette.text_secondary
+    };
+    if ui
+        .button(RichText::new(save_lbl).monospace().strong().size(11.0).color(save_col))
+        .on_hover_text("Persist live keymap edits to keyboard NVS flash memory")
+        .clicked()
+    {
+        app.studio.client.send(StudioCommand::SaveChanges);
+    }
+    if ui
+        .add_enabled(
+            app.studio.unsaved_changes,
+            egui::Button::new(RichText::new("DISCARD").monospace().size(10.5)),
+        )
+        .on_hover_text("Revert all unsaved RAM edits back to saved flash")
+        .clicked()
+    {
+        app.studio.client.send(StudioCommand::DiscardChanges);
+    }
+    if ui
+        .button(RichText::new("REFRESH").monospace().size(10.5))
+        .clicked()
+    {
+        app.studio.client.send(StudioCommand::RefreshAll);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.profile.custom_keymap.is_some()
+        && ui
+            .button(RichText::new("SYNC YAML").monospace().size(10.5))
+            .on_hover_text("Write live keymap to keymap.yaml for Hyprland overlay")
+            .clicked()
+    {
+        export_live_yaml(app);
+    }
+    if ui
+        .button(RichText::new("LOCK").monospace().size(10.5))
+        .on_hover_text("Re-lock ZMK Studio on keyboard")
+        .clicked()
+    {
+        app.studio.client.send(StudioCommand::LockKeyboard);
+    }
+}
+
+fn show_layers_panel(
+    app: &mut KeybrApp,
+    ui: &mut egui::Ui,
+    palette: CyberPalette,
+    can_edit: bool,
+    compact_horizontal: bool,
+) {
+    card_frame(ui, palette.hud_frame(), |ui| {
+        if !compact_horizontal {
+            ui.set_min_height(340.0);
+        }
+        let avail = app
+            .studio
+            .live_keymap
+            .as_ref()
+            .map(|k| k.available_layers)
+            .unwrap_or(0);
+        let cur_len = app
+            .studio
+            .live_keymap
+            .as_ref()
+            .map(|k| k.layers.len())
+            .or_else(|| app.profile.active_keymap().map(|k| k.layers.len()))
+            .unwrap_or(0);
+        let hdr = if avail > 0 {
+            format!("LAYERS ({cur_len}/{avail})")
+        } else {
+            format!("LAYERS ({cur_len})")
+        };
+
+        let layer_meta: Vec<(usize, u32, String)> = if let Some(ref zmk) = app.studio.live_keymap {
+            zmk.layers
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let n = if l.name.is_empty() {
+                        format!("Layer {i}")
+                    } else {
+                        l.name.clone()
+                    };
+                    (i, l.id, n)
+                })
+                .collect()
+        } else if let Some(km) = app.profile.active_keymap() {
+            km.layers
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (i, i as u32, l.short_name.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if compact_horizontal {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(hdr)
+                        .monospace()
+                        .strong()
+                        .size(11.0)
+                        .color(palette.accent_secondary),
+                );
+                for (idx, _id, name) in &layer_meta {
+                    let active = app.studio.active_layer_idx == *idx;
+                    if ui
+                        .selectable_label(
+                            active,
+                            RichText::new(format!("{idx}: {name}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(if active {
+                                    palette.accent_primary
+                                } else {
+                                    palette.text_primary
+                                }),
+                        )
+                        .clicked()
+                    {
+                        app.studio.select_layer(*idx);
+                    }
+                }
+                if can_edit
+                    && ui
+                        .small_button(RichText::new("+ ADD").monospace().size(10.0))
+                        .clicked()
+                {
+                    app.studio.client.send(StudioCommand::AddLayer);
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(
+                        !app.studio.use_flat_view,
+                        RichText::new("3D DECK").monospace().size(10.5),
+                    )
+                    .clicked()
+                {
+                    app.studio.use_flat_view = false;
+                }
+                if ui
+                    .selectable_label(
+                        app.studio.use_flat_view,
+                        RichText::new("2D MATRIX").monospace().size(10.5),
+                    )
+                    .clicked()
+                {
+                    app.studio.use_flat_view = true;
+                }
+            });
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(hdr)
+                    .monospace()
+                    .strong()
+                    .size(11.5)
+                    .color(palette.accent_secondary),
+            );
+            if can_edit {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(RichText::new("+ ADD").monospace().size(10.0))
+                        .clicked()
+                    {
+                        app.studio.client.send(StudioCommand::AddLayer);
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+
+        let total_layers = layer_meta.len();
+        for (idx, _id, name) in &layer_meta {
+            let active = app.studio.active_layer_idx == *idx;
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        active,
+                        RichText::new(format!("{idx}: {name}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(if active {
+                                palette.accent_primary
+                            } else {
+                                palette.text_primary
+                            }),
+                    )
+                    .clicked()
+                {
+                    app.studio.select_layer(*idx);
+                }
+                if can_edit {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if *idx > 0
+                            && ui
+                                .small_button(
+                                    RichText::new("x")
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(palette.danger),
+                                )
+                                .on_hover_text("Remove layer")
+                                .clicked()
+                        {
+                            app.studio
+                                .client
+                                .send(StudioCommand::RemoveLayer(*idx as u32));
+                        }
+                        if *idx + 1 < total_layers
+                            && ui
+                                .small_button(RichText::new("v").monospace().size(9.5))
+                                .on_hover_text("Move layer down")
+                                .clicked()
+                        {
+                            app.studio.client.send(StudioCommand::MoveLayer {
+                                start_index: *idx as u32,
+                                dest_index: (*idx + 1) as u32,
+                            });
+                        }
+                        if *idx > 0
+                            && ui
+                                .small_button(RichText::new("^").monospace().size(9.5))
+                                .on_hover_text("Move layer up")
+                                .clicked()
+                        {
+                            app.studio.client.send(StudioCommand::MoveLayer {
+                                start_index: *idx as u32,
+                                dest_index: (*idx - 1) as u32,
+                            });
+                        }
+                    });
+                }
+            });
+        }
+
+        if can_edit {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("RENAME ACTIVE LAYER")
+                    .monospace()
+                    .size(9.5)
+                    .color(palette.text_muted),
+            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.studio.layer_rename_buf)
+                        .desired_width(108.0),
+                );
+                if ui
+                    .small_button(RichText::new("SET").monospace().size(10.0))
+                    .clicked()
+                {
+                    if let Some(lid) = app.studio.active_layer_id() {
+                        let new_name = app.studio.layer_rename_buf.trim().to_string();
+                        app.studio.client.send(StudioCommand::RenameLayer {
+                            layer_id: lid,
+                            name: new_name,
+                        });
+                    }
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("KEYBOARD VIEW")
+                .monospace()
+                .size(9.5)
+                .color(palette.text_muted),
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(
+                    !app.studio.use_flat_view,
+                    RichText::new("3D DECK").monospace().size(10.5),
+                )
+                .clicked()
+            {
+                app.studio.use_flat_view = false;
+            }
+            if ui
+                .selectable_label(
+                    app.studio.use_flat_view,
+                    RichText::new("2D MATRIX").monospace().size(10.5),
+                )
+                .clicked()
+            {
+                app.studio.use_flat_view = true;
+            }
+        });
+    });
+}
+
+fn show_studio_keyboard_stage(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
+    let active_km = app.profile.active_keymap().cloned();
+    let deck_matches = active_km
+        .as_ref()
+        .is_some_and(|km| km.key_count() == app.keyboard_3d.geometry_slot_count());
+
+    if !app.studio.use_flat_view && deck_matches {
+        app.keyboard_3d.studio_selected_pos = app.studio.selected_key_pos;
+        let hovered = app.keyboard_3d.show_with_keymap(
+            ui,
+            340.0,
+            &app.layout,
+            None,
+            None,
+            None,
+            0,
+            0.25,
+            palette,
+            &app.profile.settings.cyber_fx,
+            0.0,
+            false,
+            active_km.as_ref(),
+            Some(app.studio.active_layer_idx),
+        );
+        if let Some(clicked_idx) = app.keyboard_3d.last_clicked_key {
+            if let Some(pos) = app.keyboard_3d.pos_for_key_index(clicked_idx) {
+                app.studio.select_key(pos);
+            }
+        }
+        if let Some(h_idx) = hovered {
+            if let (Some(km), Some(pos)) =
+                (active_km.as_ref(), app.keyboard_3d.pos_for_key_index(h_idx))
+            {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    ui.layer_id(),
+                    egui::Id::unique("studio_3d_key_tip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.label(
+                        RichText::new(km.describe_slot(pos))
+                            .monospace()
+                            .size(10.5)
+                            .color(palette.accent_secondary),
+                    );
+                    ui.label(
+                        RichText::new("Click keycap to edit binding")
+                            .monospace()
+                            .size(9.5)
+                            .color(palette.text_muted),
+                    );
+                });
+            }
+        }
+        app.keyboard_3d.studio_selected_pos = None;
+    } else {
+        card_frame(ui, palette.hud_frame(), |ui| {
+            ui.set_min_height(300.0);
+            show_flat_split_matrix(app, ui, palette);
+        });
+    }
 }
 
 fn show_flat_split_matrix(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
@@ -777,10 +867,12 @@ fn show_flat_split_matrix(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
         }
     };
 
-    let key_w = 56.0f32;
-    let key_h = 46.0f32;
-    let gap = 5.0f32;
-    let split_gap = 28.0f32;
+    let max_cols = rows.iter().map(|&(_, l, r)| l + r).max().unwrap_or(10) as f32;
+    let avail_w = ui.available_width();
+    let gap = if avail_w < 680.0 { 3.5f32 } else { 5.0f32 };
+    let split_gap = if avail_w < 680.0 { 16.0f32 } else { 28.0f32 };
+    let key_w = ((avail_w - split_gap - max_cols * gap - 8.0) / max_cols).clamp(32.0, 56.0);
+    let key_h = (key_w * 0.82).clamp(34.0, 46.0);
 
     for (start, left_n, right_n) in rows {
         let total_w = ((left_n + right_n) as f32) * (key_w + gap) + split_gap;
@@ -907,26 +999,37 @@ fn show_binding_editor(
             })
             .unwrap_or_else(|| format!("L{}", app.studio.active_layer_idx));
 
-        // Header + Quick Actions
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("KEY POS #{pos} · LAYER [{layer_label}]"))
-                    .monospace()
-                    .strong()
-                    .size(12.5)
-                    .color(palette.accent_primary),
-            );
-            if let Some(km) = app.profile.active_keymap() {
+        // Header + Quick Actions (responsive so buttons never collide with slot description)
+        let slot_desc = app
+            .profile
+            .active_keymap()
+            .map(|km| format!("  ({})", km.describe_slot(pos)));
+        responsive_bar(
+            ui,
+            780.0,
+            |ui| {
                 ui.label(
-                    RichText::new(format!("  ({})", km.describe_slot(pos)))
+                    RichText::new(format!("KEY POS #{pos} · LAYER [{layer_label}]"))
                         .monospace()
-                        .size(10.5)
-                        .color(palette.text_secondary),
+                        .strong()
+                        .size(12.5)
+                        .color(palette.accent_primary),
                 );
-            }
-            if can_edit {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(ref desc) = slot_desc {
+                    ui.label(
+                        RichText::new(desc)
+                            .monospace()
+                            .size(10.5)
+                            .color(palette.text_secondary),
+                    );
+                }
+            },
+            |ui, is_rtl| {
+                if !can_edit {
+                    return;
+                }
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let draw_apply = |app: &mut KeybrApp, ui: &mut egui::Ui| {
                     if ui
                         .button(
                             RichText::new("APPLY TO KB")
@@ -939,6 +1042,8 @@ fn show_binding_editor(
                     {
                         app.studio.send_current_binding();
                     }
+                };
+                let draw_none = |app: &mut KeybrApp, ui: &mut egui::Ui| {
                     if let Some(none_id) = app
                         .studio
                         .find_behavior_id_matching(|n| n == "none" || n.contains("no-op"))
@@ -953,6 +1058,8 @@ fn show_binding_editor(
                             app.studio.send_current_binding();
                         }
                     }
+                };
+                let draw_trans = |app: &mut KeybrApp, ui: &mut egui::Ui| {
                     if let Some(trans_id) = app
                         .studio
                         .find_behavior_id_matching(|n| n.contains("transparent") || n == "trans")
@@ -967,13 +1074,26 @@ fn show_binding_editor(
                             app.studio.send_current_binding();
                         }
                     }
+                };
+                let draw_instant = |app: &mut KeybrApp, ui: &mut egui::Ui| {
                     ui.checkbox(
                         &mut app.studio.instant_apply,
                         RichText::new("Instant apply").monospace().size(10.5),
                     );
-                });
-            }
-        });
+                };
+                if is_rtl {
+                    draw_apply(app, ui);
+                    draw_none(app, ui);
+                    draw_trans(app, ui);
+                    draw_instant(app, ui);
+                } else {
+                    draw_apply(app, ui);
+                    draw_trans(app, ui);
+                    draw_none(app, ui);
+                    draw_instant(app, ui);
+                }
+            },
+        );
 
         if !can_edit {
             ui.add_space(6.0);

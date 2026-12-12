@@ -19,7 +19,7 @@ use crate::charts::{
 };
 use crate::pages::practice::{telemetry_divider, telemetry_readout};
 use crate::theme::{
-    CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, paint_identicon,
+    CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, paint_identicon, responsive_bar,
 };
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
@@ -37,20 +37,24 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     centered_scroll_page(ui, SHELL_MAX_W, |ui| {
         // 1. Summary Telemetry Header (identicon + borderless readouts matching Practice!)
         card_frame(ui, palette.hud_frame(), |ui| {
-            ui.horizontal(|ui| {
-                paint_identicon(ui, &app.profile.settings.player_name, 26.0, palette, 1.0);
-                ui.label(
-                    RichText::new(format!(
-                        "PROFILE TELEMETRY · {} · {}",
-                        app.profile.settings.player_name.to_uppercase(),
-                        app.profile.settings.lesson.layout.name().to_uppercase()
-                    ))
-                    .monospace()
-                    .strong()
-                    .size(14.0)
-                    .color(palette.accent_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            responsive_bar(
+                ui,
+                740.0,
+                |ui| {
+                    paint_identicon(ui, &app.profile.settings.player_name, 26.0, palette, 1.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "PROFILE TELEMETRY · {} · {}",
+                            app.profile.settings.player_name.to_uppercase(),
+                            app.profile.settings.lesson.layout.name().to_uppercase()
+                        ))
+                        .monospace()
+                        .strong()
+                        .size(14.0)
+                        .color(palette.accent_primary),
+                    );
+                },
+                |ui, _| {
                     ui.label(
                         RichText::new(format!(
                             "WEEK: {}/7 ACTIVE · {} GOAL DAYS · {}d CADENCE",
@@ -62,8 +66,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         .size(10.5)
                         .color(palette.accent_secondary),
                     );
-                });
-            });
+                },
+            );
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 telemetry_readout(ui, "LESSONS", &format!("{}", summary.count), palette.accent_secondary, palette.text_muted);
@@ -124,15 +128,19 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         };
 
         card_frame(ui, palette.hud_frame(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("COACH BRIEF · TARGETED MOTOR TRAINING")
-                        .monospace()
-                        .strong()
-                        .size(12.5)
-                        .color(palette.accent_secondary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            responsive_bar(
+                ui,
+                680.0,
+                |ui| {
+                    ui.label(
+                        RichText::new("COACH BRIEF · TARGETED MOTOR TRAINING")
+                            .monospace()
+                            .strong()
+                            .size(12.5)
+                            .color(palette.accent_secondary),
+                    );
+                },
+                |ui, _| {
                     if !top_weak_keys.is_empty()
                         && ui
                             .button(
@@ -167,8 +175,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         }
                         launch_drill = Some(chars);
                     }
-                });
-            });
+                },
+            );
             ui.add_space(6.0);
             ui.label(RichText::new(coach_diagnosis).monospace().size(11.5).color(palette.text_primary));
             ui.add_space(6.0);
@@ -377,27 +385,31 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         // 8. Recent Session History Inspector with Per-Row Outlier Deletion
         card_frame(ui, palette.hud_frame(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "SESSION HISTORY ({} RECORDED ON {})",
-                        layout_results.len(),
-                        app.profile.settings.lesson.layout.name().to_uppercase()
-                    ))
-                    .monospace()
-                    .strong()
-                    .size(12.0)
-                    .color(palette.accent_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            responsive_bar(
+                ui,
+                760.0,
+                |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "SESSION HISTORY ({} RECORDED ON {})",
+                            layout_results.len(),
+                            app.profile.settings.lesson.layout.name().to_uppercase()
+                        ))
+                        .monospace()
+                        .strong()
+                        .size(12.0)
+                        .color(palette.accent_primary),
+                    );
+                },
+                |ui, _| {
                     ui.label(
                         RichText::new("Remove interrupted or outlier bursts individually without resetting profile")
                             .monospace()
                             .size(10.0)
                             .color(palette.text_muted),
                     );
-                });
-            });
+                },
+            );
             ui.add_space(8.0);
             if layout_results.is_empty() {
                 ui.label(

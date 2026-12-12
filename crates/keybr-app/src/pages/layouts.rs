@@ -9,7 +9,7 @@ use keybr_engine::keyboard::{
 
 use crate::app::KeybrApp;
 use crate::charts::paint_neon_bar;
-use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page};
+use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, responsive_bar};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let use_custom = !app.layout_compare_text.trim().is_empty();
@@ -38,15 +38,19 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     centered_scroll_page(ui, SHELL_MAX_W, |ui| {
         // 1. Clean separated Header + Layout Picker + Corpus Input
         card_frame(ui, palette.hud_frame(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("KEYBOARD LAYOUT ERGONOMICS ANALYZER")
-                        .monospace()
-                        .strong()
-                        .size(14.0)
-                        .color(palette.accent_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            responsive_bar(
+                ui,
+                560.0,
+                |ui| {
+                    ui.label(
+                        RichText::new("KEYBOARD LAYOUT ERGONOMICS ANALYZER")
+                            .monospace()
+                            .strong()
+                            .size(14.0)
+                            .color(palette.accent_primary),
+                    );
+                },
+                |ui, _| {
                     if ui
                         .button(
                             RichText::new("ACTIVATE THIS LAYOUT")
@@ -60,8 +64,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         app.recompute_curriculum();
                         app.regenerate_practice_lesson();
                     }
-                });
-            });
+                },
+            );
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {

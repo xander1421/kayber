@@ -783,8 +783,8 @@ impl CyberKeyboard3D {
         // 2. Depth-sorted keycap legends (with tap + hold sub-legends!), homing bars, and 3D Holo Finger Arcs
         let est_key_px = (rect.width() / 22.0).clamp(24.0, 40.0);
         let base_font = (est_key_px * 0.39).round().clamp(11.0, 15.0);
-        let mod_font = (base_font * 0.64).round().clamp(8.5, 10.5);
-        let sub_font = (base_font * 0.54).round().clamp(7.5, 9.0);
+        let mod_font = (base_font * 0.62).round().clamp(8.0, 10.5);
+        let sub_font = (base_font * 0.48).round().clamp(7.0, 8.5);
         let font_main = FontId::monospace(base_font);
         let font_mod = FontId::monospace(mod_font);
         let font_sub = FontId::monospace(sub_font);
@@ -999,14 +999,14 @@ impl CyberKeyboard3D {
         for (_, pos, text, sub_opt, fid, col, sub_col) in legend_queue {
             if let Some(sub) = sub_opt {
                 painter.text(
-                    Pos2::new(pos.x, pos.y - 3.0),
+                    Pos2::new(pos.x, pos.y - 3.6),
                     Align2::CENTER_CENTER,
                     &text,
                     fid,
                     col,
                 );
                 painter.text(
-                    Pos2::new(pos.x, pos.y + 6.0),
+                    Pos2::new(pos.x, pos.y + 5.8),
                     Align2::CENTER_CENTER,
                     &sub,
                     font_sub.clone(),

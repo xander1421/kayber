@@ -506,3 +506,105 @@ pub fn paint_identicon(ui: &mut egui::Ui, seed: &str, size: f32, palette: CyberP
         }
     }
 }
+
+/// Responsive split bar: places `left` and `right` on one horizontal row (right-aligned) when
+/// `ui.available_width() >= min_single_row_w`, or cleanly stacks them onto two wrapped rows
+/// with zero widget overlap on narrow / tiled windows.
+pub fn responsive_bar(
+    ui: &mut egui::Ui,
+    min_single_row_w: f32,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui, bool),
+) {
+    let mut unit = ();
+    responsive_bar_with(
+        ui,
+        &mut unit,
+        min_single_row_w,
+        |_, ui| left(ui),
+        |_, ui, is_rtl| right(ui, is_rtl),
+    );
+}
+
+/// State-threading variant of `responsive_bar` so both `left` and `right` closures can borrow
+/// `&mut T` (e.g. `&mut KeybrApp`) without borrow-checker conflicts.
+pub fn responsive_bar_with<T>(
+    ui: &mut egui::Ui,
+    state: &mut T,
+    min_single_row_w: f32,
+    left: impl FnOnce(&mut T, &mut egui::Ui),
+    right: impl FnOnce(&mut T, &mut egui::Ui, bool),
+) {
+    if ui.available_width() >= min_single_row_w {
+        ui.horizontal(|ui| {
+            left(state, ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                right(state, ui, true);
+            });
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            left(state, ui);
+        });
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            right(state, ui, false);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responsive_bar_stacks_without_overlap_when_narrow_and_stays_single_row_when_wide() {
+        let run_case = |viewport_w: f32| -> (egui::Rect, egui::Rect, bool) {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(viewport_w, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut left_rect = egui::Rect::NOTHING;
+            let mut right_rect = egui::Rect::NOTHING;
+            let mut saw_rtl = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut state = 0usize;
+                    responsive_bar_with(
+                        ui,
+                        &mut state,
+                        940.0,
+                        |s, ui| {
+                            *s += 1;
+                            left_rect = ui.allocate_space(egui::vec2(480.0, 24.0)).1;
+                        },
+                        |s, ui, is_rtl| {
+                            *s += 1;
+                            saw_rtl = is_rtl;
+                            right_rect = ui.allocate_space(egui::vec2(380.0, 24.0)).1;
+                        },
+                    );
+                    assert_eq!(state, 2);
+                });
+            });
+            out.textures_delta.clear();
+            (left_rect, right_rect, saw_rtl)
+        };
+
+        // Wide window (1040px): single row, RTL right section, zero overlap
+        let (wl, wr, wide_rtl) = run_case(1040.0);
+        assert!(wide_rtl);
+        assert!(!wl.intersects(wr), "wide left {wl:?} overlapped right {wr:?}");
+        assert!((wl.center().y - wr.center().y).abs() < 4.0);
+
+        // Narrow/tiled window (720px): stacked onto 2 rows, zero overlap
+        let (nl, nr, narrow_rtl) = run_case(720.0);
+        assert!(!narrow_rtl);
+        assert!(!nl.intersects(nr), "narrow left {nl:?} overlapped right {nr:?}");
+        assert!(nr.top() >= nl.bottom(), "expected stacked rows: {nl:?} vs {nr:?}");
+    }
+}

@@ -18,7 +18,8 @@ use keybr_engine::text_input::{CharState, DisplayChar, TextInput};
 
 use crate::app::KeybrApp;
 use crate::theme::{
-    CyberPalette, RIBBON_MAX_W, SHELL_MAX_W, card_frame, centered_column, scale_alpha, with_alpha,
+    CyberPalette, RIBBON_MAX_W, SHELL_MAX_W, card_frame, centered_column, responsive_bar,
+    responsive_bar_with, scale_alpha, with_alpha,
 };
 
 /// Cached `LayoutJob` lines rebuilt ONLY on keystrokes/resize/height/theme change; passed to
@@ -78,135 +79,165 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             ui.add_space(top_pad);
         }
 
-        // 1. Compact Centered Telemetry + Controls Bar (Tier 1 Card)
+        // 1. Compact Centered Telemetry + Controls Bar (Tier 1 Card — stacks cleanly below 940px)
         card_frame(ui, palette.hud_frame(), |ui| {
-            ui.horizontal(|ui| {
-                telemetry_readout(
-                    ui,
-                    unit.label(),
-                    &speed_str,
-                    scale_alpha(palette.text_primary, focus_alpha),
-                    scale_alpha(palette.text_muted, focus_alpha),
-                );
-                telemetry_divider(ui, palette);
-                telemetry_readout(
-                    ui,
-                    "ACCURACY",
-                    &format!("{live_acc:04.1}%"),
-                    scale_alpha(
-                        if live_acc >= 96.0 {
-                            palette.success
-                        } else if live_acc >= 90.0 {
-                            palette.warning
-                        } else {
-                            palette.danger
-                        },
-                        focus_alpha,
-                    ),
-                    scale_alpha(palette.text_muted, focus_alpha),
-                );
-                telemetry_divider(ui, palette);
-                telemetry_readout(
-                    ui,
-                    "STREAK",
-                    &format!("{:02}", app.session_streak),
-                    scale_alpha(streak_col, (focus_alpha + 0.25).min(1.0)),
-                    scale_alpha(palette.text_muted, focus_alpha),
-                );
-                telemetry_divider(ui, palette);
-                telemetry_readout(
-                    ui,
-                    "DAILY",
-                    &daily_str,
-                    scale_alpha(
-                        if habit.today_ratio >= 1.0 {
-                            palette.success
-                        } else {
-                            palette.accent_secondary
-                        },
-                        focus_alpha,
-                    ),
-                    scale_alpha(palette.text_muted, focus_alpha),
-                );
-                telemetry_divider(ui, palette);
-
-                // Cadence oscilloscope with horizontal target-WPM reference groove
-                paint_cadence_oscilloscope(
-                    ui,
-                    &app.practice_input,
-                    eff_target,
-                    palette,
-                    116.0,
-                    28.0,
-                    focus_alpha,
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let show_osc = ui.available_width() >= 480.0;
+            responsive_bar_with(
+                ui,
+                app,
+                940.0,
+                |app, ui| {
+                    telemetry_readout(
+                        ui,
+                        unit.label(),
+                        &speed_str,
+                        scale_alpha(palette.text_primary, focus_alpha),
+                        scale_alpha(palette.text_muted, focus_alpha),
+                    );
+                    telemetry_divider(ui, palette);
+                    telemetry_readout(
+                        ui,
+                        "ACCURACY",
+                        &format!("{live_acc:04.1}%"),
+                        scale_alpha(
+                            if live_acc >= 96.0 {
+                                palette.success
+                            } else if live_acc >= 90.0 {
+                                palette.warning
+                            } else {
+                                palette.danger
+                            },
+                            focus_alpha,
+                        ),
+                        scale_alpha(palette.text_muted, focus_alpha),
+                    );
+                    telemetry_divider(ui, palette);
+                    telemetry_readout(
+                        ui,
+                        "STREAK",
+                        &format!("{:02}", app.session_streak),
+                        scale_alpha(streak_col, (focus_alpha + 0.25).min(1.0)),
+                        scale_alpha(palette.text_muted, focus_alpha),
+                    );
+                    telemetry_divider(ui, palette);
+                    telemetry_readout(
+                        ui,
+                        "DAILY",
+                        &daily_str,
+                        scale_alpha(
+                            if habit.today_ratio >= 1.0 {
+                                palette.success
+                            } else {
+                                palette.accent_secondary
+                            },
+                            focus_alpha,
+                        ),
+                        scale_alpha(palette.text_muted, focus_alpha),
+                    );
+                    if show_osc {
+                        telemetry_divider(ui, palette);
+                        paint_cadence_oscilloscope(
+                            ui,
+                            &app.practice_input,
+                            eff_target,
+                            palette,
+                            116.0,
+                            28.0,
+                            focus_alpha,
+                        );
+                    }
+                },
+                |app, ui, is_rtl| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if ui
-                        .selectable_label(
-                            app.show_lesson_settings,
-                            RichText::new("CONFIG")
-                                .monospace()
-                                .size(11.0)
-                                .color(scale_alpha(palette.text_secondary, focus_alpha)),
-                        )
-                        .clicked()
-                    {
-                        app.show_lesson_settings = !app.show_lesson_settings;
-                        if app.show_lesson_settings {
-                            app.show_deck_armory = false;
+                    let draw_config = |app: &mut KeybrApp, ui: &mut egui::Ui| {
+                        if ui
+                            .selectable_label(
+                                app.show_lesson_settings,
+                                RichText::new("CONFIG")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(scale_alpha(palette.text_secondary, focus_alpha)),
+                            )
+                            .clicked()
+                        {
+                            app.show_lesson_settings = !app.show_lesson_settings;
+                            if app.show_lesson_settings {
+                                app.show_deck_armory = false;
+                            }
                         }
-                    }
-                    if ui
-                        .button(
-                            RichText::new("RESET")
-                                .monospace()
-                                .size(11.0)
-                                .color(scale_alpha(palette.text_secondary, focus_alpha)),
-                        )
-                        .on_hover_text("Generate fresh burst [Tab]")
-                        .clicked()
-                    {
-                        app.rest_remaining_sec = 0.0;
-                        app.rest_guard_sec = 0.0;
-                        app.regenerate_practice_lesson();
-                    }
-                    let deck_lbl = format!("DECK: {}", app.profile.settings.cyber_fx.deck_model.label());
-                    if ui
-                        .selectable_label(
-                            app.show_deck_armory,
-                            RichText::new(deck_lbl)
-                                .monospace()
-                                .size(11.0)
-                                .color(scale_alpha(palette.accent_primary, focus_alpha)),
-                        )
-                        .clicked()
-                    {
-                        app.show_deck_armory = !app.show_deck_armory;
-                        if app.show_deck_armory {
-                            app.show_lesson_settings = false;
+                    };
+                    let draw_reset = |app: &mut KeybrApp, ui: &mut egui::Ui| {
+                        if ui
+                            .button(
+                                RichText::new("RESET")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(scale_alpha(palette.text_secondary, focus_alpha)),
+                            )
+                            .on_hover_text("Generate fresh burst [Tab]")
+                            .clicked()
+                        {
+                            app.rest_remaining_sec = 0.0;
+                            app.rest_guard_sec = 0.0;
+                            app.regenerate_practice_lesson();
                         }
+                    };
+                    let draw_deck = |app: &mut KeybrApp, ui: &mut egui::Ui| {
+                        let deck_lbl =
+                            format!("DECK: {}", app.profile.settings.cyber_fx.deck_model.label());
+                        if ui
+                            .selectable_label(
+                                app.show_deck_armory,
+                                RichText::new(deck_lbl)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(scale_alpha(palette.accent_primary, focus_alpha)),
+                            )
+                            .clicked()
+                        {
+                            app.show_deck_armory = !app.show_deck_armory;
+                            if app.show_deck_armory {
+                                app.show_lesson_settings = false;
+                            }
+                        }
+                    };
+                    let draw_view = |app: &mut KeybrApp, ui: &mut egui::Ui| {
+                        let cam_lbl = format!(
+                            "VIEW: {}",
+                            app.profile.settings.cyber_fx.camera_preset.label()
+                        );
+                        if ui
+                            .button(
+                                RichText::new(cam_lbl)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(scale_alpha(palette.text_secondary, focus_alpha)),
+                            )
+                            .clicked()
+                        {
+                            let all = CameraPreset::ALL;
+                            let idx = all
+                                .iter()
+                                .position(|&p| p == app.profile.settings.cyber_fx.camera_preset)
+                                .unwrap_or(0);
+                            app.profile.settings.cyber_fx.camera_preset =
+                                all[(idx + 1) % all.len()];
+                        }
+                    };
+
+                    if is_rtl {
+                        draw_config(app, ui);
+                        draw_reset(app, ui);
+                        draw_deck(app, ui);
+                        draw_view(app, ui);
+                    } else {
+                        draw_view(app, ui);
+                        draw_deck(app, ui);
+                        draw_reset(app, ui);
+                        draw_config(app, ui);
                     }
-                    let cam_lbl = format!("VIEW: {}", app.profile.settings.cyber_fx.camera_preset.label());
-                    if ui
-                        .button(
-                            RichText::new(cam_lbl)
-                                .monospace()
-                                .size(11.0)
-                                .color(scale_alpha(palette.text_secondary, focus_alpha)),
-                        )
-                        .clicked()
-                    {
-                        let all = CameraPreset::ALL;
-                        let idx = all
-                            .iter()
-                            .position(|&p| p == app.profile.settings.cyber_fx.camera_preset)
-                            .unwrap_or(0);
-                        app.profile.settings.cyber_fx.camera_preset = all[(idx + 1) % all.len()];
-                    }
-                });
-            });
+                },
+            );
         });
 
         ui.add_space(10.0);
@@ -266,100 +297,112 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         ui.add_space(4.0);
 
-        // 26 letter tiles centered horizontally on the shared axis
-        let tile_sz = 26.0f32;
-        let tile_gap = 4.0f32;
+        // Responsive centered letter mastery strip: scales smoothly onto 1 row down to ~570px,
+        // or splits evenly into 2 centered rows (e.g., 13 + 13) so there are never ragged orphan tiles!
         let key_count = app.lesson_keys.keys.len();
-        let row_w = (key_count as f32) * tile_sz + (key_count.saturating_sub(1) as f32) * tile_gap;
         let avail_w = ui.available_width();
-        let side_pad = ((avail_w - row_w) * 0.5).max(0.0);
+        let single_row_min_w = (key_count as f32) * 19.5 + (key_count.saturating_sub(1) as f32) * 2.5;
+        let two_rows = key_count > 14 && avail_w < single_row_min_w;
+        let per_row = if two_rows { key_count.div_ceil(2) } else { key_count.max(1) };
+        let tile_gap = if !two_rows && avail_w < 790.0 { 2.5f32 } else { 4.0f32 };
+        let tile_sz = ((avail_w - (per_row.saturating_sub(1) as f32) * tile_gap) / (per_row as f32))
+            .clamp(19.0, 26.0);
+        let tile_font = if tile_sz < 23.0 { 10.5 } else { 12.0 };
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(tile_gap, 4.0);
-            if side_pad > 0.0 && avail_w >= row_w {
-                ui.add_space(side_pad);
-            }
-            for lk in &app.lesson_keys.keys {
-                let is_inspected = app.inspected_key_cp == Some(lk.letter.code_point);
-                let col = palette.confidence_color(lk.confidence, lk.is_included);
-                let (tile_rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(tile_sz, tile_sz), Sense::click());
-                let p = ui.painter_at(tile_rect);
+        for row_slice in app.lesson_keys.keys.chunks(per_row) {
+            let n = row_slice.len();
+            let row_w = (n as f32) * tile_sz + (n.saturating_sub(1) as f32) * tile_gap;
+            let side_pad = ((avail_w - row_w) * 0.5).max(0.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(tile_gap, 4.0);
+                if side_pad > 0.0 {
+                    ui.add_space(side_pad);
+                }
+                for lk in row_slice {
+                    let is_inspected = app.inspected_key_cp == Some(lk.letter.code_point);
+                    let col = palette.confidence_color(lk.confidence, lk.is_included);
+                    let (tile_rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(tile_sz, tile_sz), Sense::click());
+                    let p = ui.painter_at(tile_rect);
 
-                let bg = if lk.is_focused {
-                    scale_alpha(with_alpha(palette.accent_primary, 40), focus_alpha)
-                } else if lk.is_included {
-                    scale_alpha(with_alpha(col, 24), focus_alpha)
-                } else {
-                    scale_alpha(with_alpha(palette.bg_void, 175), focus_alpha)
-                };
-                let border = if is_inspected || lk.is_focused {
-                    scale_alpha(palette.accent_primary, focus_alpha)
-                } else if lk.is_included {
-                    scale_alpha(with_alpha(col, 130), focus_alpha)
-                } else {
-                    scale_alpha(palette.border_subtle(), focus_alpha)
-                };
-                p.rect_filled(tile_rect, 3.0, bg);
-                p.rect_stroke(tile_rect, 3.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+                    let bg = if lk.is_focused {
+                        scale_alpha(with_alpha(palette.accent_primary, 40), focus_alpha)
+                    } else if lk.is_included {
+                        scale_alpha(with_alpha(col, 24), focus_alpha)
+                    } else {
+                        scale_alpha(with_alpha(palette.bg_void, 175), focus_alpha)
+                    };
+                    let border = if is_inspected || lk.is_focused {
+                        scale_alpha(palette.accent_primary, focus_alpha)
+                    } else if lk.is_included {
+                        scale_alpha(with_alpha(col, 130), focus_alpha)
+                    } else {
+                        scale_alpha(palette.border_subtle(), focus_alpha)
+                    };
+                    p.rect_filled(tile_rect, 3.0, bg);
+                    p.rect_stroke(tile_rect, 3.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
 
-                // Precision 2px bottom mastery bar
-                if lk.is_included {
-                    let frac = lk.confidence.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-                    let bar_w = (tile_rect.width() - 4.0) * frac;
-                    if bar_w > 0.5 {
-                        p.rect_filled(
-                            Rect::from_min_size(
-                                Pos2::new(tile_rect.left() + 2.0, tile_rect.bottom() - 3.5),
-                                Vec2::new(bar_w, 2.0),
-                            ),
-                            1.0,
-                            scale_alpha(col, focus_alpha),
-                        );
+                    // Precision 2px bottom mastery bar
+                    if lk.is_included {
+                        let frac = lk.confidence.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                        let bar_w = (tile_rect.width() - 4.0) * frac;
+                        if bar_w > 0.5 {
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(tile_rect.left() + 2.0, tile_rect.bottom() - 3.5),
+                                    Vec2::new(bar_w, 2.0),
+                                ),
+                                1.0,
+                                scale_alpha(col, focus_alpha),
+                            );
+                        }
+                    }
+
+                    let text_col = if lk.is_focused {
+                        palette.accent_primary
+                    } else if lk.is_included {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    };
+                    p.text(
+                        Pos2::new(tile_rect.center().x, tile_rect.center().y - 1.0),
+                        Align2::CENTER_CENTER,
+                        lk.letter.ch.to_ascii_uppercase().to_string(),
+                        FontId::monospace(tile_font),
+                        scale_alpha(text_col, focus_alpha),
+                    );
+
+                    let tip = if lk.is_included {
+                        let wpm_s = lk
+                            .current_wpm()
+                            .map(|w| format!("{w:.1} WPM"))
+                            .unwrap_or_else(|| "calibrating".into());
+                        let conf_s = lk
+                            .confidence
+                            .map(|c| format!("{:.0}%", (c * 100.0).min(150.0)))
+                            .unwrap_or_else(|| "0%".into());
+                        format!(
+                            "[{}] · {wpm_s} · confidence {conf_s} · acc {:.0}% · click to inspect",
+                            lk.letter.ch.to_ascii_uppercase(),
+                            lk.recent_accuracy * 100.0
+                        )
+                    } else {
+                        format!(
+                            "[{}] · locked (master active keys cleanly to unlock)",
+                            lk.letter.ch.to_ascii_uppercase()
+                        )
+                    };
+                    let resp = resp.on_hover_text(tip);
+                    if resp.clicked() {
+                        clicked_letter = Some(lk.letter.code_point);
                     }
                 }
-
-                let text_col = if lk.is_focused {
-                    palette.accent_primary
-                } else if lk.is_included {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                };
-                p.text(
-                    Pos2::new(tile_rect.center().x, tile_rect.center().y - 1.0),
-                    Align2::CENTER_CENTER,
-                    lk.letter.ch.to_ascii_uppercase().to_string(),
-                    FontId::monospace(12.0),
-                    scale_alpha(text_col, focus_alpha),
-                );
-
-                let tip = if lk.is_included {
-                    let wpm_s = lk
-                        .current_wpm()
-                        .map(|w| format!("{w:.1} WPM"))
-                        .unwrap_or_else(|| "calibrating".into());
-                    let conf_s = lk
-                        .confidence
-                        .map(|c| format!("{:.0}%", (c * 100.0).min(150.0)))
-                        .unwrap_or_else(|| "0%".into());
-                    format!(
-                        "[{}] · {wpm_s} · confidence {conf_s} · acc {:.0}% · click to inspect",
-                        lk.letter.ch.to_ascii_uppercase(),
-                        lk.recent_accuracy * 100.0
-                    )
-                } else {
-                    format!(
-                        "[{}] · locked (master active keys cleanly to unlock)",
-                        lk.letter.ch.to_ascii_uppercase()
-                    )
-                };
-                let resp = resp.on_hover_text(tip);
-                if resp.clicked() {
-                    clicked_letter = Some(lk.letter.code_point);
-                }
+            });
+            if two_rows {
+                ui.add_space(3.0);
             }
-        });
+        }
 
         if let Some(cp) = clicked_letter {
             app.inspected_key_cp = if app.inspected_key_cp == Some(cp) { None } else { Some(cp) };
@@ -568,7 +611,7 @@ fn show_post_lesson_strip(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
         .inner_margin(egui::Margin::symmetric(14, 7))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if let Some(ref s) = app.last_lesson_summary {
                     let delta_s = if s.delta_wpm.abs() >= 0.2 {
                         format!(" ({:+.1})", s.delta_wpm)
@@ -637,12 +680,33 @@ fn show_post_lesson_strip(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
                 }
 
                 if resting {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.available_width() >= 210.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ready = app.rest_guard_sec <= 0.0;
+                            let btn_lbl = if ready {
+                                format!("NEXT BURST ({:.0}s) [SPACE]", app.rest_remaining_sec.ceil())
+                            } else {
+                                format!("CONSOLIDATING ({:.0}s)...", app.rest_remaining_sec.ceil())
+                            };
+                            if ui
+                                .button(
+                                    RichText::new(btn_lbl)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(palette.accent_primary),
+                                )
+                                .clicked()
+                            {
+                                app.rest_remaining_sec = 0.0;
+                                app.rest_guard_sec = 0.0;
+                            }
+                        });
+                    } else {
                         let ready = app.rest_guard_sec <= 0.0;
                         let btn_lbl = if ready {
-                            format!("NEXT BURST ({:.0}s) [SPACE]", app.rest_remaining_sec.ceil())
+                            format!("NEXT ({:.0}s)", app.rest_remaining_sec.ceil())
                         } else {
-                            format!("CONSOLIDATING ({:.0}s)...", app.rest_remaining_sec.ceil())
+                            format!("REST ({:.0}s)", app.rest_remaining_sec.ceil())
                         };
                         if ui
                             .button(
@@ -656,7 +720,7 @@ fn show_post_lesson_strip(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
                             app.rest_remaining_sec = 0.0;
                             app.rest_guard_sec = 0.0;
                         }
-                    });
+                    }
                 }
             });
         });
@@ -771,35 +835,40 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
     let (clean_lessons, best_clean_wpm, active_days) = app.profile.clean_milestone_stats();
 
     card_frame(ui, palette.hud_frame(), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("3D HARDWARE DECK ARMORY (8 MODELS)")
+        responsive_bar(
+            ui,
+            780.0,
+            |ui| {
+                ui.label(
+                    RichText::new("3D HARDWARE DECK ARMORY (8 MODELS)")
+                        .monospace()
+                        .strong()
+                        .size(12.0)
+                        .color(palette.accent_primary),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "· {clean_lessons} clean bursts (>=94%) · {best_clean_wpm:.0} WPM peak · {active_days}d · {unlocked_keys}/26 keys"
+                    ))
                     .monospace()
-                    .strong()
-                    .size(12.0)
-                    .color(palette.accent_primary),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "· {clean_lessons} clean bursts (>=94%) · {best_clean_wpm:.0} WPM peak · {active_days}d · {unlocked_keys}/26 keys"
-                ))
-                .monospace()
-                .size(10.5)
-                .color(palette.text_muted),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    .size(10.5)
+                    .color(palette.text_muted),
+                );
+            },
+            |ui, _| {
                 ui.checkbox(
                     &mut app.profile.sandbox_unlock_all_decks,
                     RichText::new("Sandbox: Unlock All").monospace().size(10.5),
                 );
-            });
-        });
+            },
+        );
 
         ui.add_space(8.0);
 
-        // Uniform 4x2 equal-column hardware grid (zero ragged staircase!)
-        for row_chunk in DeckModelId::ALL.chunks(4) {
-            ui.columns(4, |cols| {
+        // Responsive 4x2 (wide) or 2x4 (narrow) equal-column hardware grid
+        let cols_per_row = if ui.available_width() >= 720.0 { 4 } else { 2 };
+        for row_chunk in DeckModelId::ALL.chunks(cols_per_row) {
+            ui.columns(cols_per_row, |cols| {
                 for (i, &deck) in row_chunk.iter().enumerate() {
                     let is_unlocked = app.profile.is_deck_unlocked(deck, unlocked_keys);
                     let is_equipped = app.profile.settings.cyber_fx.deck_model == deck;
@@ -1278,9 +1347,9 @@ pub fn show_keymap_layer_bar(
             .sum::<f32>();
     let pad = ((ui.available_width() - est_w) * 0.5).max(0.0);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        if pad > 0.0 {
+        if pad > 0.0 && ui.available_width() >= est_w {
             ui.add_space(pad);
         }
         ui.label(

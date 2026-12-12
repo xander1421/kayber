@@ -7,7 +7,10 @@ use keybr_engine::race::RacePhase;
 
 use crate::app::KeybrApp;
 use crate::pages::practice::{paint_typing_ribbon_cached, telemetry_divider, telemetry_readout};
-use crate::theme::{CyberPalette, RIBBON_MAX_W, SHELL_MAX_W, card_frame, centered_column, with_alpha};
+use crate::theme::{
+    CyberPalette, RIBBON_MAX_W, SHELL_MAX_W, card_frame, centered_column, responsive_bar_with,
+    with_alpha,
+};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let rank = app.race.player_rank();
@@ -16,50 +19,76 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     centered_column(ui, SHELL_MAX_W, |ui| {
         // 1. Non-wrapped balanced Race Header Bar
         card_frame(ui, palette.hud_frame(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("CYBER-RACE 2077")
-                        .monospace()
-                        .strong()
-                        .size(14.0)
-                        .color(palette.accent_primary),
-                );
-                ui.separator();
-                ui.label(RichText::new("Bot WPM:").monospace().size(11.0).color(palette.text_secondary));
-                ui.add(
-                    egui::Slider::new(&mut app.profile.settings.bot_race_wpm, 25.0..=130.0)
-                        .step_by(5.0),
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("NEW RACE [TAB]").monospace().size(11.0))
-                        .clicked()
-                    {
-                        app.start_new_race();
+            responsive_bar_with(
+                ui,
+                app,
+                760.0,
+                |app, ui| {
+                    ui.label(
+                        RichText::new("CYBER-RACE 2077")
+                            .monospace()
+                            .strong()
+                            .size(14.0)
+                            .color(palette.accent_primary),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Bot WPM:")
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut app.profile.settings.bot_race_wpm, 25.0..=130.0)
+                            .step_by(5.0),
+                    );
+                },
+                |app, ui, is_rtl| {
+                    let draw_btn = |app: &mut KeybrApp, ui: &mut egui::Ui| {
+                        if ui
+                            .button(RichText::new("NEW RACE [TAB]").monospace().size(11.0))
+                            .clicked()
+                        {
+                            app.start_new_race();
+                        }
+                    };
+                    let draw_wpm = |app: &KeybrApp, ui: &mut egui::Ui| {
+                        telemetry_readout(
+                            ui,
+                            "YOUR WPM",
+                            &format!("{:.1}", app.race.cars[0].current_wpm),
+                            palette.success,
+                            palette.text_muted,
+                        );
+                    };
+                    let draw_rank = |ui: &mut egui::Ui| {
+                        telemetry_readout(
+                            ui,
+                            "RANK",
+                            &format!("#{rank}/{total_cars}"),
+                            if rank == 1 {
+                                palette.accent_primary
+                            } else {
+                                palette.accent_secondary
+                            },
+                            palette.text_muted,
+                        );
+                    };
+                    if is_rtl {
+                        draw_btn(app, ui);
+                        ui.add_space(10.0);
+                        draw_wpm(app, ui);
+                        telemetry_divider(ui, palette);
+                        draw_rank(ui);
+                    } else {
+                        draw_rank(ui);
+                        telemetry_divider(ui, palette);
+                        draw_wpm(app, ui);
+                        ui.add_space(10.0);
+                        draw_btn(app, ui);
                     }
-                    ui.add_space(10.0);
-                    telemetry_readout(
-                        ui,
-                        "YOUR WPM",
-                        &format!("{:.1}", app.race.cars[0].current_wpm),
-                        palette.success,
-                        palette.text_muted,
-                    );
-                    telemetry_divider(ui, palette);
-                    telemetry_readout(
-                        ui,
-                        "RANK",
-                        &format!("#{rank}/{total_cars}"),
-                        if rank == 1 {
-                            palette.accent_primary
-                        } else {
-                            palette.accent_secondary
-                        },
-                        palette.text_muted,
-                    );
-                });
-            });
+                },
+            );
         });
 
         ui.add_space(10.0);

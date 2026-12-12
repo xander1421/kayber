@@ -5,7 +5,7 @@ use keybr_engine::keyboard::LayoutId;
 use keybr_engine::result::TextKind;
 
 use crate::app::KeybrApp;
-use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page};
+use crate::theme::{CyberPalette, SHELL_MAX_W, card_frame, centered_scroll_page, responsive_bar};
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let now_unix = app.now_unix_ms();
@@ -13,47 +13,50 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
     centered_scroll_page(ui, SHELL_MAX_W, |ui| {
         card_frame(ui, palette.hud_frame(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("LOCAL HALL OF FAME · PERSONAL BESTS")
-                        .monospace()
-                        .strong()
-                        .size(14.0)
-                        .color(palette.accent_primary),
-                );
-                ui.separator();
-                ui.label(RichText::new("Layout:").monospace().size(11.0).color(palette.text_secondary));
-                egui::ComboBox::from_id_salt("hs_layout_filter")
-                    .selected_text(
-                        app.hs_filter_layout
-                            .map(|l| l.name())
-                            .unwrap_or("All Layouts"),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut app.hs_filter_layout, None, "All Layouts");
-                        for id in LayoutId::ALL {
-                            ui.selectable_value(&mut app.hs_filter_layout, Some(id), id.name());
-                        }
-                    });
+            responsive_bar(
+                ui,
+                840.0,
+                |ui| {
+                    ui.label(
+                        RichText::new("LOCAL HALL OF FAME · PERSONAL BESTS")
+                            .monospace()
+                            .strong()
+                            .size(14.0)
+                            .color(palette.accent_primary),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new("Layout:").monospace().size(11.0).color(palette.text_secondary));
+                    egui::ComboBox::from_id_salt("hs_layout_filter")
+                        .selected_text(
+                            app.hs_filter_layout
+                                .map(|l| l.name())
+                                .unwrap_or("All Layouts"),
+                        )
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut app.hs_filter_layout, None, "All Layouts");
+                            for id in LayoutId::ALL {
+                                ui.selectable_value(&mut app.hs_filter_layout, Some(id), id.name());
+                            }
+                        });
 
-                ui.label(RichText::new("Mode:").monospace().size(11.0).color(palette.text_secondary));
-                egui::ComboBox::from_id_salt("hs_mode_filter")
-                    .selected_text(app.hs_filter_mode.map(|m| m.label()).unwrap_or("All Modes"))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut app.hs_filter_mode, None, "All Modes");
-                        for m in [
-                            TextKind::Generated,
-                            TextKind::Natural,
-                            TextKind::Code,
-                            TextKind::Numbers,
-                            TextKind::TypingTest,
-                            TextKind::CyberRace,
-                        ] {
-                            ui.selectable_value(&mut app.hs_filter_mode, Some(m), m.label());
-                        }
-                    });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Mode:").monospace().size(11.0).color(palette.text_secondary));
+                    egui::ComboBox::from_id_salt("hs_mode_filter")
+                        .selected_text(app.hs_filter_mode.map(|m| m.label()).unwrap_or("All Modes"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut app.hs_filter_mode, None, "All Modes");
+                            for m in [
+                                TextKind::Generated,
+                                TextKind::Natural,
+                                TextKind::Code,
+                                TextKind::Numbers,
+                                TextKind::TypingTest,
+                                TextKind::CyberRace,
+                            ] {
+                                ui.selectable_value(&mut app.hs_filter_mode, Some(m), m.label());
+                            }
+                        });
+                },
+                |ui, _| {
                     ui.selectable_value(
                         &mut app.hs_sort_by_wpm,
                         true,
@@ -64,8 +67,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         false,
                         RichText::new("SORT: SCORE").monospace().size(10.5),
                     );
-                });
-            });
+                },
+            );
         });
 
         ui.add_space(12.0);

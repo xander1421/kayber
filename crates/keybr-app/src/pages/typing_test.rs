@@ -8,7 +8,8 @@ use keybr_engine::lesson::TypingTestSource;
 use crate::app::{KeybrApp, TestMode};
 use crate::pages::practice::{paint_typing_ribbon_cached, telemetry_divider, telemetry_readout};
 use crate::theme::{
-    CyberPalette, RIBBON_MAX_W, SHELL_MAX_W, card_frame, centered_column, scale_alpha, with_alpha,
+    CyberPalette, RIBBON_MAX_W, SHELL_MAX_W, card_frame, centered_column, responsive_bar,
+    responsive_bar_with, scale_alpha, with_alpha,
 };
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
@@ -37,85 +38,89 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         // 1. Controls + Borderless Telemetry Header
         card_frame(ui, palette.hud_frame(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("MODE:")
-                        .monospace()
-                        .size(11.0)
-                        .color(scale_alpha(palette.accent_primary, focus_alpha)),
-                );
-                for mode in [
-                    TestMode::Timed(15),
-                    TestMode::Timed(30),
-                    TestMode::Timed(60),
-                    TestMode::Timed(120),
-                    TestMode::Words(25),
-                    TestMode::Words(50),
-                    TestMode::Words(100),
-                ] {
+            responsive_bar_with(
+                ui,
+                app,
+                880.0,
+                |app, ui| {
+                    ui.label(
+                        RichText::new("MODE:")
+                            .monospace()
+                            .size(11.0)
+                            .color(scale_alpha(palette.accent_primary, focus_alpha)),
+                    );
+                    for mode in [
+                        TestMode::Timed(15),
+                        TestMode::Timed(30),
+                        TestMode::Timed(60),
+                        TestMode::Timed(120),
+                        TestMode::Words(25),
+                        TestMode::Words(50),
+                        TestMode::Words(100),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                app.test_mode == mode,
+                                RichText::new(mode.label())
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(scale_alpha(palette.text_primary, focus_alpha)),
+                            )
+                            .clicked()
+                        {
+                            app.test_mode = mode;
+                            app.reset_typing_test();
+                        }
+                    }
+
+                    ui.separator();
+                    for src in TypingTestSource::ALL {
+                        if ui
+                            .selectable_label(
+                                app.test_source == src,
+                                RichText::new(src.label())
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(scale_alpha(palette.accent_secondary, focus_alpha)),
+                            )
+                            .clicked()
+                        {
+                            app.test_source = src;
+                            app.reset_typing_test();
+                        }
+                    }
+                    ui.separator();
                     if ui
-                        .selectable_label(
-                            app.test_mode == mode,
-                            RichText::new(mode.label())
-                                .monospace()
-                                .size(11.0)
-                                .color(scale_alpha(palette.text_primary, focus_alpha)),
+                        .checkbox(
+                            &mut app.test_punctuation,
+                            RichText::new("Punct").monospace().size(11.0),
                         )
-                        .clicked()
+                        .changed()
                     {
-                        app.test_mode = mode;
                         app.reset_typing_test();
                     }
-                }
-
-                ui.separator();
-                for src in TypingTestSource::ALL {
                     if ui
-                        .selectable_label(
-                            app.test_source == src,
-                            RichText::new(src.label())
-                                .monospace()
-                                .size(11.0)
-                                .color(scale_alpha(palette.accent_secondary, focus_alpha)),
+                        .checkbox(
+                            &mut app.test_numbers,
+                            RichText::new("Nums").monospace().size(11.0),
                         )
-                        .clicked()
+                        .changed()
                     {
-                        app.test_source = src;
                         app.reset_typing_test();
                     }
-                }
-                ui.separator();
-                if ui
-                    .checkbox(
-                        &mut app.test_punctuation,
-                        RichText::new("Punct").monospace().size(11.0),
-                    )
-                    .changed()
-                {
-                    app.reset_typing_test();
-                }
-                if ui
-                    .checkbox(
-                        &mut app.test_numbers,
-                        RichText::new("Nums").monospace().size(11.0),
-                    )
-                    .changed()
-                {
-                    app.reset_typing_test();
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                },
+                |app, ui, _| {
                     if ui
                         .button(RichText::new("RESTART [TAB]").monospace().size(11.0))
                         .clicked()
                     {
                         app.reset_typing_test();
                     }
-                });
-            });
+                },
+            );
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 telemetry_readout(ui, "TIMER", &remaining_text, palette.accent_primary, palette.text_muted);
                 telemetry_divider(ui, palette);
                 telemetry_readout(ui, "WPM", &format!("{live_wpm:04.1}"), scale_alpha(palette.accent_secondary, focus_alpha), palette.text_muted);
@@ -153,20 +158,25 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         centered_column(ui, RIBBON_MAX_W, |ui| {
             if app.test_finished {
                 card_frame(ui, palette.hud_frame_accent(), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "TEST COMPLETE · {:.1} WPM · {:.1}% ACCURACY · CONSISTENCY {:.0}%",
-                                app.test_final_wpm,
-                                app.test_final_acc * 100.0,
-                                app.test_consistency
-                            ))
-                            .monospace()
-                            .strong()
-                            .size(14.5)
-                            .color(palette.accent_primary),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    responsive_bar_with(
+                        ui,
+                        app,
+                        720.0,
+                        |app, ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "TEST COMPLETE · {:.1} WPM · {:.1}% ACCURACY · CONSISTENCY {:.0}%",
+                                    app.test_final_wpm,
+                                    app.test_final_acc * 100.0,
+                                    app.test_consistency
+                                ))
+                                .monospace()
+                                .strong()
+                                .size(14.0)
+                                .color(palette.accent_primary),
+                            );
+                        },
+                        |app, ui, _| {
                             if ui
                                 .button(RichText::new("RUN AGAIN [TAB]").monospace().size(11.0))
                                 .clicked()
@@ -198,53 +208,58 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                     app.replay_playing = false;
                                 }
                             }
-                        });
-                    });
+                        },
+                    );
                     ui.add_space(8.0);
                     if app.replay_active {
                         if let Some(replay) = app.test_replay.clone() {
                             let dur_ms = replay.duration_ms.max(1.0);
                             let live_replay_wpm = replay.wpm_at(app.replay_playhead_ms);
                             let done = replay.completed_at(app.replay_playhead_ms);
-                            ui.horizontal(|ui| {
-                                let btn = if app.replay_playing { "PAUSE" } else { "PLAY" };
-                                if ui
-                                    .button(
-                                        RichText::new(btn)
-                                            .monospace()
-                                            .strong()
-                                            .size(11.0)
-                                            .color(palette.accent_primary),
-                                    )
-                                    .clicked()
-                                {
-                                    if app.replay_playhead_ms >= dur_ms {
-                                        app.replay_playhead_ms = 0.0;
-                                        app.replay_last_step_idx = 0;
+                            responsive_bar(
+                                ui,
+                                560.0,
+                                |ui| {
+                                    let btn = if app.replay_playing { "PAUSE" } else { "PLAY" };
+                                    if ui
+                                        .button(
+                                            RichText::new(btn)
+                                                .monospace()
+                                                .strong()
+                                                .size(11.0)
+                                                .color(palette.accent_primary),
+                                        )
+                                        .clicked()
+                                    {
+                                        if app.replay_playhead_ms >= dur_ms {
+                                            app.replay_playhead_ms = 0.0;
+                                            app.replay_last_step_idx = 0;
+                                        }
+                                        app.replay_playing = !app.replay_playing;
                                     }
-                                    app.replay_playing = !app.replay_playing;
-                                }
-                                for spd in [0.5f32, 1.0, 2.0] {
-                                    ui.selectable_value(
-                                        &mut app.replay_speed,
-                                        spd,
-                                        RichText::new(format!("{spd}x")).monospace().size(10.5),
-                                    );
-                                }
-                                let mut sec = (app.replay_playhead_ms / 1000.0) as f32;
-                                let max_sec = (dur_ms / 1000.0) as f32;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut sec, 0.0..=max_sec)
-                                            .suffix("s")
-                                            .fixed_decimals(1),
-                                    )
-                                    .changed()
-                                {
-                                    app.replay_playhead_ms = (sec as f64) * 1000.0;
-                                    app.replay_last_step_idx = replay.completed_at(app.replay_playhead_ms);
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    for spd in [0.5f32, 1.0, 2.0] {
+                                        ui.selectable_value(
+                                            &mut app.replay_speed,
+                                            spd,
+                                            RichText::new(format!("{spd}x")).monospace().size(10.5),
+                                        );
+                                    }
+                                    let mut sec = (app.replay_playhead_ms / 1000.0) as f32;
+                                    let max_sec = (dur_ms / 1000.0) as f32;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut sec, 0.0..=max_sec)
+                                                .suffix("s")
+                                                .fixed_decimals(1),
+                                        )
+                                        .changed()
+                                    {
+                                        app.replay_playhead_ms = (sec as f64) * 1000.0;
+                                        app.replay_last_step_idx =
+                                            replay.completed_at(app.replay_playhead_ms);
+                                    }
+                                },
+                                |ui, _| {
                                     ui.label(
                                         RichText::new(format!(
                                             "{done}/{} · {live_replay_wpm:.1} WPM",
@@ -254,8 +269,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                         .size(11.0)
                                         .color(palette.accent_secondary),
                                     );
-                                });
-                            });
+                                },
+                            );
                             ui.add_space(6.0);
                             let snap = replay.snapshot_input_at(app.replay_playhead_ms);
                             paint_typing_ribbon_cached(

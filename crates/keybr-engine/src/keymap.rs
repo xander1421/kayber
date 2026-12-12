@@ -778,9 +778,14 @@ fn parse_keymap_drawer_yaml(source: &str, name_hint: Option<&str>) -> Result<Cus
         return Err("No layers found in keymap YAML (expected `layers:` section).".to_string());
     }
 
-    let name = name_hint
-        .map(str::to_string)
-        .or_else(|| keyboard_hint.as_ref().map(|k| k.to_ascii_uppercase()))
+    let name = keyboard_hint
+        .as_ref()
+        .map(|k| k.to_ascii_uppercase())
+        .or_else(|| {
+            name_hint
+                .filter(|h| !h.eq_ignore_ascii_case("keymap"))
+                .map(|h| h.to_ascii_uppercase())
+        })
         .unwrap_or_else(|| format!("CUSTOM {}", layers[0].keys.len()));
 
     Ok(CustomKeymap {
@@ -1301,6 +1306,11 @@ mod tests {
         assert_eq!(km.layers.len(), 4);
         assert_eq!(km.key_count(), 38);
         assert_eq!(km.keyboard_hint.as_deref(), Some("totem"));
+
+        // Generic filename stem `"keymap"` must resolve to keyboard_hint ("TOTEM")
+        let from_generic = CustomKeymap::parse(&km.to_keymap_drawer_yaml(), Some("keymap"))
+            .expect("parse generic stem");
+        assert_eq!(from_generic.name, "TOTEM");
 
         // BASE Space is on inner left thumb (pos 34), not middle thumb (pos 33)
         let sp = km.resolve_char(' ').expect("space");
