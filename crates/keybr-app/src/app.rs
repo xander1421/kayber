@@ -142,6 +142,8 @@ pub struct KeybrApp {
     /// Active-typing "Flight Focus" attenuation `[0.0 = idle/debrief, 1.0 = actively typing]`.
     pub last_input_clock: f32,
     pub focus_dim: f32,
+    last_pointer_pos: Option<Pos2>,
+    last_pointer_activity_clock: f32,
     pub tz_offset_ms: i64,
 
     // Typing Test & 3D Keystroke Replay state
@@ -375,6 +377,8 @@ impl KeybrApp {
             rest_guard_sec: 0.0,
             last_input_clock: -10.0,
             focus_dim: 0.0,
+            last_pointer_pos: None,
+            last_pointer_activity_clock: 0.0,
             tz_offset_ms,
             test_mode: TestMode::Timed(30),
             test_source: TypingTestSource::CommonWords,
@@ -1610,6 +1614,50 @@ impl eframe::App for KeybrApp {
                 }
             });
 
+        // Auto-hide mouse cursor during play after 1.5s stillness or immediately on typing,
+        // applied AFTER all widgets render so hovered buttons/3D deck can't override CursorIcon::None.
+        let (pointer_pos, pointer_moved, pointer_down, pointer_interacted, window_focused) =
+            ui.ctx().input(|i| {
+                let pos = i.pointer.latest_pos();
+                let moved = i.pointer.delta().length_sq() > 0.25
+                    || match (pos, self.last_pointer_pos) {
+                        (Some(a), Some(b)) => a.distance_sq(b) > 0.25,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                let down = i.pointer.any_down();
+                let interacted = down
+                    || i.pointer.any_pressed()
+                    || i.pointer.any_released()
+                    || i.smooth_scroll_delta.length_sq() > 0.01;
+                let focused = i.viewport().focused.unwrap_or(true);
+                (pos, moved, down, interacted, focused)
+            });
+        if pointer_moved || pointer_interacted {
+            self.last_pointer_activity_clock = self.clock;
+        }
+        if pointer_moved || pointer_pos.is_none() {
+            self.last_pointer_pos = pointer_pos;
+        }
+        let in_play = match self.page {
+            Page::Practice => !self.show_lesson_settings && !self.show_deck_armory,
+            Page::TypingTest => !self.test_finished,
+            Page::Multiplayer => self.race.phase != RacePhase::Finished,
+            _ => false,
+        };
+        let any_popup = egui::Popup::is_any_open(ui.ctx());
+        if should_auto_hide_cursor(
+            in_play,
+            window_focused,
+            any_popup,
+            pointer_down,
+            self.clock,
+            self.last_pointer_activity_clock,
+            self.last_input_clock,
+        ) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        }
+
         // Measure true CPU ui+layout+physics frame time in microseconds; quantize HUD display to ~2Hz!
         let cpu_us = frame_start.elapsed().as_secs_f32() * 1_000_000.0;
         self.cpu_frame_us = self.cpu_frame_us * 0.90 + cpu_us * 0.10;
@@ -1694,4 +1742,48 @@ fn expand_tilde(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+const CURSOR_IDLE_HIDE_SEC: f32 = 1.5;
+
+fn should_auto_hide_cursor(
+    in_play: bool,
+    window_focused: bool,
+    any_popup: bool,
+    pointer_down: bool,
+    clock: f32,
+    last_pointer_activity_clock: f32,
+    last_input_clock: f32,
+) -> bool {
+    if !in_play || !window_focused || any_popup || pointer_down {
+        return false;
+    }
+    let idle_hide = (clock - last_pointer_activity_clock) >= CURSOR_IDLE_HIDE_SEC;
+    let typed_since_move =
+        last_input_clock >= 0.0 && last_input_clock >= last_pointer_activity_clock;
+    idle_hide || typed_since_move
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_hide_cursor_hides_on_idle_or_typing_and_reveals_on_pointer_move() {
+        // Fresh move, no keystrokes yet: stays visible under 1.5s, hides at >= 1.5s
+        assert!(!should_auto_hide_cursor(true, true, false, false, 1.0, 0.2, -10.0));
+        assert!(should_auto_hide_cursor(true, true, false, false, 1.7, 0.2, -10.0));
+
+        // Keystroke right after previous frame's mouse move: hides immediately
+        assert!(should_auto_hide_cursor(true, true, false, false, 1.02, 1.0, 1.0));
+
+        // Mouse moved on same frame (clock incremented past pre-tick input clock): reveals immediately
+        assert!(!should_auto_hide_cursor(true, true, false, false, 1.02, 1.02, 1.0));
+
+        // Never hides outside play surfaces, during popups, mouse drag, or unfocused window
+        assert!(!should_auto_hide_cursor(false, true, false, false, 10.0, 0.0, 9.0));
+        assert!(!should_auto_hide_cursor(true, false, false, false, 10.0, 0.0, 9.0));
+        assert!(!should_auto_hide_cursor(true, true, true, false, 10.0, 0.0, 9.0));
+        assert!(!should_auto_hide_cursor(true, true, false, true, 10.0, 0.0, 9.0));
+    }
 }
