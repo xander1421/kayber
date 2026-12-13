@@ -8,6 +8,18 @@ Kayber is an independent Rust typing trainer for native desktop and WebAssembly.
 
 Analytics shows all-time and daily performance, a keyboard map of attempts and misses, and a separate 3D confidence view. Personal scores and progress are local to each browser or installation. There is no global leaderboard or account sync.
 
+## Desktop downloads
+
+[Download the latest Kayber release](https://github.com/xander1421/kayber/releases/latest) and choose the file for your platform. Each release includes checksums and license notices.
+
+| Platform | File | How to run |
+| --- | --- | --- |
+| Linux x86-64 | `Kayber-x86_64.AppImage` | Run `chmod +x Kayber-x86_64.AppImage` then `./Kayber-x86_64.AppImage`. |
+| Windows x64 | `Kayber-Windows-x64.exe` | Run the standalone executable. |
+| macOS on Apple Silicon | `Kayber-arm64.dmg` | Open the disk image and drag Kayber to Applications. |
+
+The Windows build is unsigned. The macOS build is ad-hoc signed and has no Apple notarization. Your OS may block these downloads. You can also build locally or [play in a browser](https://www.alexpruteanu.cloud/kayber/).
+
 ## Quick start
 
 Install a current stable Rust toolchain with rustup. On Linux the desktop build needs a C toolchain, pkg-config and the ALSA and D-Bus development libraries. The web build uses Make and Python 3 for local serving.
