@@ -1,7 +1,7 @@
 mod event;
 // One CONNECT per player. Reliable stream for lobby/start/finish, datagrams for progress.
 use anyhow::{Result, ensure};
-use serde_json::json;
+use serde::Serialize;
 use std::{
     collections::HashMap,
     env,
@@ -20,10 +20,42 @@ struct Lobby {
     rooms: HashMap<String, Room>,
     waiting: Option<String>,
 }
+#[derive(Serialize)]
+struct PlayerState {
+    id: u8,
+    pos: u8,
+    finish: u32,
+}
+
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    players: &'a [PlayerState],
+    me: u8,
+    round: u8,
+    text: &'a str,
+    elapsed: i64,
+    ended: bool,
+    serial: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crowd: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<u32>,
+}
+
+impl Snapshot<'_> {
+    fn line(&self) -> Vec<u8> {
+        // Serialize straight into the framed message. Escaped passages can grow it.
+        let mut bytes = Vec::with_capacity(128 + self.text.len() + 40 * self.players.len());
+        serde_json::to_writer(&mut bytes, self).expect("snapshot contains only JSON primitives");
+        bytes.push(b'\n');
+        bytes
+    }
+}
+
 struct Racer {
     id: u8,
     conn: Connection,
-    out: mpsc::Sender<String>,
+    out: mpsc::Sender<Vec<u8>>,
     pos: u8,
     finish: u32,
     seq: u16,
@@ -54,11 +86,25 @@ impl Room {
         let players = self
             .players
             .iter()
-            .map(|p| json!({"id":p.id,"pos":p.pos,"finish":p.finish}))
+            .map(|p| PlayerState {
+                id: p.id,
+                pos: p.pos,
+                finish: p.finish,
+            })
             .collect::<Vec<_>>();
         for p in &self.players {
-            let msg = json!({"players":players,"me":p.id,"round":self.round,"text":self.text,"elapsed":elapsed,"ended":self.ended,"serial":self.serial});
-            if p.out.try_send(format!("{msg}\n")).is_err() {
+            let msg = Snapshot {
+                players: &players,
+                me: p.id,
+                round: self.round,
+                text: &self.text,
+                elapsed,
+                ended: self.ended,
+                serial: self.serial,
+                crowd: None,
+                place: None,
+            };
+            if p.out.try_send(msg.line()).is_err() {
                 p.conn.close(1u32.into(), b"Slow connection");
             }
         }
@@ -139,12 +185,11 @@ impl Room {
     }
 }
 
-async fn play(
+async fn accept_session(
     incoming: IncomingSession,
-    shared: Shared,
     local: bool,
-    event: Option<Arc<event::Event>>,
-) -> Result<()> {
+    event: Option<&event::Event>,
+) -> Result<Option<(Connection, String)>> {
     let req = timeout(Duration::from_secs(10), incoming).await??;
     let origin = req.origin().unwrap_or_default();
     if !matches!(
@@ -159,21 +204,45 @@ async fn play(
         ))
     {
         req.forbidden().await;
-        return Ok(());
+        return Ok(None);
     }
-    let path = req.path().trim_start_matches('/').to_string();
-    if let Some(event) = event {
-        if event.path == path {
-            return timeout(Duration::from_secs(500), event.join(req)).await?;
+    let path = req.path().trim_start_matches('/');
+    let valid = match event {
+        Some(event) => event.path == path,
+        None => {
+            path == "match" || (path.len() == 32 && path.bytes().all(|c| c.is_ascii_hexdigit()))
         }
+    };
+    if !valid {
         req.not_found().await;
-        return Ok(());
+        return Ok(None);
     }
-    if path != "match" && !(path.len() == 32 && path.bytes().all(|c| c.is_ascii_hexdigit())) {
-        req.not_found().await;
+    let room = if event.is_some() {
+        String::new()
+    } else {
+        path.to_owned()
+    };
+    Ok(Some((
+        timeout(Duration::from_secs(10), req.accept()).await??,
+        room,
+    )))
+}
+
+async fn play(
+    incoming: IncomingSession,
+    shared: Shared,
+    local: bool,
+    event: Option<Arc<event::Event>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<()> {
+    // Drop the large HTTP/3 handshake future before the long-lived race loop.
+    let Some((conn, path)) = Box::pin(accept_session(incoming, local, event.as_deref())).await?
+    else {
         return Ok(());
+    };
+    if let Some(event) = event {
+        return timeout(Duration::from_secs(500), event.join(conn)).await?;
     }
-    let conn = req.accept().await?;
     let (mut tx, mut rx) = timeout(Duration::from_secs(10), conn.accept_bi()).await??;
     ensure!(timeout(Duration::from_secs(5), rx.read_u8()).await?? == 1);
     let (out, mut events) = mpsc::channel(16);
@@ -216,7 +285,7 @@ async fn play(
             tokio::select! {
                 _ = conn.closed() => break,
                 Some(msg) = events.recv() => {
-                    tx.write_all(msg.as_bytes()).await?;
+                    tx.write_all(&msg).await?;
                     continue;
                 }
                 cmd = rx.read_u8() => match cmd? {
@@ -289,8 +358,33 @@ fn race_config(socket: std::net::UdpSocket, identity: Identity) -> ServerConfig 
         .build()
 }
 
+// Keep the shared UDP receive loop runnable during bursts of player work.
+// Dropping the sender stops the I/O thread, including on startup errors.
+async fn race_endpoint(
+    config: ServerConfig,
+) -> Result<(
+    Endpoint<wtransport::endpoint::endpoint_side::Server>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
+    let (ready, endpoint) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let io = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    std::thread::Builder::new()
+        .name("race-udp".into())
+        .spawn(move || {
+            io.block_on(async {
+                if ready.send(Endpoint::server(config)).is_ok() {
+                    let _ = stopped.await;
+                }
+            });
+        })?;
+    Ok((endpoint.await??, stop))
+}
+
 // Keep QUIC tasks near the shared socket instead of waking every CPU on the host.
-#[tokio::main(worker_threads = 2)]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let local = env::var_os("KAYBER_CERT").is_none();
     let identity = if local {
@@ -306,7 +400,7 @@ async fn main() -> Result<()> {
     } else {
         "0.0.0.0:4433"
     };
-    let server = Endpoint::server(race_config(race_socket(addr)?, identity))?;
+    let (server, _io) = race_endpoint(race_config(race_socket(addr)?, identity)).await?;
     let cap = env::var("KAYBER_MAX_CONNECTIONS")
         .unwrap_or_else(|_| "128".into())
         .parse::<usize>()?;
@@ -324,13 +418,49 @@ async fn main() -> Result<()> {
             }
             incoming = server.accept() => {
                 if let Ok(permit) = permits.clone().try_acquire_owned() {
-                    let session = play(incoming, lobby.clone(), local, event.clone());
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = session.await;
-                    });
+                    tokio::spawn(play(incoming, lobby.clone(), local, event.clone(), permit));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_is_one_line_and_omits_event_fields_in_private_rooms() {
+        let mut snapshot = Snapshot {
+            players: &[PlayerState {
+                id: 1,
+                pos: 2,
+                finish: 0,
+            }],
+            me: 1,
+            round: 2,
+            text: "quote \"hello\"\nnext",
+            elapsed: -1000,
+            ended: false,
+            serial: 3,
+            crowd: None,
+            place: None,
+        };
+        let bytes = snapshot.line();
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        assert_eq!(bytes.iter().filter(|&&c| c == b'\n').count(), 1);
+        let decoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            decoded,
+            serde_json::json!({
+                "players":[{"id":1,"pos":2,"finish":0}], "me":1, "round":2,
+                "text":snapshot.text, "elapsed":-1000, "ended":false, "serial":3
+            })
+        );
+        snapshot.crowd = Some(100_000);
+        snapshot.place = Some(0);
+        let event: serde_json::Value = serde_json::from_slice(&snapshot.line()).unwrap();
+        assert_eq!(event["crowd"], 100_000);
+        assert_eq!(event["place"], 0);
     }
 }

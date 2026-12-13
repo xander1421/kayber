@@ -1,27 +1,36 @@
 // Local-only encrypted audience test. Both endpoints bind to loopback; no remote URL.
 use super::*;
-use std::sync::atomic::AtomicUsize;
 use tokio::{io::AsyncBufReadExt, io::BufReader, task::JoinSet};
 use wtransport::{ClientConfig, endpoint::ConnectOptions};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+fn update_count() -> Result<usize> {
+    // One new position per second. All bundled passages exceed 90 characters.
+    let updates: usize = env::var("RACE_UPDATES")
+        .unwrap_or_else(|_| "8".into())
+        .parse()?;
+    ensure!((8..=90).contains(&updates));
+    Ok(updates)
+}
+
+#[tokio::test]
 #[ignore = "manual local load test"]
 async fn loopback_audience() -> Result<()> {
     let n: usize = env::var("RACERS")
         .unwrap_or_else(|_| "128".into())
         .parse()?;
     ensure!((1..=20000).contains(&n));
+    let updates = update_count()?;
     let identity = Identity::self_signed(["127.0.0.1"])?;
     let pin = identity.certificate_chain().as_slice()[0].hash();
-    let server = Endpoint::server(race_config(race_socket("127.0.0.1:0")?, identity))?;
+    let (server, _io) = race_endpoint(race_config(race_socket("127.0.0.1:0")?, identity)).await?;
     let delay = 6 + n as u64 / 500;
     let start = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + delay;
     let event = Event::at(n, start)?;
+    ensure!(updates < event.text.len());
     let server_port = server.local_addr()?.port();
     let race = event.clone();
     let permits = Arc::new(tokio::sync::Semaphore::new(n));
-    let active = Arc::new(AtomicUsize::new(0));
-    let live = active.clone();
+    let capacity = permits.clone();
     let listener = tokio::spawn(async move {
         let lobby = Shared::default();
         loop {
@@ -29,14 +38,13 @@ async fn loopback_audience() -> Result<()> {
             let Ok(slot) = permits.clone().try_acquire_owned() else {
                 continue;
             };
-            let session = play(incoming, lobby.clone(), true, Some(race.clone()));
-            let count = live.clone();
-            tokio::spawn(async move {
-                let _slot = slot;
-                count.fetch_add(1, Relaxed);
-                let _ = session.await;
-                count.fetch_sub(1, Relaxed);
-            });
+            tokio::spawn(play(
+                incoming,
+                lobby.clone(),
+                true,
+                Some(race.clone()),
+                slot,
+            ));
         }
     });
     // Use a different process so client CPU and allocations stay out of server metrics.
@@ -66,14 +74,18 @@ async fn loopback_audience() -> Result<()> {
         tokio::time::sleep_until(event.start.into()).await;
     }
     let cpu = cpu_time();
-    tokio::time::sleep_until((event.start + Duration::from_secs(8)).into()).await;
-    let simultaneous = active.load(Relaxed);
+    tokio::time::sleep_until((event.start + Duration::from_secs(updates as u64)).into()).await;
+    let simultaneous = n - capacity.available_permits();
     let admitted = event.joined.load(Relaxed) as usize;
-    let progressed = event.slots.iter().filter(|s| s.load(Relaxed) == 8).count();
+    let progressed = event
+        .slots
+        .iter()
+        .filter(|s| s.load(Relaxed) as usize == updates)
+        .count();
 
     if let (Some(before), Some(after)) = (cpu, cpu_time()) {
         eprintln!(
-            "server CPU seconds during first eight race seconds: {:.3}",
+            "server CPU seconds during first {updates} race seconds: {:.3}",
             after - before
         );
     }
@@ -81,7 +93,7 @@ async fn loopback_audience() -> Result<()> {
         if let Some(status) = child.try_wait()? {
             break status.success();
         }
-        if event.start.elapsed() > Duration::from_secs(30) {
+        if event.start.elapsed() > Duration::from_secs(updates as u64 + 22) {
             child.kill()?;
             child.wait()?;
             anyhow::bail!("client timeout");
@@ -92,7 +104,7 @@ async fn loopback_audience() -> Result<()> {
     let memory = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let finished = event.finished.load(Relaxed) as usize;
     eprintln!(
-        "requested={n} admitted={admitted} active_at_8s={simultaneous} final_progress={progressed} finished={finished} server {}",
+        "requested={n} admitted={admitted} active_at_{updates}s={simultaneous} final_progress={progressed} finished={finished} server {}",
         memory
             .lines()
             .find(|l| l.starts_with("VmHWM:"))
@@ -127,6 +139,7 @@ fn cpu_time() -> Option<f64> {
 async fn audience_clients() -> Result<()> {
     let n: usize = env::var("RACERS")?.parse()?;
     ensure!((1..=20000).contains(&n));
+    let updates = update_count()?;
     let port: u16 = env::var("TEST_PORT")?.parse()?;
     let seconds: u64 = env::var("TEST_START")?.parse()?;
     let start = Instant::now()
@@ -169,18 +182,18 @@ async fn audience_clients() -> Result<()> {
             let joined = began.elapsed();
             drop(permit);
             let send_at = start + Duration::from_millis(200 + (i % 500) as u64);
-            let mut seen = [false; 8];
+            let mut seen = vec![false; updates];
             let mut sent = 0;
-            let mut updates = 0;
+            let mut received = 0;
             loop {
-                let deadline = if sent < 8 {
-                    send_at + Duration::from_secs(sent)
+                let deadline = if sent < updates {
+                    send_at + Duration::from_secs(sent as u64)
                 } else {
-                    start + Duration::from_secs(10)
+                    start + Duration::from_secs(updates as u64 + 2)
                 };
                 tokio::select! {
                   _ = tokio::time::sleep_until(deadline.into())=>{
-                     if sent==8 {break}
+                     if sent==updates {break}
                      sent+=1;
                      conn.send_datagram([1,sent as u8,0,sent as u8])?;
                   }
@@ -188,13 +201,13 @@ async fn audience_clients() -> Result<()> {
                      let bytes=msg?;
                      ensure!(bytes.len()==13);
                      let pos=bytes[3] as usize;
-                     if (1..=8).contains(&pos) {seen[pos-1]=true}
-                     if pos>0 {updates+=1;}
+                     if (1..=updates).contains(&pos) {seen[pos-1]=true}
+                     if pos>0 {received+=1;}
                   }
                 }
             }
             // All clients cross the line together on the reliable control stream.
-            tx.write_all(&[3, 1, 9, 0, finish]).await?;
+            tx.write_all(&[3, 1, updates as u8 + 1, 0, finish]).await?;
             state.clear();
             ensure!(reader.read_line(&mut state).await? > 0);
             let result: serde_json::Value = serde_json::from_str(&state)?;
@@ -204,12 +217,12 @@ async fn audience_clients() -> Result<()> {
             Ok::<_, anyhow::Error>((
                 joined,
                 seen.into_iter().filter(|p| *p).count(),
-                updates,
+                received,
                 place,
             ))
         });
     }
-    tokio::time::sleep_until((start + Duration::from_secs(8)).into()).await;
+    tokio::time::sleep_until((start + Duration::from_secs(updates as u64)).into()).await;
     let mut places = vec![false; n];
     let mut times = Vec::new();
     let mut distinct = 0;
@@ -218,12 +231,12 @@ async fn audience_clients() -> Result<()> {
     timeout(Duration::from_secs(12), async {
         while let Some(job) = jobs.join_next().await {
             match job {
-                Ok(Ok((time, seen, updates, place))) => {
+                Ok(Ok((time, seen, packets, place))) => {
                     assert!(!places[place - 1], "duplicate place {place}");
                     places[place - 1] = true;
                     times.push(time);
                     distinct += seen;
-                    received += updates;
+                    received += packets;
                 }
                 err => {
                     if failures == 0 {
@@ -239,9 +252,9 @@ async fn audience_clients() -> Result<()> {
     eprintln!(
         "requested={n} confirmed_finishes={} failures={failures} echoed_positions={distinct}/{} datagrams_received={received} p95_join_from_launch={:?}",
         times.len(),
-        8 * n,
+        updates * n,
         times.get(times.len() * 95 / 100),
     );
-    ensure!(times.len() == n && distinct * 100 >= n * 8 * 99);
+    ensure!(times.len() == n && distinct * 100 >= n * updates * 99);
     Ok(())
 }

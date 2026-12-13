@@ -3,7 +3,6 @@ use super::*;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
-use wtransport::endpoint::SessionRequest;
 
 const MAX: usize = 100_000;
 const WINDOW: Duration = Duration::from_secs(300);
@@ -58,6 +57,13 @@ impl Board {
     fn packet(&self, pos: u8) -> [u8; 13] {
         self.packets[pos as usize]
     }
+}
+
+// Bytes 1 and 2 are the snapshot serial. Refresh unchanged standings
+// periodically so a lost datagram cannot leave a client stale indefinitely.
+fn needs_update(previous: &[u8; 13], packet: &[u8; 13]) -> bool {
+    let tick = |p: &[u8; 13]| u16::from_le_bytes([p[1], p[2]]);
+    previous[3..] != packet[3..] || tick(packet).wrapping_sub(tick(previous)) >= 3
 }
 
 impl Event {
@@ -133,8 +139,7 @@ impl Event {
         Ok(e)
     }
 
-    pub async fn join(&self, req: SessionRequest) -> Result<()> {
-        let conn = req.accept().await?;
+    pub async fn join(&self, conn: Connection) -> Result<()> {
         let (mut tx, mut rx) = timeout(Duration::from_secs(8), conn.accept_bi()).await??;
         ensure!(timeout(Duration::from_secs(5), rx.read_u8()).await?? == 1);
         let now = Instant::now();
@@ -153,6 +158,7 @@ impl Event {
         };
         let slot = &self.slots[index as usize];
         let mut updates = self.boards[index as usize % self.boards.len()].subscribe();
+        let mut last_sent = [0; 13];
         let mut seq = 0;
         let mut count = 0;
         let mut window = Instant::now();
@@ -174,9 +180,29 @@ impl Event {
                 } else {
                     self.start.elapsed().as_millis() as i64
                 };
-                let state = json!({"round":1,"me":1,"serial":tick,"crowd":self.joined.load(Relaxed),"place":place,"elapsed":elapsed,"text":self.text,"ended":ended,
-                    "players":[{"id":1,"pos":slot.load(Relaxed),"finish":finish},{"id":2,"pos":leader,"finish":0}]});
-                tx.write_all(format!("{state}\n").as_bytes()).await?;
+                let state = Snapshot {
+                    round: 1,
+                    me: 1,
+                    serial: tick,
+                    crowd: Some(self.joined.load(Relaxed)),
+                    place: Some(place),
+                    elapsed,
+                    text: self.text,
+                    ended,
+                    players: &[
+                        PlayerState {
+                            id: 1,
+                            pos: slot.load(Relaxed),
+                            finish,
+                        },
+                        PlayerState {
+                            id: 2,
+                            pos: leader,
+                            finish: 0,
+                        },
+                    ],
+                };
+                tx.write_all(&state.line()).await?;
                 if ended {
                     tx.finish().await?;
                     return Ok(());
@@ -194,7 +220,10 @@ impl Event {
                         let Some(&pos) = board.positions.get(index as usize) else { continue };
                         board.packet(pos)
                     };
-                    conn.send_datagram(packet)?;
+                    if needs_update(&last_sent, &packet) {
+                        conn.send_datagram(packet)?;
+                        last_sent = packet;
+                    }
                     continue
                 }
                 op=rx.read_u8()=>{
@@ -252,6 +281,21 @@ mod tests {
         assert_eq!([0, 1, 2, 3].map(|pos| b.packet(pos)[5]), [5, 4, 3, 1]);
         assert_eq!(b.packet(1), [1, 42, 0, 1, 3, 4, 0, 0, 0, 5, 0, 0, 0]);
     }
+    #[test]
+    fn unchanged_standings_refresh_after_three_ticks() {
+        let previous = [1, 255, 0, 3, 9, 4, 0, 0, 0, 8, 0, 0, 0];
+        let mut next = previous;
+        next[1..3].copy_from_slice(&256u16.to_le_bytes());
+        assert!(!needs_update(&previous, &next));
+        for i in 3..13 {
+            next[i] += 1;
+            assert!(needs_update(&previous, &next));
+            next[i] -= 1;
+        }
+        next[1] = 2;
+        assert!(needs_update(&previous, &next));
+    }
+
     #[test]
     fn delayed_sends_use_the_position_that_was_ranked() {
         let slots = [3, 1].map(AtomicU8::new);
