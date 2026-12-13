@@ -134,7 +134,7 @@ impl ProfileState {
         for deck in DeckModelId::ALL {
             if matches!(
                 deck,
-                DeckModelId::TotemSplit38 | DeckModelId::Corne42 | DeckModelId::Slab60
+                DeckModelId::TotemSplit38 | DeckModelId::Corne42 | DeckModelId::Slab60 | DeckModelId::KeychronK2 | DeckModelId::HyperXOriginsCore | DeckModelId::MacBookPro
             ) {
                 continue;
             }

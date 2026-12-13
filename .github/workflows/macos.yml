@@ -1,0 +1,21 @@
+name: macOS disk image
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SVG renderer
+        run: brew list librsvg >/dev/null 2>&1 || brew install librsvg
+      - run: cargo test --locked --workspace
+      - run: make mac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kayber-macOS
+          path: target/Kayber-*.dmg
+          if-no-files-found: error

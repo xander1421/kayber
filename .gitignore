@@ -6,3 +6,10 @@
 /packaging/arch/src
 /packaging/arch/keybr-rs
 .DS_Store
+/rooms/.wrangler
+/rooms/quic/target
+
+/.wrangler/
+/packaging/arch/PKGBUILD.local
+.env*
+.dev.vars*

@@ -603,15 +603,12 @@ pub struct SummaryStats {
 }
 
 impl SummaryStats {
-    pub fn from_results(results: &[TypingResult]) -> Self {
+    pub fn from_results<'a>(results: impl IntoIterator<Item = &'a TypingResult>) -> Self {
         let mut s = Self::default();
-        if results.is_empty() {
-            return s;
-        }
         let mut sum_speed = 0.0;
         let mut sum_acc = 0.0;
         let mut sum_score = 0.0;
-        for (i, r) in results.iter().enumerate() {
+        for (i, r) in results.into_iter().enumerate() {
             s.count += 1;
             s.total_time_ms += r.time_ms as u64;
             if i == 0 {

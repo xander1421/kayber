@@ -1,4 +1,4 @@
-//! Local Cyber-Race 2077 (Multiplayer / Bot & Ghost Racing):
+//! Live web races, local bots and personal ghost replays.
 //! Centered `SHELL_MAX_W` layout, borderless race track inside Tier 1 Card,
 //! real PB Ghost callout (`race_was_pb`), 880px centered ribbon, and unboxed 3D deck.
 
@@ -17,85 +17,88 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let total_cars = app.race.cars.len();
 
     centered_column(ui, SHELL_MAX_W, |ui| {
-        // 1. Non-wrapped balanced Race Header Bar
-        card_frame(ui, palette.hud_frame(), |ui| {
-            responsive_bar_with(
-                ui,
-                app,
-                760.0,
-                |app, ui| {
-                    ui.label(
-                        RichText::new("CYBER-RACE 2077")
-                            .monospace()
-                            .strong()
-                            .size(14.0)
-                            .color(palette.accent_primary),
-                    );
-                    ui.separator();
-                    ui.label(
-                        RichText::new("Bot WPM:")
-                            .monospace()
-                            .size(11.0)
-                            .color(palette.text_secondary),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut app.profile.settings.bot_race_wpm, 25.0..=130.0)
-                            .step_by(5.0),
-                    );
-                },
-                |app, ui, is_rtl| {
-                    let draw_btn = |app: &mut KeybrApp, ui: &mut egui::Ui| {
-                        if ui
-                            .button(RichText::new("NEW RACE [TAB]").monospace().size(11.0))
-                            .clicked()
-                        {
-                            app.start_new_race();
+        #[cfg(target_arch = "wasm32")]
+        if crate::rooms::header(app, ui) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        ui.hyperlink_to("Race online with friends", "https://www.alexpruteanu.cloud/kayber/#race");
+        if !app.online() {
+            card_frame(ui, palette.hud_frame(), |ui| {
+                responsive_bar_with(
+                    ui,
+                    app,
+                    760.0,
+                    |app, ui| {
+                        ui.label(
+                            RichText::new("Race").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
+                        );
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Bot WPM:")
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.text_secondary),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut app.profile.settings.bot_race_wpm, 25.0..=130.0)
+                                .step_by(5.0),
+                        );
+                    },
+                    |app, ui, is_rtl| {
+                        let draw_btn = |app: &mut KeybrApp, ui: &mut egui::Ui| {
+                            if ui
+                                .button(RichText::new("New race (Ctrl+R)").size(12.0))
+                                .clicked()
+                            {
+                                app.start_new_race();
+                            }
+                        };
+                        let draw_wpm = |app: &KeybrApp, ui: &mut egui::Ui| {
+                            telemetry_readout(
+                                ui,
+                                "Your WPM",
+                                &format!("{:.1}", app.race.cars[0].current_wpm),
+                                palette.success,
+                                palette.text_muted,
+                            );
+                        };
+                        let draw_rank = |ui: &mut egui::Ui| {
+                            telemetry_readout(
+                                ui,
+                                "Rank",
+                                &format!("#{rank}/{total_cars}"),
+                                if rank == 1 {
+                                    palette.accent_primary
+                                } else {
+                                    palette.accent_secondary
+                                },
+                                palette.text_muted,
+                            );
+                        };
+                        if is_rtl {
+                            draw_btn(app, ui);
+                            ui.add_space(10.0);
+                            draw_wpm(app, ui);
+                            telemetry_divider(ui, palette);
+                            draw_rank(ui);
+                        } else {
+                            draw_rank(ui);
+                            telemetry_divider(ui, palette);
+                            draw_wpm(app, ui);
+                            ui.add_space(10.0);
+                            draw_btn(app, ui);
                         }
-                    };
-                    let draw_wpm = |app: &KeybrApp, ui: &mut egui::Ui| {
-                        telemetry_readout(
-                            ui,
-                            "YOUR WPM",
-                            &format!("{:.1}", app.race.cars[0].current_wpm),
-                            palette.success,
-                            palette.text_muted,
-                        );
-                    };
-                    let draw_rank = |ui: &mut egui::Ui| {
-                        telemetry_readout(
-                            ui,
-                            "RANK",
-                            &format!("#{rank}/{total_cars}"),
-                            if rank == 1 {
-                                palette.accent_primary
-                            } else {
-                                palette.accent_secondary
-                            },
-                            palette.text_muted,
-                        );
-                    };
-                    if is_rtl {
-                        draw_btn(app, ui);
-                        ui.add_space(10.0);
-                        draw_wpm(app, ui);
-                        telemetry_divider(ui, palette);
-                        draw_rank(ui);
-                    } else {
-                        draw_rank(ui);
-                        telemetry_divider(ui, palette);
-                        draw_wpm(app, ui);
-                        ui.add_space(10.0);
-                        draw_btn(app, ui);
-                    }
-                },
-            );
-        });
+                    },
+                );
+            });
 
-        ui.add_space(10.0);
-
+            ui.add_space(10.0);
+        }
         // 2. Borderless Cyber-Race Track inside Tier 1 Card (fixes double-boxing + 2.3x lane divider!)
         card_frame(ui, palette.hud_frame(), |ui| {
-            paint_cyber_race_track(ui, app, palette, 168.0);
+            let height = (ui.available_height() - 350.0).clamp(112.0, 168.0);
+            paint_cyber_race_track(ui, app, palette, height.max(12.0 + 23.0 * total_cars as f32));
         });
 
         ui.add_space(10.0);
@@ -108,7 +111,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "IGNITION IN {:.1}s — HANDS ON HOME ROW",
+                                    "Starting in {:.1}s",
                                     app.race.countdown_sec
                                 ))
                                 .monospace()
@@ -120,12 +123,12 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         ui.add_space(4.0);
                     }
                     RacePhase::Finished => {
-                        let ghost_note = if app.race_was_pb {
-                            "NEW PERSONAL BEST GHOST SAVED!"
+                        let ghost_note = if app.online() { "Waiting for other racers" } else if app.race_was_pb {
+                            "New personal best saved"
                         } else if app.race_input.live_accuracy() < 0.92 {
-                            "FINISH >=92% ACC TO SAVE GHOST"
+                            "Reach 92% accuracy to save a ghost"
                         } else {
-                            "CLEAN FINISH"
+                            "Finished"
                         };
                         ui.vertical_centered(|ui| {
                             ui.label(
@@ -153,8 +156,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     &app.race_input,
                     &mut app.race_ribbon_cache,
                     app.clock,
-                    app.focus_dim,
-                    app.race_input.current_streak,
+                    true,
                     palette,
                     118.0,
                 );
@@ -177,7 +179,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         ui.add_space(10.0);
 
         // 4. Unboxed Centered 3D Hardware Keyboard
-        let deck_h = (ui.available_height() - 8.0).clamp(210.0, 340.0);
+        let deck_h = (ui.available_height() - 8.0).clamp(236.0, 340.0);
         app.keyboard_3d.show_with_keymap(
             ui,
             deck_h,

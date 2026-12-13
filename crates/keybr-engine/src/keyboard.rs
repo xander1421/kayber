@@ -373,7 +373,7 @@ impl KeyboardLayout {
                 1.0,
                 RowZone::Home,
                 row2_fingers[i],
-                i == 3 || i == 6, // F and J tactile homing bars
+                i == 3 || i == 6, // F and J tactile markers
                 false,
             );
             x += 1.0;

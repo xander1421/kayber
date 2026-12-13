@@ -35,7 +35,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         .find(|(id, _, _)| *id == app.layout_preview_id)
         .unwrap_or(&all_analyses[0]);
 
-    centered_scroll_page(ui, SHELL_MAX_W, |ui| {
+    centered_scroll_page(ui, app.page, SHELL_MAX_W, |ui| {
         // 1. Clean separated Header + Layout Picker + Corpus Input
         card_frame(ui, palette.hud_frame(), |ui| {
             responsive_bar(
@@ -43,19 +43,13 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 560.0,
                 |ui| {
                     ui.label(
-                        RichText::new("KEYBOARD LAYOUT ERGONOMICS ANALYZER")
-                            .monospace()
-                            .strong()
-                            .size(14.0)
-                            .color(palette.accent_primary),
+                        RichText::new("Keyboard layouts").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                     );
                 },
                 |ui, _| {
                     if ui
                         .button(
-                            RichText::new("ACTIVATE THIS LAYOUT")
-                                .monospace()
-                                .size(11.0)
+                            RichText::new("Use this layout").size(12.0)
                                 .color(palette.accent_primary),
                         )
                         .clicked()
@@ -112,7 +106,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new(format!(
-                    "3D KEY FREQUENCY HEATMAP · {}",
+                    "Key frequency · {}",
                     selected_entry.0.name().to_uppercase()
                 ))
                 .monospace()
@@ -148,7 +142,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 ui.set_min_height(216.0);
                 let st = &selected_entry.2;
                 ui.label(
-                    RichText::new(format!("{} METRICS", selected_entry.0.name().to_uppercase()))
+                    RichText::new(format!("{} metrics", selected_entry.0.name().to_uppercase()))
                         .monospace()
                         .strong()
                         .size(12.0)
@@ -174,11 +168,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             card_frame(&mut cols[1], palette.hud_frame(), |ui| {
                 ui.set_min_height(216.0);
                 ui.label(
-                    RichText::new("FINGER WORKLOAD DISTRIBUTION")
-                        .monospace()
-                        .strong()
-                        .size(12.0)
-                        .color(palette.accent_secondary),
+                    RichText::new("Finger workload").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                 );
                 ui.add_space(8.0);
                 let fingers = [
@@ -216,53 +206,50 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         // 4. Full-width 8-Layout Comparison Matrix spanning SHELL_MAX_W cleanly
         card_frame(ui, palette.hud_frame(), |ui| {
             ui.label(
-                RichText::new("ALL 8 LAYOUTS COMPARISON MATRIX")
-                    .monospace()
-                    .strong()
-                    .size(12.0)
-                    .color(palette.accent_primary),
+                RichText::new("Compare layouts").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
             );
             ui.add_space(8.0);
-            let col_w = ((ui.available_width() - 48.0) / 7.0).max(96.0);
-            egui::Grid::new("layouts_compare_grid")
-                .striped(true)
-                .min_col_width(col_w)
-                .show(ui, |ui| {
-                    for hdr in [
-                        "LAYOUT",
-                        "HOME ROW",
-                        "TOP ROW",
-                        "BOTTOM ROW",
-                        "HAND ALT",
-                        "SFB (LOWER)",
-                        "AVG TRAVEL",
-                    ] {
-                        ui.label(RichText::new(hdr).monospace().size(10.5).color(palette.text_muted));
-                    }
-                    ui.end_row();
-
-                    for (id, _, st) in &all_analyses {
-                        let highlight = *id == app.layout_preview_id;
-                        let name_col = if highlight {
-                            palette.accent_primary
-                        } else {
-                            palette.text_primary
-                        };
-                        if ui
-                            .selectable_label(highlight, RichText::new(id.name()).monospace().color(name_col))
-                            .clicked()
-                        {
-                            app.layout_preview_id = *id;
-                        }
-                        ui.label(RichText::new(format!("{:.1}%", st.home_row_ratio * 100.0)).monospace().color(palette.success));
-                        ui.label(RichText::new(format!("{:.1}%", st.top_row_ratio * 100.0)).monospace());
-                        ui.label(RichText::new(format!("{:.1}%", st.bottom_row_ratio * 100.0)).monospace());
-                        ui.label(RichText::new(format!("{:.1}%", st.hand_switch_ratio * 100.0)).monospace().color(palette.accent_secondary));
-                        ui.label(RichText::new(format!("{:.2}%", st.same_finger_bigram_ratio * 100.0)).monospace().color(palette.accent_tertiary));
-                        ui.label(RichText::new(format!("{:.3}u", st.avg_travel_units)).monospace());
-                        ui.end_row();
-                    }
-                });
+            let width = ui.available_width();
+            let compact = width < 760.0;
+            let headers = if compact {
+                ["Layout", "Home", "Top", "Bottom", "Alternation", "Same finger", "Travel"]
+            } else {
+                ["Layout", "Home row", "Top row", "Bottom row", "Hand alternation", "Same finger", "Avg travel"]
+            };
+            let column = (width - 112.0) / 6.0;
+            let (header, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
+            for (i, title) in headers.iter().enumerate() {
+                let (pos, align) = if i == 0 {
+                    (header.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER)
+                } else {
+                    (header.right_center() - egui::vec2(8.0 + column * (6 - i) as f32, 0.0), egui::Align2::RIGHT_CENTER)
+                };
+                ui.painter().text(pos, align, title, crate::theme::ui_font(11.5), palette.text_secondary);
+            }
+            for (id, _, st) in &all_analyses {
+                let selected = *id == app.layout_preview_id;
+                let row = crate::theme::selection_row(ui, width, id.name(), selected, palette);
+                if row.clicked() {
+                    app.layout_preview_id = *id;
+                }
+                let rect = row.rect;
+                let p = ui.painter();
+                p.text(rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER,
+                    id.name(), crate::theme::ui_medium(12.0),
+                    if selected { palette.accent_primary } else { palette.text_primary });
+                let values = [
+                    format!("{:.1}%", st.home_row_ratio * 100.0),
+                    format!("{:.1}%", st.top_row_ratio * 100.0),
+                    format!("{:.1}%", st.bottom_row_ratio * 100.0),
+                    format!("{:.1}%", st.hand_switch_ratio * 100.0),
+                    format!("{:.2}%", st.same_finger_bigram_ratio * 100.0),
+                    format!("{:.3}u", st.avg_travel_units),
+                ];
+                for (i, value) in values.iter().enumerate() {
+                    p.text(rect.right_center() - egui::vec2(8.0 + column * (5 - i) as f32, 0.0),
+                        egui::Align2::RIGHT_CENTER, value, crate::theme::mono_font(12.0), palette.text_primary);
+                }
+            }
         });
     });
 }

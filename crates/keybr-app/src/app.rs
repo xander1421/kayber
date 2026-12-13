@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use egui::{Key, Margin, Pos2, RichText, Stroke, Vec2};
+use egui::{Key, Margin, Pos2, RichText, Stroke};
 use keybr_engine::build_model_for_language;
 use keybr_engine::corpus::{LanguageId, typing_quotes};
 use keybr_engine::keyboard::{Finger, KeyboardLayout, LayoutId};
@@ -34,7 +34,7 @@ use crate::theme::{
 
 const STORAGE_KEY: &str = "keybr_rs_profile_v1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
     Practice,
     Profile,
@@ -78,6 +78,29 @@ impl Page {
     }
 }
 
+// Fit complete tabs before reserving an overflow button, which can be wider than the last tab.
+fn nav_fit(
+    available: f32,
+    primary: f32,
+    primary_gaps: f32,
+    secondary: [f32; Page::SECONDARY.len()],
+    more: f32,
+) -> (usize, f32) {
+    let full = primary + secondary.iter().sum::<f32>();
+    for gap in [18.0, 12.0] {
+        if full + gap * (primary_gaps + secondary.len() as f32) <= available {
+            return (secondary.len(), gap);
+        }
+    }
+    let gap = 12.0;
+    let mut used = primary + gap * (primary_gaps + 1.0) + more;
+    let visible = secondary.into_iter().take_while(|width| {
+        used += gap + width;
+        used <= available
+    }).count();
+    (visible, gap)
+}
+
 /// Non-blocking post-lesson feedback summary surfaced immediately after completing a burst.
 #[derive(Debug, Clone)]
 pub struct LessonSummary {
@@ -108,7 +131,38 @@ pub enum TestMode {
     Words(usize),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TestMetrics {
+    pub elapsed_sec: f64,
+    pub wpm: f64,
+    pub raw_wpm: f64,
+    pub accuracy: f64,
+}
+
+impl TestMetrics {
+    pub fn at(input: &TextInput, now_ms: f64) -> Self {
+        let elapsed_sec = input.elapsed_ms(now_ms) / 1000.0;
+        Self {
+            elapsed_sec,
+            wpm: input.live_wpm(now_ms),
+            raw_wpm: if elapsed_sec > 0.25 {
+                input.total_keystrokes as f64 * 12.0 / elapsed_sec
+            } else {
+                0.0
+            },
+            accuracy: input.live_accuracy(),
+        }
+    }
+}
+
 impl TestMode {
+    fn deadline_ms(self, input: &TextInput) -> Option<f64> {
+        match self {
+            Self::Timed(seconds) => Some(input.steps().first()?.timestamp_ms + seconds as f64 * 1000.0),
+            Self::Words(_) => None,
+        }
+    }
+
     pub fn label(self) -> String {
         match self {
             Self::Timed(s) => format!("{s}s"),
@@ -162,9 +216,7 @@ pub struct KeybrApp {
     pub test_numbers: bool,
     pub test_input: TextInput,
     pub test_ribbon_cache: pages::practice::RibbonRenderCache,
-    pub test_finished: bool,
-    pub test_final_wpm: f64,
-    pub test_final_acc: f64,
+    pub test_result: Option<TestMetrics>,
     pub test_consistency: f64,
     pub test_wpm_samples: Vec<(f32, f32)>,
     test_last_sample_sec: f32,
@@ -178,9 +230,11 @@ pub struct KeybrApp {
 
     // Cyber-Race state
     pub race: CyberRace,
+    #[cfg(target_arch = "wasm32")]
+    pub room: Option<crate::rooms::Room>,
     pub race_input: TextInput,
     pub race_ribbon_cache: pages::practice::RibbonRenderCache,
-    race_recorded: bool,
+    pub(crate) race_recorded: bool,
     pub race_was_pb: bool,
 
     // Profile / Layouts / High Scores / Help / Account UI state
@@ -191,6 +245,7 @@ pub struct KeybrApp {
     pub keymap_paste_buffer: String,
     pub show_keymap_paste: bool,
     pub keymap_status: String,
+    pub(crate) detector: crate::detection::Detector,
     pub studio: pages::studio::StudioState,
     pub hs_filter_layout: Option<LayoutId>,
     pub hs_filter_mode: Option<TextKind>,
@@ -423,9 +478,7 @@ impl KeybrApp {
             test_numbers: false,
             test_input,
             test_ribbon_cache: pages::practice::RibbonRenderCache::default(),
-            test_finished: false,
-            test_final_wpm: 0.0,
-            test_final_acc: 1.0,
+            test_result: None,
             test_consistency: 100.0,
             test_wpm_samples: Vec::new(),
             test_last_sample_sec: 0.0,
@@ -437,6 +490,8 @@ impl KeybrApp {
             replay_last_step_idx: 0,
             replay_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             race,
+            #[cfg(target_arch = "wasm32")]
+            room: None,
             race_input,
             race_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             race_recorded: false,
@@ -447,6 +502,7 @@ impl KeybrApp {
             keymap_paste_buffer: String::new(),
             show_keymap_paste: false,
             keymap_status,
+            detector: Default::default(),
             studio: pages::studio::StudioState::new(),
             hs_filter_layout: None,
             hs_filter_mode: None,
@@ -681,7 +737,7 @@ impl KeybrApp {
             &mut self.rng,
         );
         self.test_input = TextInput::new(&text, InputConfig::default());
-        self.test_finished = false;
+        self.test_result = None;
         self.test_wpm_samples.clear();
         self.test_last_sample_sec = 0.0;
         self.test_replay = None;
@@ -689,6 +745,13 @@ impl KeybrApp {
         self.replay_playing = false;
         self.replay_playhead_ms = 0.0;
         self.replay_last_step_idx = 0;
+    }
+
+    pub fn online(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return self.room.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        false
     }
 
     pub fn start_new_race(&mut self) {
@@ -766,8 +829,7 @@ impl KeybrApp {
         }
 
         if ctx.egui_wants_keyboard_input()
-            || self.show_lesson_settings
-            || self.show_deck_armory
+            || (self.page == Page::Practice && (self.show_lesson_settings || self.show_deck_armory))
             || egui::Popup::is_any_open(ctx)
         {
             return;
@@ -784,26 +846,20 @@ impl KeybrApp {
         if !has_key_or_text {
             return;
         }
+        let fx = &mut self.profile.settings.cyber_fx;
+        #[cfg(target_os = "linux")]
+        if ctx.input(|i| i.focused) {
+            self.detector.on_keypress(fx);
+        }
+        self.keyboard_3d.ensure_geometry(fx.active_deck(), &self.layout);
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
         let now_ms = self.monotonic_ms();
 
         for ev in events {
+            if let egui::Event::Key { key, pressed: true, .. } = &ev {
+                self.keyboard_3d.trigger_extra_key(&self.layout, *key);
+            }
             match ev {
-                egui::Event::Key {
-                    key: Key::Tab,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if !modifiers.shift && !modifiers.alt && !modifiers.ctrl => match self.page {
-                    Page::Practice => {
-                        self.rest_remaining_sec = 0.0;
-                        self.rest_guard_sec = 0.0;
-                        self.regenerate_practice_lesson();
-                    }
-                    Page::TypingTest => self.reset_typing_test(),
-                    Page::Multiplayer => self.start_new_race(),
-                    _ => {}
-                },
                 egui::Event::Key {
                     key: Key::R,
                     pressed: true,
@@ -816,7 +872,7 @@ impl KeybrApp {
                         self.regenerate_practice_lesson();
                     }
                     Page::TypingTest => self.reset_typing_test(),
-                    Page::Multiplayer => self.start_new_race(),
+                    Page::Multiplayer if !self.online() => self.start_new_race(),
                     _ => {}
                 },
                 egui::Event::Key {
@@ -848,7 +904,7 @@ impl KeybrApp {
                     }
                     let target_input = match self.page {
                         Page::Practice => Some(&mut self.practice_input),
-                        Page::TypingTest if !self.test_finished => Some(&mut self.test_input),
+                        Page::TypingTest if self.test_result.is_none() => Some(&mut self.test_input),
                         Page::Multiplayer if self.race.phase == RacePhase::Racing => {
                             Some(&mut self.race_input)
                         }
@@ -895,14 +951,14 @@ impl KeybrApp {
                 (fb, self.practice_input.completed())
             }
             Page::TypingTest => {
-                if self.test_finished {
+                if self.test_result.is_some() {
                     return;
                 }
                 let fb = self.test_input.append_char(now_ms, ch);
                 (fb, self.test_input.completed())
             }
             Page::Multiplayer => {
-                if self.race.phase != RacePhase::Racing {
+                if self.race.phase != RacePhase::Racing || self.race_input.completed() {
                     return;
                 }
                 let fb = self.race_input.append_char(now_ms, ch);
@@ -1000,7 +1056,7 @@ impl KeybrApp {
         if completed {
             match self.page {
                 Page::Practice => self.finish_practice_lesson(),
-                Page::TypingTest => self.finish_typing_test(),
+                Page::TypingTest => self.finish_typing_test(now_ms),
                 Page::Multiplayer => self.finish_race_if_needed(),
                 _ => {}
             }
@@ -1172,17 +1228,13 @@ impl KeybrApp {
         false
     }
 
-    fn finish_typing_test(&mut self) {
-        if self.test_finished {
+    fn finish_typing_test(&mut self, end_ms: f64) {
+        if self.test_result.is_some() {
             return;
         }
-        self.test_finished = true;
-        let now_ms = self.monotonic_ms();
-        let wpm = self.test_input.live_wpm(now_ms);
-        let acc = self.test_input.live_accuracy();
-        self.test_final_wpm = wpm;
-        self.test_final_acc = acc;
-        self.test_replay = KeystrokeReplay::from_input(&self.test_input, wpm, acc);
+        let result = TestMetrics::at(&self.test_input, end_ms);
+        self.test_result = Some(result);
+        self.test_replay = KeystrokeReplay::from_input(&self.test_input, result.wpm, result.accuracy);
         self.replay_active = false;
         self.replay_playing = false;
         self.replay_playhead_ms = 0.0;
@@ -1218,7 +1270,7 @@ impl KeybrApp {
             }
         }
         self.audio
-            .play_lesson_complete(self.test_final_acc >= 0.96, self.profile.settings.cyber_fx.sound_enabled);
+            .play_lesson_complete(result.accuracy >= 0.96, self.profile.settings.cyber_fx.sound_enabled);
     }
 
     fn finish_race_if_needed(&mut self) {
@@ -1231,7 +1283,7 @@ impl KeybrApp {
         let acc = self.race_input.live_accuracy();
 
         // Update personal best Ghost Replay (accuracy-gated >= 92% + exact chars_typed scaling)
-        let is_pb = acc >= 0.92
+        let is_pb = !self.online() && acc >= 0.92
             && wpm > 5.0
             && self
                 .profile
@@ -1295,7 +1347,7 @@ impl KeybrApp {
             && (self.clock - self.last_input_clock) < 2.2
             && match self.page {
                 Page::Practice => self.practice_input.pos() > 0 && !self.practice_input.completed(),
-                Page::TypingTest => !self.test_finished && self.test_input.pos() > 0,
+                Page::TypingTest => self.test_result.is_none() && self.test_input.pos() > 0,
                 Page::Multiplayer => self.race.phase == RacePhase::Racing && self.race_input.pos() > 0,
                 _ => false,
             };
@@ -1309,7 +1361,7 @@ impl KeybrApp {
                 self.practice_input.live_wpm(now_ms),
                 self.practice_input.cadence_steadiness(),
             ),
-            Page::TypingTest if !self.test_finished => (
+            Page::TypingTest if self.test_result.is_none() => (
                 self.test_input.live_wpm(now_ms),
                 self.test_input.cadence_steadiness(),
             ),
@@ -1327,22 +1379,17 @@ impl KeybrApp {
             .step(dt, &self.layout, &self.profile.settings.cyber_fx, self.focus_dim);
 
         // Timed Typing Test countdown & live WPM sampler
-        if self.page == Page::TypingTest && !self.test_finished && self.test_input.pos() > 0 {
+        if self.page == Page::TypingTest && self.test_result.is_none() && self.test_input.pos() > 0 {
             let elapsed_sec = (self.test_input.elapsed_ms(now_ms) / 1000.0) as f32;
             if elapsed_sec - self.test_last_sample_sec >= 0.5 {
                 self.test_wpm_samples
                     .push((elapsed_sec, self.test_input.live_wpm(now_ms) as f32));
                 self.test_last_sample_sec = elapsed_sec;
             }
-            if let TestMode::Timed(limit) = self.test_mode {
-                if elapsed_sec >= (limit as f32) {
-                    self.finish_typing_test();
-                }
-            }
         }
 
         // Real-time 3D Keystroke Replay playback engine (drives physical 3D keycaps + audio)
-        if self.page == Page::TypingTest && self.test_finished && self.replay_active {
+        if self.page == Page::TypingTest && self.test_result.is_some() && self.replay_active {
             if let Some(ref replay) = self.test_replay {
                 if self.replay_playing {
                     let step_ms = (dt as f64) * 1000.0 * (self.replay_speed as f64);
@@ -1390,7 +1437,7 @@ impl KeybrApp {
         }
 
         // Cyber-Race real-time vehicle simulation
-        if self.page == Page::Multiplayer {
+        if self.page == Page::Multiplayer && !self.online() {
             let prog = self.race_input.progress_ratio();
             let wpm = self.race_input.live_wpm(now_ms);
             self.race.tick(dt, prog, wpm);
@@ -1415,7 +1462,7 @@ impl KeybrApp {
             || self.replay_playing
             || (self.page == Page::Multiplayer && self.race.phase == RacePhase::Racing)
             || (self.page == Page::TypingTest
-                && !self.test_finished
+                && self.test_result.is_none()
                 && self.test_input.pos() > 0);
         recently_typed || fx_active || self.keyboard_3d.has_active_animation()
     }
@@ -1456,8 +1503,19 @@ impl eframe::App for KeybrApp {
             self.last_applied_custom_theme = self.profile.settings.custom_theme.clone();
         }
 
-        // 1. Capture raw keystrokes FIRST for minimum keystroke-to-pixel latency!
+        // Resolve the deadline before accepting input, even after a delayed frame.
+        if self.test_result.is_none() {
+            if let Some(end) = self.test_mode.deadline_ms(&self.test_input) {
+                if self.monotonic_ms() >= end {
+                    self.finish_typing_test(end);
+                }
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        crate::rooms::poll(self, ui.ctx());
         self.key_event_this_frame = false;
+        self.detector.update(&mut self.profile.settings.cyber_fx);
         self.process_raw_typing_events(ui.ctx(), palette);
         if self.key_event_this_frame {
             self.pending_key_present_start = Some(frame_start);
@@ -1470,6 +1528,10 @@ impl eframe::App for KeybrApp {
 
         // 2. Step 3D physics, particles, shockwaves, race cars, replay, and timers
         self.tick_realtime(dt, palette);
+        // Keyboard navigation must remain legible even right after typing.
+        if ui.ctx().egui_wants_keyboard_input() || ui.input(|i| i.key_pressed(Key::Tab)) {
+            self.focus_dim = 0.0;
+        }
 
         // 3. Paint Full-Viewport Real GPU GLSL Studio Backdrop (dimmed calmly during Flight Focus)
         let full_rect = ui.max_rect();
@@ -1495,11 +1557,39 @@ impl eframe::App for KeybrApp {
         }
 
         // 4. Web-only ad slots stay strictly outside native desktop builds.
-        // 5. Whisper-Quiet Precision Hardware Top Bar — 5 primary Title-Case tabs + More menu + Theme swatch popover
+        // 5. Responsive navigation and appearance controls.
         let nav_alpha_scale = 1.0 - 0.80 * self.focus_dim;
-        let viewport_w = ui.max_rect().width();
-        let compact_nav = viewport_w < 680.0;
+        let painter = ui.painter().clone();
+        let text_width = |label: &str, size| {
+            painter.layout_no_wrap(label.to_owned(), ui_medium(size), egui::Color32::WHITE).size().x.ceil()
+        };
+        let padding = ui.spacing().button_padding.x * 2.0;
+        let theme_label = format!("{} ▾", self.profile.settings.theme.label());
+        let controls = text_width(&theme_label, 11.5)
+            + text_width("Sound", 12.0).max(text_width("Muted", 12.0))
+            + 2.0 * padding + 8.0;
         let studio_unsaved = self.studio.unsaved_changes;
+        let primary = Page::PRIMARY.into_iter().filter(|&p| {
+            p != Page::Studio || crate::zmk_transport::ZmkStudioClient::is_supported()
+        });
+        let tab_label = |p: Page| {
+            if p == Page::Studio && studio_unsaved { "Studio •" } else { p.label() }
+        };
+        let primary_width = primary.clone().map(|p| text_width(tab_label(p), 12.5)).sum::<f32>();
+        let gaps = primary.clone().count() as f32 - 1.0;
+        let secondary = Page::SECONDARY.map(|p| text_width(p.label(), 12.5));
+        let tabs_width = primary_width + secondary.iter().sum::<f32>()
+            + (gaps + secondary.len() as f32) * 12.0;
+        // Drop the decorative wordmark before moving the tabs to their own row.
+        let width = (ui.available_width() - 36.0).min(SHELL_MAX_W);
+        let brand = 18.0 + 10.0 + painter.layout_no_wrap(
+            "Kayber".into(), ui_semibold(14.0), egui::Color32::WHITE,
+        ).size().x.ceil() + 10.0;
+        let spare = width - brand - tabs_width - controls - 18.0;
+        let compact_nav = spare < 6.0;
+        let show_studio = spare >= 30.0 + painter.layout_no_wrap(
+            "STUDIO".into(), mono_medium(10.0), egui::Color32::WHITE,
+        ).size().x.ceil();
         let nav_bg = scale_alpha(
             with_alpha(palette.panel_bg_elevated, if palette.is_light { 242 } else { 228 }),
             nav_alpha_scale,
@@ -1512,20 +1602,19 @@ impl eframe::App for KeybrApp {
             )
             .show(ui, |ui| {
                 let draw_nav_tabs = |ui: &mut egui::Ui, page: &mut Page, line_y: f32| {
-                    ui.spacing_mut().item_spacing.x = if compact_nav { 12.0 } else { 18.0 };
-                    for p in Page::PRIMARY {
+                    let available = ui.available_width() - if compact_nav { 0.0 } else { controls + 18.0 };
+                    let (visible, gap) = nav_fit(
+                        available, primary_width, gaps, secondary, text_width("More ▾", 12.5) + padding,
+                    );
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for p in primary.clone().chain(Page::SECONDARY.into_iter().take(visible)) {
                         let active = *page == p;
                         let base_col = if active {
                             palette.text_primary
                         } else {
                             palette.text_muted
                         };
-                        let label_txt = if p == Page::Studio && studio_unsaved {
-                            format!("{} •", p.label())
-                        } else {
-                            p.label().to_string()
-                        };
-                        let txt = RichText::new(label_txt)
+                        let txt = RichText::new(tab_label(p))
                             .font(ui_medium(12.5))
                             .color(scale_alpha(
                                 if p == Page::Studio && studio_unsaved && !active {
@@ -1565,28 +1654,29 @@ impl eframe::App for KeybrApp {
                         }
                         if resp.clicked() {
                             *page = p;
+                            if matches!(p, Page::Practice | Page::TypingTest | Page::Multiplayer) {
+                                resp.surrender_focus();
+                            }
                         }
                     }
 
-                    // Compact `More ▾` menu holding secondary pages (Race, Scores, Help, Settings)
-                    let sec_active = Page::SECONDARY.contains(page);
-                    let more_lbl = if sec_active {
-                        format!("{} ▾", page.label())
-                    } else {
-                        "More ▾".to_string()
-                    };
+                    let overflow = &Page::SECONDARY[visible..];
+                    if overflow.is_empty() {
+                        return;
+                    }
+                    let sec_active = overflow.contains(page);
                     let more_col = if sec_active {
                         palette.accent_primary
                     } else {
                         palette.text_muted
                     };
                     ui.menu_button(
-                        RichText::new(more_lbl)
+                        RichText::new("More ▾")
                             .font(ui_medium(12.5))
                             .color(scale_alpha(more_col, nav_alpha_scale)),
                         |ui| {
                             ui.set_min_width(136.0);
-                            for sp in Page::SECONDARY {
+                            for &sp in overflow {
                                 let is_cur = *page == sp;
                                 if ui
                                     .selectable_label(
@@ -1615,37 +1705,17 @@ impl eframe::App for KeybrApp {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     // Theme selector popover with live color swatch dots (zero blind clicking!)
                     ui.menu_button(
-                        RichText::new(format!("{} ▾", theme.label()))
+                        RichText::new(&theme_label)
                             .font(ui_medium(11.5))
                             .color(scale_alpha(palette.text_secondary, nav_alpha_scale)),
                         |ui| {
                             ui.set_min_width(152.0);
                             for t in ThemeId::ALL {
-                                let tp = CyberPalette::for_theme(t);
-                                let selected = *theme == t;
-                                ui.horizontal(|ui| {
-                                    let (sw, _) = ui.allocate_exact_size(
-                                        Vec2::new(10.0, 10.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(sw.center(), 4.5, tp.accent_primary);
-                                    if ui
-                                        .selectable_label(
-                                            selected,
-                                            RichText::new(t.label())
-                                                .font(ui_medium(12.0))
-                                                .color(if selected {
-                                                    palette.accent_primary
-                                                } else {
-                                                    palette.text_primary
-                                                }),
-                                        )
-                                        .clicked()
-                                    {
-                                        *theme = t;
-                                        ui.close();
-                                    }
-                                });
+                                let accent = CyberPalette::for_theme(t).accent_primary;
+                                if crate::theme::swatch_button(ui, 152.0, t.label(), &[accent], *theme == t, palette).clicked() {
+                                    *theme = t;
+                                    ui.close();
+                                }
                             }
                         },
                     );
@@ -1677,17 +1747,20 @@ impl eframe::App for KeybrApp {
                                 nav_alpha_scale,
                             );
                             ui.label(
-                                RichText::new("KEYBR")
+                                RichText::new("Kayber")
                                     .font(ui_semibold(14.0))
                                     .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
                             );
-                            ui.label(
-                                RichText::new("STUDIO")
-                                    .font(mono_medium(10.0))
-                                    .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
-                            );
-
-                            ui.add_space(20.0);
+                            if show_studio {
+                                ui.label(
+                                    RichText::new("STUDIO")
+                                        .font(mono_medium(10.0))
+                                        .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
+                                );
+                                ui.add_space(20.0);
+                            } else {
+                                ui.add_space(6.0);
+                            }
                             draw_nav_tabs(ui, &mut self.page, panel_bottom - 2.0);
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1709,7 +1782,7 @@ impl eframe::App for KeybrApp {
                                 nav_alpha_scale,
                             );
                             ui.label(
-                                RichText::new("KEYBR")
+                                RichText::new("Kayber")
                                     .font(ui_semibold(13.5))
                                     .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
                             );
@@ -1728,6 +1801,11 @@ impl eframe::App for KeybrApp {
                     }
                 });
             });
+        if self.page != Page::Practice {
+            self.show_lesson_settings = false;
+            self.show_deck_armory = false;
+            self.inspected_key_cp = None;
+        }
         // Subtle hairline bottom border that fades cleanly away during Flight Focus
         let nr = nav_resp.response.rect;
         ui.painter().line_segment(
@@ -1783,7 +1861,7 @@ impl eframe::App for KeybrApp {
                                                     )
                                                     .clicked()
                                                 {
-                                                    app.profile.settings.cyber_fx.deck_model = *deck;
+                                                    app.profile.settings.cyber_fx.select_deck(*deck);
                                                     app.unlock_banner = None;
                                                 }
                                             }
@@ -1796,17 +1874,31 @@ impl eframe::App for KeybrApp {
                 }
 
                 match self.page {
-                    Page::Practice => pages::practice::show(self, ui, palette),
+                    Page::Practice | Page::TypingTest | Page::Multiplayer => {
+                        egui::ScrollArea::vertical()
+                            .id_salt(self.page)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                match self.page {
+                                    Page::Practice => pages::practice::show(self, ui, palette),
+                                    Page::TypingTest => pages::typing_test::show(self, ui, palette),
+                                    _ => pages::multiplayer::show(self, ui, palette),
+                                }
+                                if !self.show_deck_armory && !self.show_lesson_settings {
+                                    crate::theme::keyboard_scroll(ui);
+                                }
+                            });
+                    }
                     Page::Profile => pages::profile::show(self, ui, palette),
-                    Page::TypingTest => pages::typing_test::show(self, ui, palette),
                     Page::Layouts => pages::layouts::show(self, ui, palette),
                     Page::Studio => pages::studio::show(self, ui, palette),
-                    Page::Multiplayer => pages::multiplayer::show(self, ui, palette),
                     Page::HighScores => pages::high_scores::show(self, ui, palette),
                     Page::Help => pages::help::show(self, ui, palette),
                     Page::Account => pages::account::show(self, ui, palette),
                 }
             });
+
+        crate::theme::paint_keyboard_focus(ui.ctx(), palette);
 
         // Auto-hide mouse cursor during play after 1.5s stillness or immediately on typing,
         // applied AFTER all widgets render so hovered buttons/3D deck can't override CursorIcon::None.
@@ -1835,7 +1927,7 @@ impl eframe::App for KeybrApp {
         }
         let in_play = match self.page {
             Page::Practice => !self.show_lesson_settings && !self.show_deck_armory,
-            Page::TypingTest => !self.test_finished,
+            Page::TypingTest => self.test_result.is_none(),
             Page::Multiplayer => self.race.phase != RacePhase::Finished,
             _ => false,
         };
@@ -1973,6 +2065,37 @@ fn should_auto_hide_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nav_overflows_only_tabs_that_do_not_fit() {
+        let fit = |width| nav_fit(width, 200.0, 0.0, [30.0, 40.0, 30.0, 50.0], 55.0);
+        assert_eq!(fit(422.0), (4, 18.0));
+        assert_eq!(fit(398.0), (4, 12.0));
+        assert_eq!(fit(397.0), (2, 12.0));
+        assert_eq!(fit(310.0), (1, 12.0));
+        assert_eq!(fit(300.0), (0, 12.0));
+    }
+
+    #[test]
+    fn typing_test_stops_at_deadline_and_word_tests_use_completion_time() {
+        let mut input = TextInput::new("abcdefg", InputConfig::default());
+        let timed = TestMode::Timed(15);
+        assert!(timed.deadline_ms(&input).is_none());
+        for (i, ch) in "abcdef".chars().enumerate() {
+            input.append_char(1000.0 + i as f64 * 200.0, ch);
+        }
+        let end = timed.deadline_ms(&input).unwrap();
+        assert_eq!(end, 16_000.0);
+        let result = TestMetrics::at(&input, end);
+        assert_eq!(result.elapsed_sec, 15.0);
+        assert!((result.wpm - 4.8).abs() < 1e-6);
+        assert!((result.raw_wpm - 4.8).abs() < 1e-6);
+        assert!(TestMode::Words(1).deadline_ms(&input).is_none());
+        input.append_char(2400.0, 'g');
+        let result = TestMetrics::at(&input, 2400.0);
+        assert_eq!(result.elapsed_sec, 1.4);
+        assert!((result.wpm - 60.0).abs() < 1e-6);
+    }
 
     #[test]
     fn auto_hide_cursor_hides_on_idle_or_typing_and_reveals_on_pointer_move() {

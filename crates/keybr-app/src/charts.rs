@@ -82,7 +82,7 @@ pub fn paint_progress_chart(
     painter.text(
         Pos2::new(plot.right() - 4.0, target_y - 4.0),
         Align2::RIGHT_BOTTOM,
-        format!("TARGET {target_wpm:.0} WPM"),
+        format!("Practice pace {target_wpm:.0} wpm"),
         FontId::monospace(9.5),
         palette.accent_primary,
     );
@@ -153,7 +153,7 @@ pub fn paint_progress_chart(
     painter.text(
         Pos2::new(plot.left() + 194.0, rect.top() + 3.0),
         Align2::LEFT_TOP,
-        "— TARGET",
+        "— Practice pace",
         FontId::monospace(10.5),
         palette.accent_primary,
     );
@@ -233,7 +233,32 @@ pub fn paint_key_speed_bars(
     } else {
         None
     };
+    let current = keys.iter().position(|k| Some(k.letter.code_point) == selected_cp)
+        .or_else(|| keys.iter().position(|k| k.is_focused)).unwrap_or(0);
     let mut clicked_cp = None;
+    if response.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter {
+            horizontal_arrows: true, ..Default::default()
+        }));
+        let next = ui.input(|i| {
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                current.saturating_sub(1)
+            } else if i.key_pressed(egui::Key::ArrowRight) {
+                (current + 1).min(keys.len() - 1)
+            } else {
+                current
+            }
+        });
+        if next != current || response.gained_focus() {
+            clicked_cp = Some(keys[next].letter.code_point);
+        }
+    }
+    response.widget_info(|| {
+        let key = &keys[current];
+        let speed = key.current_wpm().map_or_else(|| "unmeasured".into(), |w| format!("{w:.1} wpm"));
+        egui::WidgetInfo::labeled(egui::Role::Group, response.enabled(),
+            format!("Key speeds. {}, {speed}. Use left and right to inspect letters.", key.letter.ch))
+    });
 
     for (i, lk) in keys.iter().enumerate() {
         let cx = plot.left() + (i as f32 + 0.5) * slot_w;
@@ -284,8 +309,8 @@ pub fn paint_key_speed_bars(
     painter.text(
         Pos2::new(plot.left() + 4.0, rect.top() + 4.0),
         Align2::LEFT_TOP,
-        "PER-KEY SPEED (WPM) — CLICK ANY LETTER TO INSPECT LEARNING RATE",
-        FontId::monospace(10.0),
+        format!("Mastery {target_wpm:.0} wpm · Select a letter for its history"),
+        FontId::proportional(12.0),
         palette.text_secondary,
     );
 
@@ -369,18 +394,18 @@ pub fn paint_learning_rate_chart(
 
     let summary = match (lr.certainty_r2, lr.rate_cpm_per_lesson, lr.remaining_lessons) {
         (Some(r2), Some(rate), Some(rem)) => format!(
-            "KEY '{}'  ·  R²={r2:.2}  ·  RATE={:+.2} WPM/lesson  ·  EST {} lessons to target",
+            "Key '{}'  ·  R²={r2:.2}  ·  {:+.2} wpm per lesson  ·  ~{} lessons to mastery speed",
             ch.to_ascii_uppercase(),
             rate / 5.0,
             rem
         ),
         (Some(r2), Some(rate), None) => format!(
-            "KEY '{}'  ·  R²={r2:.2}  ·  RATE={:+.2} WPM/lesson",
+            "Key '{}'  ·  R²={r2:.2}  ·  {:+.2} wpm per lesson",
             ch.to_ascii_uppercase(),
             rate / 5.0
         ),
         _ => format!(
-            "KEY '{}'  ·  FITTING POLYNOMIAL (more steady sessions raise R²)",
+            "Key '{}'  ·  More practice needed for an estimate",
             ch.to_ascii_uppercase()
         ),
     };
@@ -463,7 +488,7 @@ pub fn paint_latency_histogram(
     painter.text(
         Pos2::new(plot.left(), rect.top() + 5.0),
         Align2::LEFT_TOP,
-        "KEYSTROKE LATENCY DISTRIBUTION (LOWER MS = FASTER)",
+        "Keystroke time · lower is faster",
         FontId::monospace(10.0),
         palette.text_secondary,
     );
@@ -542,7 +567,7 @@ pub fn paint_speed_histogram(
     painter.text(
         Pos2::new(plot.left(), rect.top() + 5.0),
         Align2::LEFT_TOP,
-        format!("SPEED HISTOGRAM · MEDIAN {median:.1} WPM"),
+        format!("Speed · median {median:.1} WPM"),
         FontId::monospace(10.0),
         palette.text_secondary,
     );
@@ -624,7 +649,7 @@ pub fn paint_accuracy_histogram(
     painter.text(
         Pos2::new(plot.left(), rect.top() + 5.0),
         Align2::LEFT_TOP,
-        format!("ACCURACY HISTOGRAM · {clean_pct:.0}% IN >=94% CLEAN ZONE"),
+        format!("Accuracy · {clean_pct:.0}% of lessons at 94% or higher"),
         FontId::monospace(10.0),
         palette.text_secondary,
     );
@@ -715,7 +740,7 @@ pub fn paint_daily_calendar(
     painter.text(
         Pos2::new(origin_x, rect.top() + 2.0),
         Align2::LEFT_TOP,
-        "DAILY GOAL HEATMAP (98 DAYS)",
+        "Daily goal · last 98 days",
         FontId::monospace(10.5),
         palette.text_secondary,
     );
@@ -771,3 +796,6 @@ pub fn paint_neon_bar(
         );
     });
 }
+
+mod frequency;
+pub use frequency::key_frequency;

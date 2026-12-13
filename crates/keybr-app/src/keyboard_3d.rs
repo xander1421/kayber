@@ -1,9 +1,6 @@
 //! Hybrid Real-3D GPU Polyhedral Multi-Deck Cyberdeck Controller.
 //!
-//! Hot-swaps between all 8 real procedural 3D hardware decks (`Totem Split 38`, `Corne CRKBD 42`,
-//! `MK-IV Slab 60%`, `Ferris Sweep 34`, `Planck Ortho 48`, `Sofle RGB 58`, `Alice Ergo 65`,
-//! `Dactyl Keywell 2077`) with live per-zone custom colorways, tactile homing bars, target reticles,
-//! dynamic 3D point lights, shockwaves, and thermal sparks.
+//! Live deck switching, animated keycaps, legends and per-zone colorways.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -12,11 +9,11 @@ use egui::{Align2, Color32, FontId, Pos2, Sense, Shape, Stroke, Vec2};
 use keybr_engine::keyboard::{Finger, KeyboardLayout};
 use keybr_engine::keymap::{BindingKind, CustomKeymap, ResolvedChord};
 use keybr_engine::lesson::LessonKeys;
-use keybr_engine::settings::{CameraPreset, CyberFxSettings, DeckModelId};
+use keybr_engine::settings::{CameraPreset, CyberFxSettings, DeckColors, DeckModelId};
 use web_time::Instant;
 
 use crate::cyber_mesh_3d::{
-    CyberMesh3DRenderer, DeckGeometry, DeckMeshUniforms, KbRenderTiming, KeyRole, mat4_look_at,
+    CyberMesh3DRenderer, DeckGeometry, DeckMeshUniforms, KbRenderTiming, MAX_KEYS, KeyRole, mat4_look_at,
     mat4_mul, mat4_perspective, paint_cyber_mesh_3d, project_world_to_rect,
 };
 use crate::theme::{
@@ -127,7 +124,7 @@ impl CyberKeyboard3D {
         Self {
             mesh_renderer: Arc::new(Mutex::new(renderer)),
             geometry,
-            springs: vec![KeySpring::default(); 64],
+            springs: vec![KeySpring::default(); MAX_KEYS],
             particles: Vec::with_capacity(192),
             shockwaves: Vec::with_capacity(8),
             yaw: 0.0,
@@ -152,7 +149,7 @@ impl CyberKeyboard3D {
             had_key_event: false,
             cached_labels: Vec::new(),
             cached_labels_hash: 0,
-            legend_queue: Vec::with_capacity(64),
+            legend_queue: Vec::with_capacity(MAX_KEYS),
         }
     }
 
@@ -189,7 +186,12 @@ impl CyberKeyboard3D {
     }
 
     pub fn ensure_geometry(&mut self, deck_model: DeckModelId, layout: &KeyboardLayout) {
-        if self.geometry.model != deck_model {
+        if self.geometry.model != deck_model
+            || self.geometry.extended_layout.as_ref().is_some_and(|l| l.id != layout.id)
+        {
+            self.springs.fill(KeySpring::default());
+            self.shockwaves.clear();
+            self.particles.clear();
             self.geometry = Arc::new(DeckGeometry::build(deck_model, layout));
         }
     }
@@ -259,13 +261,29 @@ impl CyberKeyboard3D {
         (x as f32) / (u32::MAX as f32)
     }
 
+    pub fn trigger_extra_key(&mut self, layout: &KeyboardLayout, key: egui::Key) {
+        let Some(extended) = &self.geometry.extended_layout else { return };
+        let code = match key {
+            egui::Key::ArrowLeft => "ArrowLeft",
+            egui::Key::ArrowRight => "ArrowRight",
+            egui::Key::ArrowUp => "ArrowUp",
+            egui::Key::ArrowDown => "ArrowDown",
+            _ => key.name(),
+        };
+        if let Some(index) = extended.keys.iter().position(|k| k.code == code && (k.index >= layout.keys.len() || code == "ArrowLeft")) {
+            self.trigger_neutral_key(layout, index);
+            // Give non-text keys visible feedback without scoring a typing hit.
+            self.springs[index].ripple_glow = 1.0;
+        }
+    }
+
     /// Physical spring press without sparks/recoil/glow (used for Backspace & forgiving lookahead).
     pub fn trigger_neutral_key(&mut self, layout: &KeyboardLayout, key_idx: usize) {
         if key_idx >= self.springs.len() {
             self.springs.resize_with(key_idx + 1, KeySpring::default);
         }
         let sp = &mut self.springs[key_idx];
-        sp.depth = 0.88;
+        sp.depth = if self.geometry.model == DeckModelId::MacBookPro { 0.28 } else { 0.88 };
         sp.velocity = -2.0;
         let _ = layout;
     }
@@ -278,12 +296,12 @@ impl CyberKeyboard3D {
         palette: CyberPalette,
         fx: &CyberFxSettings,
     ) {
-        self.ensure_geometry(fx.deck_model, layout);
+        self.ensure_geometry(fx.active_deck(), layout);
         if key_idx >= self.springs.len() {
             self.springs.resize_with(key_idx + 1, KeySpring::default);
         }
         let sp = &mut self.springs[key_idx];
-        sp.depth = 1.0;
+        sp.depth = if self.geometry.model == DeckModelId::MacBookPro { 0.32 } else { 1.0 };
         sp.velocity = -2.4;
         if is_error {
             sp.err_glow = 0.85;
@@ -357,7 +375,7 @@ impl CyberKeyboard3D {
     }
 
     pub fn step(&mut self, dt: f32, layout: &KeyboardLayout, fx: &CyberFxSettings, focus_dim: f32) {
-        self.ensure_geometry(fx.deck_model, layout);
+        self.ensure_geometry(fx.active_deck(), layout);
         self.focus_dim = focus_dim.clamp(0.0, 1.0);
         let dt = dt.clamp(0.0005, 0.05);
         self.clock += dt;
@@ -524,8 +542,9 @@ impl CyberKeyboard3D {
         custom_keymap: Option<&CustomKeymap>,
         layer_override: Option<usize>,
     ) -> Option<usize> {
-        self.ensure_geometry(fx.deck_model, layout);
+        self.ensure_geometry(fx.active_deck(), layout);
         self.last_clicked_key = None;
+        let layout = self.geometry.extended_layout.as_ref().unwrap_or(layout);
 
         let active_km = custom_keymap.filter(|km| {
             !km.layers.is_empty()
@@ -536,12 +555,26 @@ impl CyberKeyboard3D {
         let desired_size = Vec2::new(ui.available_width().max(320.0), height);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
 
+        response.widget_info(|| egui::WidgetInfo::labeled(
+            egui::Role::Button, response.enabled(),
+            format!("{} 3D view. Arrow keys rotate. Enter resets the view.", fx.active_deck().label()),
+        ));
+        if response.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter {
+                horizontal_arrows: true, vertical_arrows: true, ..Default::default()
+            }));
+            ui.input(|i| {
+                let step = |key| if i.key_pressed(key) { 0.10 } else { 0.0 };
+                self.target_yaw = (self.target_yaw + step(egui::Key::ArrowLeft) - step(egui::Key::ArrowRight)).clamp(-1.05, 1.05);
+                self.target_pitch = (self.target_pitch + step(egui::Key::ArrowDown) - step(egui::Key::ArrowUp)).clamp(0.24, 1.46);
+            });
+        }
         if response.dragged() {
             let delta = response.drag_delta();
             self.target_yaw = (self.target_yaw - delta.x * 0.0085).clamp(-1.05, 1.05);
             self.target_pitch = (self.target_pitch + delta.y * 0.0085).clamp(0.24, 1.46);
         }
-        if response.double_clicked() {
+        if response.double_clicked() || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary)) {
             self.target_yaw = 0.0;
             self.target_pitch = 0.68;
             self.zoom = 1.0;
@@ -564,10 +597,13 @@ impl CyberKeyboard3D {
         let pitch = (self.pitch + hover_pitch).clamp(0.24, 1.46);
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.5);
 
-        let model_dist_mult = match fx.deck_model {
+        let model_dist_mult = match fx.active_deck() {
             DeckModelId::Sweep34 => 0.88,
             DeckModelId::Ortho48 => 0.90,
             DeckModelId::TotemSplit38 => 0.98,
+            DeckModelId::KeychronK2 => 1.09,
+            DeckModelId::HyperXOriginsCore => 1.23,
+            DeckModelId::MacBookPro => 1.12,
             DeckModelId::Slab60 => 1.00,
             DeckModelId::Dactyl2077 => 1.02,
             DeckModelId::AliceErgo => 1.04,
@@ -585,7 +621,7 @@ impl CyberKeyboard3D {
             base_dist * pitch.sin() + self.recoil_y * 0.35,
             base_dist * pitch.cos() * yaw.cos(),
         ];
-        let target_y = if fx.deck_model == DeckModelId::Dactyl2077 { 0.35 } else { -0.05 };
+        let target_y = if fx.active_deck() == DeckModelId::Dactyl2077 { 0.35 } else { -0.05 };
         let target = [0.0, target_y - self.recoil_y * 0.14, 0.15];
         let proj = mat4_perspective(35.0f32.to_radians(), aspect, 0.5, 80.0);
         let view = mat4_look_at(eye, target, [0.0, 1.0, 0.0]);
@@ -662,7 +698,24 @@ impl CyberKeyboard3D {
             (exp_idx, holds)
         };
 
-        let dc = &fx.deck_colors;
+        // Keep the laptop distinct without overwriting the user's custom colors.
+        static DEFAULT: std::sync::LazyLock<DeckColors> = std::sync::LazyLock::new(DeckColors::totem_teal_coral);
+        static MAC: std::sync::LazyLock<DeckColors> = std::sync::LazyLock::new(|| DeckColors {
+            preset_name: "MacBook Pro".into(),
+            case_rgb: [175, 179, 186],
+            alpha_rgb: [36, 37, 40],
+            modifier_rgb: [32, 33, 36],
+            accent_key_rgb: [32, 33, 36],
+            alpha_legend_rgb: [248, 248, 249],
+            mod_legend_rgb: [248, 248, 249],
+            led_rgb: [196, 205, 218],
+            use_custom_colors: true,
+        });
+        let dc = if fx.active_deck() == DeckModelId::MacBookPro && fx.deck_colors == *DEFAULT {
+            &*MAC
+        } else {
+            &fx.deck_colors
+        };
         let use_custom = dc.use_custom_colors;
 
         let mut uniforms = DeckMeshUniforms {
@@ -734,11 +787,11 @@ impl CyberKeyboard3D {
         }
 
         let default_spring = KeySpring::default();
-        let mut cap_tints = [palette.key_top; 64];
-        let mut key_scaffolds = [1.0f32; 64];
+        let mut cap_tints = [palette.key_top; MAX_KEYS];
+        let mut key_scaffolds = [1.0f32; MAX_KEYS];
 
         // Refresh static per-key legend cache ONLY when deck, layout, layer, or keymap bindings change (0 allocs/frame!)
-        let label_hash = hash_layer_labels(fx.deck_model, layout, active_km, display_layer_idx);
+        let label_hash = hash_layer_labels(fx.active_deck(), layout, active_km, display_layer_idx);
         if self.cached_labels_hash != label_hash || self.cached_labels.len() != layout.keys.len() {
             self.cached_labels_hash = label_hash;
             self.cached_labels.clear();
@@ -768,7 +821,7 @@ impl CyberKeyboard3D {
         }
 
         for (idx, key) in layout.keys.iter().enumerate() {
-            if idx >= 64 {
+            if idx >= MAX_KEYS {
                 break;
             }
             let sp = self.springs.get(idx).unwrap_or(&default_spring);
@@ -899,7 +952,9 @@ impl CyberKeyboard3D {
             let rgb = rgb_f32(tint);
             uniforms.key_depth[idx] = sp.depth;
             uniforms.key_glow[idx] = glow;
-            uniforms.key_tint[idx] = [rgb[0], rgb[1], rgb[2], 1.0];
+            // Keep the homing cue on the sloped edge, clear of both printed legends.
+            let bevel = if key.is_home_bump { 0.55 } else { 0.10 };
+            uniforms.key_tint[idx] = [rgb[0], rgb[1], rgb[2], bevel];
         }
 
         let painter = ui.painter_at(rect);
@@ -916,11 +971,12 @@ impl CyberKeyboard3D {
             self.had_key_event,
         );
 
-        // 2. Peripheral-grade bold floating legends (`JetBrains Mono SemiBold`), unobstructed F/J homing bars,
+        // 2. Peripheral-grade bold floating legends (`JetBrains Mono SemiBold`), clear F/J legends,
         //    and 3D Holo Finger Guide Arcs — zero per-frame String/Vec allocations!
-        let est_key_px = (rect.width() / 22.0).clamp(24.0, 42.0);
-        let base_font = (est_key_px * 0.46).round().clamp(13.0, 18.0);
-        let mod_font = (base_font * 0.58).round().clamp(9.0, 11.5);
+        // Perspective scale at the center of the deck, in screen points per key unit.
+        let est_key_px = rect.height() * proj[5] / (2.0 * base_dist);
+        let base_font = (est_key_px * 0.46).round().clamp(10.0, 18.0);
+        let mod_font = (base_font * 0.58).round().clamp(7.5, 11.5);
         let sub_font = (base_font * 0.44).round().clamp(7.5, 9.5);
         let font_main = mono_semibold(base_font);
         let font_mod = mono_semibold(mod_font);
@@ -1038,25 +1094,6 @@ impl CyberKeyboard3D {
                     needs_shadow,
                 ));
 
-                // Clean unobstructed tactile homing bars seated on the LOWER lip of F and J
-                // (`z = 0.355`, safely below `SHFT` sub-legends — zero strikethrough collision!)
-                if key.is_home_bump {
-                    let h_y = pose.cap_height + 0.012 - sp.depth.clamp(-0.05, 1.15) * 0.22;
-                    let p_l = pose.transform_point([-0.16, h_y, 0.355]);
-                    let p_r = pose.transform_point([0.16, h_y, 0.355]);
-                    if let (Some((hl, _)), Some((hr, _))) = (
-                        project_world_to_rect(&mvp, p_l, rect),
-                        project_world_to_rect(&mvp, p_r, rect),
-                    ) {
-                        let bar_col = if is_expected {
-                            high_contrast_ink(cap_tint)
-                        } else {
-                            pick_readable_legend(palette.accent_primary, cap_tint, 3.2)
-                        };
-                        painter.line_segment([hl, hr], Stroke::new(2.2, bar_col));
-                    }
-                }
-
                 // Confidence-adaptive 3D target reticle + real Holo Finger Guide Arc from home-row anchor!
                 if is_expected && fx.fx_intensity > 0.1 && (scaffold > 0.12 || is_error_state) {
                     let cue_col = if is_hold_target && !is_tap_target {
@@ -1146,26 +1183,40 @@ impl CyberKeyboard3D {
         for &(_, pos, idx, pri_hold, sub_hold, ref fid, col, sub_col, needs_shadow) in
             &self.legend_queue
         {
+            if layout.keys[idx].code == "TouchID" {
+                let radius = est_key_px * 0.32;
+                let points = (0..=32).map(|i| {
+                    let angle = std::f32::consts::TAU * i as f32 / 32.0;
+                    pos + Vec2::new(angle.cos(), angle.sin() * pitch.sin()) * radius
+                }).collect();
+                painter.add(Shape::line(points, Stroke::new(1.2, Color32::from_gray(104))));
+                continue;
+            }
             let cached = &self.cached_labels[idx];
             let text: &str = if pri_hold { "HOLD" } else { &cached.primary };
             let sub_opt: Option<&str> = if sub_hold {
                 Some("HOLD")
-            } else {
+            } else if est_key_px >= 29.0 {
                 cached.sub.as_deref()
+            } else {
+                None
             };
             if let Some(sub) = sub_opt {
-                let pri_p = Pos2::new(pos.x, pos.y - 5.0);
-                let sub_p = Pos2::new(pos.x, pos.y + 4.2);
+                // Reserve a separate line for the hold action even at maximum zoom.
+                let mut primary = fid.clone();
+                primary.size = primary.size.min(14.0);
+                let pri_p = Pos2::new(pos.x, pos.y - sub_font * 0.4);
+                let sub_p = Pos2::new(pos.x, pos.y + primary.size * 0.5);
                 if needs_shadow {
                     painter.text(
                         Pos2::new(pri_p.x, pri_p.y + 1.0),
                         Align2::CENTER_CENTER,
                         text,
-                        fid.clone(),
+                        primary.clone(),
                         shadow_col,
                     );
                 }
-                painter.text(pri_p, Align2::CENTER_CENTER, text, fid.clone(), col);
+                painter.text(pri_p, Align2::CENTER_CENTER, text, primary, col);
                 painter.text(sub_p, Align2::CENTER_CENTER, sub, font_sub.clone(), sub_col);
             } else {
                 if needs_shadow {
@@ -1188,7 +1239,7 @@ impl CyberKeyboard3D {
                     if let Some(k) = layout.keys.get(e_idx) {
                         let msg = format!(
                             "LAYER KEY (NOT ON {}): [{}] · {}",
-                            fx.deck_model.label().to_uppercase(),
+                            fx.active_deck().label().to_uppercase(),
                             k.label,
                             k.finger.label().to_uppercase()
                         );
@@ -1249,7 +1300,7 @@ impl CyberKeyboard3D {
                     .get(ov)
                     .map(|l| l.name.as_str())
                     .unwrap_or("Layer");
-                Some(format!("Layer {lname}  ·  {}", fx.deck_model.label()))
+                Some(format!("Layer {lname}  ·  {}", fx.active_deck().label()))
             } else if let Some(ref chord) = active_chord {
                 let finger_lbl = expected_idx
                     .and_then(|i| {
@@ -1334,7 +1385,7 @@ impl CyberKeyboard3D {
                 .on_hover_text("Drag to orbit · Scroll to zoom · Double-click to reset");
         }
 
-        if response.clicked() {
+        if response.clicked_by(egui::PointerButton::Primary) {
             self.last_clicked_key = hovered_key;
         }
         hovered_key
@@ -1482,6 +1533,31 @@ mod tests {
     use super::pick_readable_legend;
     use crate::theme::contrast_ratio;
     use egui::Color32;
+
+    #[test]
+    fn k2_navigation_presses_light_only_the_matching_right_column_key() {
+        use super::{CyberKeyboard3D, DeckModelId, KeyboardLayout};
+        use egui::Key;
+        use keybr_engine::keyboard::LayoutId;
+
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        for (key, row, label) in [
+            (Key::PageUp, 1.0, "Pg↑"),
+            (Key::PageDown, 2.0, "Pg↓"),
+            (Key::Home, 3.0, "Home"),
+            (Key::End, 4.0, "End"),
+        ] {
+            let mut board = CyberKeyboard3D::new(None, &layout, DeckModelId::KeychronK2);
+            board.trigger_extra_key(&layout, key);
+            let keys = &board.geometry.extended_layout.as_ref().unwrap().keys;
+            let target = keys.iter().find(|k| k.x == 15.0 && k.y == row).unwrap();
+            assert_eq!(target.label, label);
+            for (i, spring) in board.springs.iter().enumerate() {
+                assert_eq!(spring.depth > 0.0, i == target.index, "{key:?}");
+                assert_eq!(spring.ripple_glow > 0.0, i == target.index, "{key:?}");
+            }
+        }
+    }
 
     #[test]
     fn peripheral_legends_prevent_dark_on_dark_and_red_on_purple_eye_strain() {

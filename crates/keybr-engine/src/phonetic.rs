@@ -36,20 +36,35 @@ impl Letter {
 /// Filter restricting generated words to currently unlocked letters plus an optional focus key.
 #[derive(Debug, Clone)]
 pub struct LetterFilter {
-    included: HashSet<u32>,
+    ascii: u128,
+    other: HashSet<u32>,
     focused: Option<u32>,
 }
 
 impl LetterFilter {
     pub fn new(included: impl IntoIterator<Item = u32>, focused: Option<u32>) -> Self {
+        let mut ascii = 0u128;
+        let mut other = HashSet::new();
+        for cp in included {
+            if cp < 128 {
+                ascii |= 1 << cp;
+            } else {
+                other.insert(cp);
+            }
+        }
         Self {
-            included: included.into_iter().collect(),
+            ascii,
+            other,
             focused,
         }
     }
 
     pub fn includes(&self, cp: u32) -> bool {
-        self.included.contains(&cp)
+        if cp < 128 {
+            self.ascii & (1 << cp) != 0
+        } else {
+            self.other.contains(&cp)
+        }
     }
 
     pub fn focused(&self) -> Option<u32> {
@@ -60,7 +75,7 @@ impl LetterFilter {
         let mut has_focus = self.focused.is_none();
         for ch in word.chars() {
             let cp = ch as u32;
-            if !self.included.contains(&cp) {
+            if !self.includes(cp) {
                 return false;
             }
             if self.focused == Some(cp) {
@@ -211,9 +226,7 @@ impl TransitionTable {
         let denom = if sum > 0.0 { sum } else { 1.0 };
         let mut letters: Vec<Letter> = totals
             .into_iter()
-            .filter_map(|(cp, count)| {
-                char::from_u32(cp).map(|ch| Letter::new(ch, count / denom))
-            })
+            .filter_map(|(cp, count)| char::from_u32(cp).map(|ch| Letter::new(ch, count / denom)))
             .collect();
         letters.sort_by(|a, b| {
             b.frequency
@@ -326,6 +339,7 @@ impl TransitionTable {
 
 /// Builds a quantized order-N `TransitionTable` from words and optional weights.
 pub struct TransitionTableBuilder {
+    window: Vec<u32>,
     chain: Chain,
     counts: Vec<f64>,
     unigram_counts: Vec<f64>,
@@ -337,6 +351,7 @@ impl TransitionTableBuilder {
         let counts = vec![0.0; chain.total_entries];
         let unigram_counts = vec![0.0; chain.size()];
         Self {
+            window: vec![SPACE; order],
             chain,
             counts,
             unigram_counts,
@@ -347,7 +362,8 @@ impl TransitionTableBuilder {
         if weight <= 0.0 {
             return;
         }
-        let mut window = vec![SPACE; self.chain.order];
+        let window = &mut self.window;
+        window.fill(SPACE);
         for ch in word.chars() {
             let cp = ch as u32;
             let next_cp = if cp != SPACE {
@@ -360,13 +376,13 @@ impl TransitionTableBuilder {
             } else {
                 SPACE
             };
-            if shift_window(&mut window, next_cp) {
-                let idx = self.chain.entry_index(&window);
+            if shift_window(window, next_cp) {
+                let idx = self.chain.entry_index(window);
                 self.counts[idx] += weight;
             }
         }
-        if shift_window(&mut window, SPACE) {
-            let idx = self.chain.entry_index(&window);
+        if shift_window(window, SPACE) {
+            let idx = self.chain.entry_index(window);
             self.counts[idx] += weight;
         }
     }
@@ -506,70 +522,84 @@ impl PhoneticModel {
         bigram_boost: Option<&HashMap<(u32, u32), f64>>,
         rng: &mut Rng,
     ) -> String {
+        self.sampler(filter, bigram_boost)(rng)
+    }
+
+    /// Prepare focus prefixes once and reuse scratch space across a stream of words.
+    pub(crate) fn sampler(
+        &self,
+        filter: &LetterFilter,
+        bigram_boost: Option<&HashMap<(u32, u32), f64>>,
+    ) -> impl FnMut(&mut Rng) -> String {
         let prefixes = self.find_prefixes(filter, bigram_boost);
         let mut word: Vec<u32> = Vec::with_capacity(MAX_WORD_LEN + 2);
-        let mut attempts = 0usize;
+        let mut candidates = Vec::with_capacity(self.table.chain.size());
+        move |rng| {
+            let mut attempts = 0usize;
 
-        let seed_word = |word: &mut Vec<u32>, rng: &mut Rng| {
-            word.clear();
-            if let Some((pref, _)) = rng.weighted_choose(&prefixes, |(_, w)| *w) {
-                word.extend_from_slice(pref);
-            }
-        };
+            let seed_word = |word: &mut Vec<u32>, rng: &mut Rng| {
+                word.clear();
+                if let Some((pref, _)) = rng.weighted_choose(&prefixes, |(_, w)| *w) {
+                    word.extend_from_slice(pref);
+                }
+            };
 
-        seed_word(&mut word, rng);
+            seed_word(&mut word, rng);
 
-        loop {
-            let seg = self.table.segment(&word);
-            let prev_cp = word.last().copied().unwrap_or(SPACE);
-            let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(seg.len());
-            for entry in seg {
-                if entry.code_point == SPACE {
-                    if word.len() >= MIN_WORD_LEN {
-                        let boosted = (entry.weight as f64) * 1.3f64.powi(word.len() as i32);
-                        candidates.push((SPACE, boosted));
+            loop {
+                let seg = self.table.segment(&word);
+                let prev_cp = word.last().copied().unwrap_or(SPACE);
+                candidates.clear();
+                for entry in seg {
+                    // Temperature 2 keeps frequent transitions from dominating small alphabets.
+                    let weight = (entry.weight as f64).sqrt();
+                    if entry.code_point == SPACE {
+                        if word.len() >= MIN_WORD_LEN {
+                            let boosted = weight * 1.3f64.powi(word.len() as i32);
+                            candidates.push((SPACE, boosted));
+                        }
+                    } else if filter.includes(entry.code_point) {
+                        let mult = bigram_boost
+                            .and_then(|m| m.get(&(prev_cp, entry.code_point)).copied())
+                            .unwrap_or(1.0)
+                            .clamp(1.0, 6.0);
+                        candidates.push((entry.code_point, weight * mult));
                     }
-                } else if filter.includes(entry.code_point) {
-                    let mult = bigram_boost
-                        .and_then(|m| m.get(&(prev_cp, entry.code_point)).copied())
-                        .unwrap_or(1.0)
-                        .clamp(1.0, 6.0);
-                    candidates.push((entry.code_point, (entry.weight as f64) * mult));
                 }
-            }
 
-            if candidates.is_empty() || word.len() > MAX_WORD_LEN {
-                if attempts < 5 {
-                    attempts += 1;
-                    seed_word(&mut word, rng);
-                    continue;
-                }
-                break;
-            }
-
-            if let Some(&(picked_cp, _)) = rng.weighted_choose(&candidates, |&(_, w)| w) {
-                if picked_cp == SPACE {
+                if candidates.is_empty() || word.len() > MAX_WORD_LEN {
+                    if attempts < 5 {
+                        attempts += 1;
+                        seed_word(&mut word, rng);
+                        continue;
+                    }
                     break;
                 }
-                word.push(picked_cp);
-            } else {
-                break;
-            }
-        }
 
-        // Guarantee minimum usable word when filter is extremely sparse.
-        if word.is_empty() {
-            if let Some(focus) = filter.focused() {
-                word.push(focus);
-            }
-            for letter in &self.letters {
-                if filter.includes(letter.code_point) && word.len() < MIN_WORD_LEN {
-                    word.push(letter.code_point);
+                if let Some(&(picked_cp, _)) = rng.weighted_choose(&candidates, |&(_, w)| w) {
+                    if picked_cp == SPACE {
+                        break;
+                    }
+                    word.push(picked_cp);
+                } else {
+                    break;
                 }
             }
-        }
 
-        word.into_iter().filter_map(char::from_u32).collect()
+            // Guarantee minimum usable word when filter is extremely sparse.
+            if word.is_empty() {
+                if let Some(focus) = filter.focused() {
+                    word.push(focus);
+                }
+                for letter in &self.letters {
+                    if filter.includes(letter.code_point) && word.len() < MIN_WORD_LEN {
+                        word.push(letter.code_point);
+                    }
+                }
+            }
+
+            word.iter().copied().filter_map(char::from_u32).collect()
+        }
     }
 
     fn find_prefixes(
@@ -595,7 +625,7 @@ impl PhoneticModel {
                                 }
                             }
                         }
-                        (pref.clone(), (*base_w * mult).max(1e-4))
+                        (pref.clone(), (base_w.sqrt() * mult).max(1e-4))
                     })
                     .collect()
             })
@@ -629,9 +659,8 @@ fn build_prefix_index(table: &TransitionTable) -> HashMap<u32, Vec<(Vec<u32>, f6
             if entry.code_point != SPACE {
                 let next_p = prob * ((entry.weight as f64) / seg_total);
                 word.push(entry.code_point);
-                let mut seen = HashSet::new();
-                for &cp in word.iter() {
-                    if seen.insert(cp) {
+                for (i, &cp) in word.iter().enumerate() {
+                    if !word[..i].contains(&cp) {
                         if let Some(bucket) = map.get_mut(&cp) {
                             bucket.push((word.clone(), next_p.max(1e-5)));
                         }
@@ -656,12 +685,36 @@ mod tests {
     use crate::corpus::english_word_lexicon;
 
     #[test]
+    fn prepared_sampler_preserves_seeded_output_and_unicode_filters() {
+        let filter = LetterFilter::new("café".chars().map(u32::from), Some('é' as u32));
+        assert!(filter.matches_word("café"));
+        assert!(!filter.matches_word("cafe"));
+        assert!(!filter.matches_word("caféz"));
+        assert!(!filter.matches_word("çafé"));
+        let model = PhoneticModel::train_from_words(
+            "fr", "café", [("café", 1.0), ("féca", 2.0), ("caféé", 1.0)],
+        );
+        let boosts = HashMap::from([(('f' as u32, 'é' as u32), 3.0)]);
+        let mut sample = model.sampler(&filter, Some(&boosts));
+        let mut rng = Rng::from_seed(7);
+        let mut reference = rng.clone();
+        for _ in 0..100 {
+            let word = sample(&mut rng);
+            assert!(filter.matches_word(&word));
+            assert_eq!(word, model.next_word_biased(&filter, Some(&boosts), &mut reference));
+        }
+    }
+
+    #[test]
     fn phonetic_model_roundtrips_binary_and_respects_filter() {
         let lexicon = english_word_lexicon();
         let model = PhoneticModel::train_from_words(
             "en",
             "abcdefghijklmnopqrstuvwxyz",
-            lexicon.iter().enumerate().map(|(i, &w)| (w, 1.0 + 300.0 / ((i + 10) as f64))),
+            lexicon
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| (w, 1.0 + 300.0 / ((i + 10) as f64))),
         );
         let bytes = model.table.to_bytes();
         let decoded = TransitionTable::from_bytes(&bytes).expect("decode binary model");
@@ -685,6 +738,9 @@ mod tests {
                 saw_focus += 1;
             }
         }
-        assert!(saw_focus >= 30, "expected focus key in most words, got {saw_focus}/40");
+        assert!(
+            saw_focus >= 30,
+            "expected focus key in most words, got {saw_focus}/40"
+        );
     }
 }

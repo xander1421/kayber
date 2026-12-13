@@ -19,16 +19,12 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         }
     }
 
-    centered_scroll_page(ui, SHELL_MAX_W, |ui| {
+    centered_scroll_page(ui, app.page, SHELL_MAX_W, |ui| {
         // 1. Centered Finger-Zone Picker Card
         card_frame(ui, palette.hud_frame(), |ui| {
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("TOUCH-TYPING FINGER ZONES · SELECT A FINGER TO HIGHLIGHT ON 3D DECK")
-                        .monospace()
-                        .strong()
-                        .size(13.0)
-                        .color(palette.accent_primary),
+                    RichText::new("Select a finger to highlight its keys").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                 );
             });
             ui.add_space(8.0);
@@ -37,7 +33,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 if ui
                     .selectable_label(
                         app.help_highlight_finger.is_none(),
-                        RichText::new("ALL KEYS").monospace().size(11.0),
+                        RichText::new("All keys").size(12.0),
                     )
                     .clicked()
                 {
@@ -96,19 +92,15 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             card_frame(&mut cols[0], palette.hud_frame(), |ui| {
                 ui.set_min_height(240.0);
                 ui.label(
-                    RichText::new("HOW THE NEUROSCIENCE ENGINE WORKS")
-                        .monospace()
-                        .strong()
-                        .size(12.5)
-                        .color(palette.accent_secondary),
+                    RichText::new("How Guided practice works").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                 );
                 ui.add_space(8.0);
                 for item in [
-                    "1. True English Frequency Order: Begins with the 6 highest-impact English letters and unlocks the next letter only once active keys hit target WPM cleanly (>=92-94% accuracy).",
-                    "2. Outlier-Proof Fast-Start EMA: Distraction pauses are winsorized and initial key hunts adapt quickly so one slow burst never stalls your progress.",
-                    "3. Bigram Chunking & Interleaving: Tracks your slowest 2-key transitions and mixes 60% acquisition, 25% spaced review, 15% flow anchors, plus immediate missed-word re-encoding.",
-                    "4. Rapid Micro-Consolidation: Short ~25-30s bursts paired with optional 10s wakeful rest intervals leverage rapid frontoparietal neural replay (press Space/Enter to skip anytime).",
-                    "5. Anti-Crutch Scaffolding: Target reticles and optional Mastery Blank Caps fade automatically as key confidence climbs, training true blind proprioception.",
+                    "Guided starts with six letters. Each needs 20 hits across at least three lessons, 92% recent accuracy and your mastery speed.",
+                    "A letter can qualify after 15 hits if you reach 112% of mastery speed with at least 94% accuracy.",
+                    "Auto pace changes the practice goal. Mastery speed stays fixed until you change it.",
+                    "Lessons mix your focus letter with familiar letters and bring back words you missed.",
+                    "Recover slow keys uses current speed. Turn it off to use each letter’s best speed.",
                 ] {
                     ui.label(RichText::new(item).size(12.0).color(palette.text_primary));
                     ui.add_space(5.0);
@@ -118,20 +110,20 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             card_frame(&mut cols[1], palette.hud_frame(), |ui| {
                 ui.set_min_height(240.0);
                 ui.label(
-                    RichText::new("ZERO-LATENCY SHORTCUTS & CONTROLS")
-                        .monospace()
-                        .strong()
-                        .size(12.5)
-                        .color(palette.accent_secondary),
+                    RichText::new("Shortcuts and controls").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                 );
                 ui.add_space(8.0);
                 for item in [
-                    "• Tab — Instantly generate a fresh burst / restart Typing Test / start a new Cyber-Race.",
-                    "• Space / Enter (after burst) — Skip the 10s micro-consolidation pause once the 1.5s bleed guard clears.",
-                    "• Backspace / Ctrl+Backspace — Clear mistyped ghost chip or cleanly rewind the current word.",
-                    "• Drag / Double-Click 3D Deck — Orbit yaw & pitch freely; double-click resets to Cyberdeck Iso.",
-                    "• DECK & Color Studio — Hot-swap 8 unlockable split/ergo keyboards and live-paint every keycap zone & LED.",
-                    "• 100% Local & Private — All progress stays locally on your device. Export JSON or compact .kbr binary anytime in Account.",
+                    "Tab and Shift+Tab move between controls. Enter or Space activates the outlined control.",
+                    "Esc returns to typing. Ctrl+R starts a new lesson, test or race.",
+                    "Page Up and Page Down scroll. Home and End jump to the top and bottom.",
+                    "Up and Down scroll when no control is focused. In a text field, keys edit the text.",
+                    "Esc closes a panel or skips a rest. Space and Enter also skip a rest after the brief pause.",
+                    "Backspace corrects a mistake. Ctrl+Backspace rewinds a word.",
+                    "Focus the 3D keyboard and use arrows to rotate it. Enter resets the view.",
+                    "Focus the Analytics key chart and use Left or Right to inspect letters.",
+                    "Select the keyboard name in Practice to change its model and colors.",
+                    "Use Settings to export or import your progress.",
                 ] {
                     ui.label(RichText::new(item).size(12.0).color(palette.text_primary));
                     ui.add_space(5.0);

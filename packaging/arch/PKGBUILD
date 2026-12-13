@@ -2,16 +2,16 @@
 pkgname=keybr-rs-git
 pkgver=0.1.0.r1.g0000000
 pkgrel=1
-pkgdesc="Cleanroom Rust 3D Cyberpunk adaptive touch-typing trainer (keybr.com engine, native OpenGL + WASM)"
+pkgdesc="Kayber adaptive typing practice for desktop and web"
 arch=('x86_64' 'aarch64')
-url="https://github.com/xander1421/keybr-rs"
+url="https://github.com/xander1421/kayber"
 license=('MIT')
 depends=('alsa-lib' 'dbus' 'gcc-libs' 'glibc' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'wayland')
 makedepends=('cargo' 'git')
 provides=('keybr-rs')
 conflicts=('keybr-rs')
 options=('!lto' '!debug')
-source=("keybr-rs::git+https://github.com/xander1421/keybr-rs.git")
+source=("keybr-rs::git+https://github.com/xander1421/kayber.git")
 sha256sums=('SKIP')
 
 pkgver() {

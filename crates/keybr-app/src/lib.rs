@@ -5,8 +5,11 @@ pub mod audio;
 pub mod charts;
 pub mod cyber_mesh_3d;
 pub mod cyber_shader;
+mod detection;
 pub mod keyboard_3d;
 pub mod pages;
+#[cfg(target_arch = "wasm32")]
+mod rooms;
 pub mod theme;
 pub mod zmk_transport;
 

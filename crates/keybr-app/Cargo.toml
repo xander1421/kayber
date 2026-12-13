@@ -25,6 +25,7 @@ web-time = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tinyaudio = "2"
+eframe = { workspace = true, features = ["accesskit"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = "0.9"
@@ -51,3 +52,12 @@ web-sys = { version = "0.3", features = [
     "BiquadFilterType",
     "console",
 ] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "block2", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation"] }

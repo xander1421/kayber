@@ -45,7 +45,7 @@ pub struct StudioState {
     pub use_flat_view: bool,
     pub status: String,
     pub last_error: String,
-    pub auto_scanned: bool,
+    pub last_scan: Option<web_time::Instant>,
     pub undo_stack: Vec<(u32, usize, ZmkBinding)>,
     pub dirty_keys: HashSet<(u32, usize)>,
     pub pending_remove_layer: Option<usize>,
@@ -78,18 +78,25 @@ impl StudioState {
             layer_rename_buf: String::new(),
             use_flat_view: false,
             status: if ZmkStudioClient::is_supported() {
-                "Click SCAN to discover connected BLE or USB ZMK keyboards.".into()
+                "Scan for Bluetooth or USB keyboards.".into()
             } else {
-                "Live ZMK Studio BLE/USB transport is supported on native Linux builds.".into()
+                "Use the Linux desktop app to connect over Bluetooth or USB.".into()
             },
             last_error: String::new(),
-            auto_scanned: false,
+            last_scan: None,
             undo_stack: Vec::new(),
             dirty_keys: HashSet::new(),
             pending_remove_layer: None,
             pending_discard_confirm: false,
             awaiting_param_selection: false,
         }
+    }
+
+    fn typing_only(&self) -> bool {
+        !self.connected && matches!(
+            self.devices.get(self.selected_device_idx),
+            Some(ZmkDeviceEntry::TypingOnly { .. })
+        )
     }
 
     pub fn select_key(&mut self, pos: usize) {
@@ -244,15 +251,15 @@ pub fn poll_studio_events(app: &mut KeybrApp) {
         match ev {
             StudioEvent::DevicesFound(devs) => {
                 let count = devs.len();
+                if app.studio.devices == devs && !devs.is_empty() { continue; }
+                let previous = app.studio.devices.get(app.studio.selected_device_idx);
+                app.studio.selected_device_idx = devs.iter().position(|d| Some(d) == previous).unwrap_or(0);
                 app.studio.devices = devs;
-                if app.studio.selected_device_idx >= app.studio.devices.len() {
-                    app.studio.selected_device_idx = 0;
-                }
                 if !app.studio.connected {
                     app.studio.status = if count == 0 {
-                        "No ZMK Studio BLE/USB devices found. Make sure keyboard is connected via Bluetooth or USB.".into()
+                        "No keyboards found. Connect a keyboard over Bluetooth or USB.".into()
                     } else {
-                        format!("Found {count} device(s) — select one and click CONNECT.")
+                        format!("Select a keyboard to check Studio support ({count} found).")
                     };
                 }
             }
@@ -366,22 +373,20 @@ pub fn poll_studio_events(app: &mut KeybrApp) {
 }
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
-    if !app.studio.auto_scanned && ZmkStudioClient::is_supported() {
-        app.studio.auto_scanned = true;
+    if !app.studio.connected && ZmkStudioClient::is_supported()
+        && app.studio.last_scan.is_none_or(|t| t.elapsed().as_secs() >= 5)
+    {
+        app.studio.last_scan = Some(web_time::Instant::now());
         app.studio.client.send(StudioCommand::ScanDevices);
     }
 
-    centered_scroll_page(ui, SHELL_MAX_W, |ui| {
+    centered_scroll_page(ui, app.page, SHELL_MAX_W, |ui| {
         // 1. Connection, Lock Status, and Flash Save/Discard Toolbar
         card_frame(ui, palette.hud_frame(), |ui| {
-            let combo_w = (ui.available_width() * 0.38).clamp(160.0, 250.0);
+            let combo_w = (ui.available_width() * 0.38).clamp(220.0, 300.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("ZMK STUDIO // LIVE")
-                        .monospace()
-                        .strong()
-                        .size(13.5)
-                        .color(palette.accent_primary),
+                    RichText::new("ZMK Studio").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                 );
                 ui.separator();
 
@@ -391,33 +396,39 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     .get(app.studio.selected_device_idx)
                     .map(ZmkDeviceEntry::display_label)
                     .unwrap_or_else(|| "No device selected".into());
-                egui::ComboBox::from_id_salt("zmk_studio_dev_combo")
-                    .selected_text(selected_label)
-                    .width(combo_w)
-                    .show_ui(ui, |ui| {
-                        for (i, dev) in app.studio.devices.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut app.studio.selected_device_idx,
-                                i,
-                                dev.display_label(),
-                            );
-                        }
-                    });
+                ui.add_enabled_ui(!app.studio.connected, |ui| {
+                    egui::ComboBox::from_id_salt("zmk_studio_dev_combo")
+                        .selected_text(selected_label)
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            for (i, dev) in app.studio.devices.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut app.studio.selected_device_idx,
+                                    i,
+                                    dev.display_label(),
+                                );
+                            }
+                        });
+                });
 
                 if ui
-                    .button(RichText::new("SCAN").monospace().size(11.0))
+                    .add_enabled(!app.studio.connected, egui::Button::new(RichText::new("Scan").size(12.0)))
                     .clicked()
                 {
                     app.studio.last_error.clear();
                     app.studio.client.send(StudioCommand::ScanDevices);
                 }
 
+                if app.studio.typing_only() {
+                    if ui.button("Practice").clicked() {
+                        app.page = crate::app::Page::Practice;
+                    }
+                    return;
+                }
                 if app.studio.connected {
                     if ui
                         .button(
-                            RichText::new("DISCONNECT")
-                                .monospace()
-                                .size(11.0)
+                            RichText::new("Disconnect").size(12.0)
                                 .color(palette.warning),
                         )
                         .clicked()
@@ -430,7 +441,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         .add_enabled(
                             can_connect,
                             egui::Button::new(
-                                RichText::new("CONNECT")
+                                RichText::new("Connect")
                                     .monospace()
                                     .strong()
                                     .size(11.0)
@@ -449,7 +460,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 // Live Connection / Lock State Badge
                 ui.separator();
                 let (badge_txt, badge_col) = if !app.studio.connected {
-                    ("OFFLINE".to_string(), palette.text_muted)
+                    ("Disconnected".to_string(), palette.text_muted)
                 } else if app.studio.lock_state == LockState::Unlocked {
                     let dn = app
                         .studio
@@ -457,9 +468,9 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         .as_ref()
                         .map(|d| d.name.as_str())
                         .unwrap_or("ZMK");
-                    (format!("UNLOCKED · {dn}"), palette.success)
+                    (format!("Connected · {dn} · Unlocked"), palette.success)
                 } else {
-                    ("LOCKED".to_string(), palette.warning)
+                    ("Connected · Locked".to_string(), palette.warning)
                 };
                 ui.label(
                     RichText::new(badge_txt)
@@ -469,6 +480,11 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         .color(badge_col),
                 );
             });
+            if app.studio.typing_only() {
+                ui.add_space(4.0);
+                ui.label("Ready for typing. This keyboard has no detected ZMK Studio interface for editing its keymap.");
+                return;
+            }
             // Dedicated Flash Controls row when unlocked — never collides with device bar at any width
             if app.studio.connected && app.studio.lock_state == LockState::Unlocked {
                 ui.add_space(5.0);
@@ -501,7 +517,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                             .device_info
                             .as_ref()
                             .is_some_and(|d| d.name.to_ascii_lowercase().contains("totem"))
-                            || app.profile.settings.cyber_fx.deck_model
+                            || app.profile.settings.cyber_fx.active_deck()
                                 == keybr_engine::settings::DeckModelId::TotemSplit38;
                         let unlock_hint = if is_totem {
                             "  |  TOTEM UNLOCK: HOLD both inner thumbs (SPACE + RET) -> TAP left outer pinky (SHIFT)"
@@ -521,6 +537,10 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         });
 
         ui.add_space(10.0);
+
+        if app.studio.typing_only() {
+            return;
+        }
 
         // 2. Main Studio Workspace: 2-column on wide windows (>= 860px), stacked compact Layers bar + full-width keyboard when narrow!
         let has_live = app.studio.live_keymap.is_some();
@@ -560,9 +580,9 @@ fn draw_studio_flash_buttons(
 ) {
     ui.spacing_mut().item_spacing.x = 6.0;
     let save_lbl = if app.studio.unsaved_changes {
-        "SAVE TO FLASH *"
+        "Save to flash *"
     } else {
-        "SAVE TO FLASH"
+        "Save to flash"
     };
     let save_col = if app.studio.unsaved_changes {
         palette.accent_primary
@@ -581,7 +601,7 @@ fn draw_studio_flash_buttons(
         .add_enabled(
             !app.studio.undo_stack.is_empty(),
             egui::Button::new(
-                RichText::new(format!("UNDO ({})", app.studio.undo_stack.len()))
+                RichText::new(format!("Undo ({})", app.studio.undo_stack.len()))
                     .monospace()
                     .size(10.5),
             ),
@@ -594,7 +614,7 @@ fn draw_studio_flash_buttons(
     if app.studio.pending_discard_confirm {
         if ui
             .button(
-                RichText::new("CONFIRM DISCARD")
+                RichText::new("Confirm discard")
                     .monospace()
                     .strong()
                     .size(10.5)
@@ -607,7 +627,7 @@ fn draw_studio_flash_buttons(
             app.studio.client.send(StudioCommand::DiscardChanges);
         }
         if ui
-            .button(RichText::new("CANCEL").monospace().size(10.5))
+            .button(RichText::new("Cancel").size(12.0))
             .clicked()
         {
             app.studio.pending_discard_confirm = false;
@@ -615,7 +635,7 @@ fn draw_studio_flash_buttons(
     } else if ui
         .add_enabled(
             app.studio.unsaved_changes,
-            egui::Button::new(RichText::new("DISCARD").monospace().size(10.5)),
+            egui::Button::new(RichText::new("Discard").size(12.0)),
         )
         .on_hover_text("Revert all unsaved RAM edits back to saved flash")
         .clicked()
@@ -623,7 +643,7 @@ fn draw_studio_flash_buttons(
         app.studio.pending_discard_confirm = true;
     }
     if ui
-        .button(RichText::new("REFRESH").monospace().size(10.5))
+        .button(RichText::new("Refresh").size(12.0))
         .clicked()
     {
         app.studio.client.send(StudioCommand::RefreshAll);
@@ -631,14 +651,14 @@ fn draw_studio_flash_buttons(
     #[cfg(not(target_arch = "wasm32"))]
     if app.profile.custom_keymap.is_some()
         && ui
-            .button(RichText::new("SYNC YAML").monospace().size(10.5))
+            .button(RichText::new("Sync YAML").size(12.0))
             .on_hover_text("Export live keymap to keymap.yaml")
             .clicked()
     {
         export_live_yaml(app);
     }
     if ui
-        .button(RichText::new("LOCK").monospace().size(10.5))
+        .button(RichText::new("Lock").size(12.0))
         .on_hover_text("Re-lock ZMK Studio on keyboard")
         .clicked()
     {
@@ -671,9 +691,9 @@ fn show_layers_panel(
             .or_else(|| app.profile.active_keymap().map(|k| k.layers.len()))
             .unwrap_or(0);
         let hdr = if avail > 0 {
-            format!("LAYERS ({cur_len}/{avail})")
+            format!("Layers ({cur_len}/{avail})")
         } else {
-            format!("LAYERS ({cur_len})")
+            format!("Layers ({cur_len})")
         };
 
         let layer_meta: Vec<(usize, u32, String)> = if let Some(ref zmk) = app.studio.live_keymap {
@@ -729,7 +749,7 @@ fn show_layers_panel(
                 }
                 if can_edit
                     && ui
-                        .small_button(RichText::new("+ ADD").monospace().size(10.0))
+                        .small_button(RichText::new("+ Add").monospace().size(10.0))
                         .clicked()
                 {
                     app.studio.client.send(StudioCommand::AddLayer);
@@ -738,7 +758,7 @@ fn show_layers_panel(
                 if ui
                     .selectable_label(
                         !app.studio.use_flat_view,
-                        RichText::new("3D DECK").monospace().size(10.5),
+                        RichText::new("3D keyboard").monospace().size(10.5),
                     )
                     .clicked()
                 {
@@ -747,7 +767,7 @@ fn show_layers_panel(
                 if ui
                     .selectable_label(
                         app.studio.use_flat_view,
-                        RichText::new("2D MATRIX").monospace().size(10.5),
+                        RichText::new("2D matrix").monospace().size(10.5),
                     )
                     .clicked()
                 {
@@ -768,7 +788,7 @@ fn show_layers_panel(
             if can_edit {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button(RichText::new("+ ADD").monospace().size(10.0))
+                        .small_button(RichText::new("+ Add").monospace().size(10.0))
                         .clicked()
                     {
                         app.studio.client.send(StudioCommand::AddLayer);
@@ -881,7 +901,7 @@ fn show_layers_panel(
             ui.separator();
             ui.add_space(4.0);
             ui.label(
-                RichText::new("RENAME ACTIVE LAYER")
+                RichText::new("Rename active layer")
                     .monospace()
                     .size(9.5)
                     .color(palette.text_muted),
@@ -892,7 +912,7 @@ fn show_layers_panel(
                         .desired_width(108.0),
                 );
                 if ui
-                    .small_button(RichText::new("SET").monospace().size(10.0))
+                    .small_button(RichText::new("Set").monospace().size(10.0))
                     .clicked()
                 {
                     if let Some(lid) = app.studio.active_layer_id() {
@@ -910,7 +930,7 @@ fn show_layers_panel(
         ui.separator();
         ui.add_space(4.0);
         ui.label(
-            RichText::new("KEYBOARD VIEW")
+            RichText::new("Keyboard view")
                 .monospace()
                 .size(9.5)
                 .color(palette.text_muted),
@@ -919,7 +939,7 @@ fn show_layers_panel(
             if ui
                 .selectable_label(
                     !app.studio.use_flat_view,
-                    RichText::new("3D DECK").monospace().size(10.5),
+                    RichText::new("3D keyboard").monospace().size(10.5),
                 )
                 .clicked()
             {
@@ -928,7 +948,7 @@ fn show_layers_panel(
             if ui
                 .selectable_label(
                     app.studio.use_flat_view,
-                    RichText::new("2D MATRIX").monospace().size(10.5),
+                    RichText::new("2D matrix").monospace().size(10.5),
                 )
                 .clicked()
             {
@@ -1021,7 +1041,7 @@ fn show_flat_split_matrix(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
     ui.vertical_centered(|ui| {
         ui.label(
             RichText::new(format!(
-                "LAYER {}: {} ({} KEYS) — CLICK ANY KEY TO EDIT",
+                "Layer {} · {} ({} keys) · Select a key to edit",
                 app.studio.active_layer_idx,
                 layer.name.to_uppercase(),
                 layer.keys.len()
@@ -1101,6 +1121,13 @@ fn show_flat_split_matrix(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
                 );
 
                 let pri = b.primary_label();
+                resp.widget_info(|| {
+                    let mut label = format!("Position {pos}, {pri}");
+                    if let Some(hold) = b.secondary_hold_label() {
+                        label.push_str(&format!(", hold for {hold}"));
+                    }
+                    egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), selected, label)
+                });
                 let pri_col = if selected {
                     palette.accent_primary
                 } else if matches!(b.kind, BindingKind::Trans | BindingKind::None) {
@@ -1226,7 +1253,7 @@ fn show_binding_editor(
                 let draw_apply = |app: &mut KeybrApp, ui: &mut egui::Ui| {
                     if ui
                         .button(
-                            RichText::new("APPLY TO KB")
+                            RichText::new("Apply to keyboard")
                                 .monospace()
                                 .strong()
                                 .size(11.0)
@@ -1323,9 +1350,7 @@ fn show_binding_editor(
         let mut param_changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("BEHAVIOR:")
-                    .monospace()
-                    .size(11.0)
+                RichText::new("Behavior").size(12.0)
                     .color(palette.accent_secondary),
             );
             egui::ComboBox::from_id_salt("zmk_beh_combo")
@@ -1505,9 +1530,7 @@ fn show_binding_editor(
                 if p1_hid && p2_hid {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("EDITING SLOT:")
-                                .monospace()
-                                .size(10.5)
+                            RichText::new("Editing slot").size(12.0)
                                 .color(palette.text_muted),
                         );
                         if ui
@@ -1609,7 +1632,7 @@ fn show_hid_keycode_picker(
                 .color(palette.accent_primary),
         );
         ui.separator();
-        ui.label(RichText::new("MODS:").monospace().size(10.0).color(palette.text_muted));
+        ui.label(RichText::new("Modifiers").size(12.0).color(palette.text_muted));
         for (lbl, bit) in [
             ("LCtrl", MOD_LCTL),
             ("LShft", MOD_LSFT),
@@ -1699,7 +1722,11 @@ fn show_hid_keycode_picker(
                         palette.panel_bg_elevated
                     })
                     .min_size(Vec2::new(34.0, 24.0));
-                    if ui.add(btn).clicked() {
+                    let response = ui.add(btn);
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    if response.clicked() {
                         // Preserve manually toggled extra mods if entry itself is unshifted;
                         // for shifted symbol chips (like `!` or `{`), apply exact entry param directly!
                         let entry_mods = zmk_hid_mods(entry.param);

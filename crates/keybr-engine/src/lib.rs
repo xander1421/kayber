@@ -18,6 +18,8 @@ pub mod phonetic;
 pub mod race;
 pub mod result;
 pub mod rng;
+mod sentence_net;
+mod sentences;
 pub mod settings;
 pub mod storage;
 pub mod text_input;
@@ -47,11 +49,10 @@ pub fn build_model_for_language(
         }
     }
     let lexicon = word_lexicon(lang);
-    let filtered: Vec<(&str, f64)> = lexicon
+    let filtered = lexicon
         .iter()
         .enumerate()
         .filter(|(_, w)| w.chars().all(|c| alphabet.contains(c)))
-        .map(|(idx, &word)| (word, 1.0 + 3600.0 / ((idx as f64) + 2.0).powf(1.55)))
-        .collect();
+        .map(|(idx, &word)| (word, 1.0 + 3600.0 / ((idx as f64) + 2.0).powf(1.55)));
     PhoneticModel::train_from_words(lang.code(), &alphabet, filtered)
 }

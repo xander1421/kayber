@@ -12,6 +12,11 @@ use keybr_engine::zmk_studio::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZmkDeviceEntry {
+    TypingOnly {
+        name: String,
+        bus: &'static str,
+        id: String,
+    },
     Ble {
         name: String,
         address: String,
@@ -27,6 +32,7 @@ pub enum ZmkDeviceEntry {
 impl ZmkDeviceEntry {
     pub fn display_label(&self) -> String {
         match self {
+            Self::TypingOnly { name, bus, .. } => format!("{bus} · {name} · Typing only"),
             Self::Ble { name, address, .. } => format!("BLE · {name} ({address})"),
             Self::UsbSerial { name, path } => format!("USB · {name} ({path})"),
         }
@@ -395,6 +401,45 @@ mod linux_impl {
     // Device Discovery (BlueZ BLE GATT + Linux `/dev/ttyACM*`)
     // ------------------------------------------------------------------------
 
+    fn add_typing_devices(devices: &mut Vec<ZmkDeviceEntry>, input: &str) {
+        for (name, bus, id, _) in crate::detection::linux_keyboards(input) {
+            let listed = devices.iter().any(|device| match device {
+                ZmkDeviceEntry::Ble { address, .. } => bus == "Bluetooth" && address.eq_ignore_ascii_case(id),
+                ZmkDeviceEntry::UsbSerial { path, .. } => {
+                    let tty = path.trim_start_matches("/dev/");
+                    bus == "USB" && std::fs::canonicalize(format!("/sys/class/tty/{tty}/device/.."))
+                        .is_ok_and(|root| root == std::path::PathBuf::from(format!("/sys{id}")))
+                }
+                ZmkDeviceEntry::TypingOnly { bus: other_bus, id: other_id, .. } =>
+                    bus == *other_bus && id == other_id,
+            });
+            if !listed {
+                devices.push(ZmkDeviceEntry::TypingOnly {
+                    name: name.to_owned(), bus, id: id.to_owned(),
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn studio_lists_one_entry_per_keyboard_and_keeps_ble_editable() {
+        let mut devices = vec![ZmkDeviceEntry::Ble {
+            name: "TOTEM".into(),
+            address: "AA:BB".into(),
+            char_path: "test".into(),
+            mtu: 23,
+        }];
+        let usb = "I: Bus=0003\nN: Name=\"Keytron Keychron K2\"\nS: Sysfs=/devices/usb5/5-3/5-3:1.0/hid/input/input4\nH: Handlers=kbd event4\nB: KEY=fffffffffffffffe";
+        let ble = "I: Bus=0005\nN: Name=\"TOTEM Keyboard\"\nU: Uniq=aa:bb\nH: Handlers=kbd event17";
+        let media = usb.replace("fffffffffffffffe", "1000").replace("5-3", "5-4");
+        let mouse = usb.replace("kbd", "kbd mouse0").replace("5-3", "5-5");
+        let duplicate = usb.replace("1.0/hid", "1.1/hid");
+        add_typing_devices(&mut devices, &format!("{usb}\n\n{ble}\n\n{media}\n\n{mouse}\n\n{duplicate}"));
+        assert_eq!(devices.len(), 2);
+        assert!(matches!(devices[0], ZmkDeviceEntry::Ble { .. }));
+        assert_eq!(devices[1].display_label(), "USB · Keytron Keychron K2 · Typing only");
+    }
+
     pub fn scan_devices() -> Vec<ZmkDeviceEntry> {
         let mut out = Vec::new();
 
@@ -471,6 +516,23 @@ mod linux_impl {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| dev_name.clone());
+                // A CDC port alone could be a phone or modem. ZMK keyboards also
+                // expose USB HID (interface class 03), or identify themselves as ZMK.
+                let usb = format!("/sys/class/tty/{dev_name}/device/..");
+                let manufacturer = std::fs::read_to_string(format!("{usb}/manufacturer")).unwrap_or_default();
+                let has_hid = std::fs::read_dir(&usb).is_ok_and(|entries| {
+                    entries.flatten().any(|e| {
+                        e.file_name().to_string_lossy().contains(':')
+                            && std::fs::read_to_string(e.path().join("bInterfaceClass"))
+                                .is_ok_and(|class| class.trim() == "03")
+                    })
+                });
+                if !has_hid && crate::detection::model(&product).is_none()
+                    && !product.to_ascii_lowercase().contains("zmk")
+                    && !manufacturer.to_ascii_lowercase().contains("zmk")
+                {
+                    continue;
+                }
                 out.push(ZmkDeviceEntry::UsbSerial {
                     name: product,
                     path,
@@ -663,7 +725,10 @@ mod linux_impl {
     ) {
         match cmd {
             StudioCommand::ScanDevices => {
-                let devs = scan_devices();
+                let mut devs = scan_devices();
+                if let Ok(input) = std::fs::read_to_string("/proc/bus/input/devices") {
+                    add_typing_devices(&mut devs, &input);
+                }
                 let _ = evt_tx.send(StudioEvent::DevicesFound(devs));
             }
             StudioCommand::Disconnect => {
@@ -677,6 +742,7 @@ mod linux_impl {
                     dev.display_label()
                 )));
                 let tr_res: Result<Box<dyn RpcTransport>, String> = match dev {
+                    ZmkDeviceEntry::TypingOnly { .. } => Err("No ZMK Studio interface detected.".into()),
                     ZmkDeviceEntry::Ble {
                         ref name,
                         ref address,

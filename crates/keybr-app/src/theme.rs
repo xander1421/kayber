@@ -470,7 +470,7 @@ impl CyberPalette {
             blend(self.panel_bg_elevated, self.text_primary, 0.02)
         };
         egui::Frame::new()
-            .fill(hero_fill)
+            .fill(hero_fill.to_opaque())
             .stroke(Stroke::new(1.0, self.border_subtle()))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::symmetric(20, 16))
@@ -519,17 +519,137 @@ pub fn card_frame<R>(
 /// Scrollable centered shell (`ScrollArea` stays on viewport outer edge while content centers on `SHELL_MAX_W`).
 pub fn centered_scroll_page<R>(
     ui: &mut egui::Ui,
+    page: crate::app::Page,
     max_width: f32,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) {
     egui::ScrollArea::vertical()
+        .id_salt(page)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             centered_column(ui, max_width, |ui| {
                 add_contents(ui);
                 ui.add_space(16.0);
             });
+            keyboard_scroll(ui);
         });
+}
+
+/// Call inside the scroll area, after its controls have registered for focus.
+pub fn keyboard_scroll(ui: &egui::Ui) {
+    use egui::{Key, Modifiers, Vec2, style::ScrollAnimation};
+    let ctx = ui.ctx();
+    if egui::Popup::is_any_open(ctx) || !ui.memory(|m| m.allows_interaction(ui.layer_id())) {
+        return;
+    }
+    let focused = ui
+        .memory(|m| m.focused())
+        .and_then(|id| ctx.read_response(id));
+    if let Some(r) = &focused {
+        if r.layer_id == ui.layer_id() && r.gained_focus() {
+            r.scroll_to_me_animation(None, ScrollAnimation::none());
+        }
+        if ctx.text_edit_focused() {
+            return;
+        }
+    }
+    let height = ui.clip_rect().height();
+    let content = ui.min_rect().height();
+    if content <= height {
+        return;
+    }
+    let line = ui.text_style_height(&egui::TextStyle::Body) * 3.0;
+    let page = (height - line).max(line);
+    let delta = ui.input_mut(|i| {
+        for (key, delta) in [
+            (Key::Home, content),
+            (Key::End, -content),
+            (Key::PageUp, page),
+            (Key::PageDown, -page),
+            (Key::ArrowUp, line),
+            (Key::ArrowDown, -line),
+        ] {
+            // Focused controls use arrows for spatial navigation or editing.
+            if focused.is_some() && matches!(key, Key::ArrowUp | Key::ArrowDown) {
+                continue;
+            }
+            if i.consume_key(Modifiers::NONE, key) {
+                return delta;
+            }
+        }
+        0.0
+    });
+    if delta != 0.0 {
+        // Explicit page navigation should not leave Enter on a hidden control.
+        if let Some(r) = focused.filter(|r| r.layer_id == ui.layer_id()) {
+            r.surrender_focus();
+        }
+        ui.scroll_with_delta_animation(Vec2::new(0.0, delta), ScrollAnimation::none());
+    }
+}
+
+pub fn paint_keyboard_focus(ctx: &egui::Context, palette: CyberPalette) {
+    let Some(r) = ctx
+        .memory(|m| m.focused())
+        .and_then(|id| ctx.read_response(id))
+    else {
+        return;
+    };
+    if !r.has_focus() || !r.interact_rect.is_positive() {
+        return;
+    }
+    // The lesson target and active tab already use the accent. Keep focus distinct.
+    let painter = ctx.layer_painter(r.layer_id);
+    painter.rect_stroke(
+        r.interact_rect.expand(3.0),
+        6.0,
+        Stroke::new(4.0, palette.panel_bg),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        r.interact_rect.expand(2.0),
+        5.0,
+        Stroke::new(2.0, palette.text_primary),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Use one hit target and focus outline for the full row, including empty space.
+pub fn selection_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    selected: bool,
+    palette: CyberPalette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), selected, label));
+    if selected || response.hovered() {
+        let tint = if selected { palette.accent_primary } else { palette.text_primary };
+        ui.painter().rect_filled(rect, 6.0, with_alpha(tint, if selected { 30 } else { 14 }));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn swatch_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    colors: &[Color32],
+    selected: bool,
+    palette: CyberPalette,
+) -> egui::Response {
+    let response = selection_row(ui, width, label, selected, palette);
+    let p = ui.painter();
+    let rect = response.rect;
+    let mut pos = rect.left_center() + egui::vec2(12.0, 0.0);
+    for &color in colors {
+        p.circle_filled(pos, 4.0, color);
+        pos.x += 10.0;
+    }
+    pos.x += 4.0;
+    p.text(pos, egui::Align2::LEFT_CENTER, label, ui_font(12.0), palette.text_primary);
+    response
 }
 
 /// Unified quiet ghost/pill button for top nav, Practice HUD, and 3D stage controls
@@ -641,7 +761,7 @@ pub fn paint_identicon(ui: &mut egui::Ui, seed: &str, size: f32, palette: CyberP
 
     // 64-bit FNV-1a hash of trimmed player handle
     let mut h: u64 = 0xcbf29ce484222325;
-    let src = if seed.trim().is_empty() { "KEYBR" } else { seed.trim() };
+    let src = if seed.trim().is_empty() { "Kayber" } else { seed.trim() };
     for &b in src.as_bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
@@ -734,6 +854,76 @@ pub fn responsive_bar_with<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_scroll_moves_by_line_page_and_boundary_and_preserves_editing() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        let ctx = egui::Context::default();
+        let mut text = String::from("editable");
+        let mut frame = |key: Option<Key>, edit: bool| {
+            let events = key
+                .into_iter()
+                .flat_map(|key| {
+                    [true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let mut offset = 0.0;
+            for events in [events, Vec::new(), Vec::new()] {
+                ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(400.0, 220.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let out = egui::ScrollArea::vertical().show(ui, |ui| {
+                            let field = ui.text_edit_singleline(&mut text);
+                            if edit {
+                                field.request_focus();
+                            }
+                            ui.add_space(1000.0);
+                            let _ = ui.button("Last control");
+                            keyboard_scroll(ui);
+                        });
+                        offset = out.state.clamped_offset().y;
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            offset
+        };
+        frame(None, false);
+        let line = frame(Some(Key::ArrowDown), false);
+        assert!(line > 0.0 && line < 100.0, "line {line}");
+        assert_eq!(frame(Some(Key::ArrowUp), false), 0.0);
+        let page = frame(Some(Key::PageDown), false);
+        assert!(page > line && page < 220.0, "page {page}");
+        assert_eq!(frame(Some(Key::PageUp), false), 0.0);
+        let end = frame(Some(Key::End), false);
+        assert!(end > 750.0);
+        assert_eq!(frame(Some(Key::Home), false), 0.0);
+        frame(None, true);
+        assert_eq!(frame(Some(Key::End), true), 0.0);
+        assert_eq!(frame(Some(Key::PageDown), true), 0.0);
+        frame(Some(Key::Tab), false);
+        assert!(
+            frame(None, false) > 750.0,
+            "Tab must reveal the last control"
+        );
+        assert!(
+            ctx.egui_wants_keyboard_input(),
+            "offscreen focus must survive scrolling"
+        );
+    }
 
     #[test]
     fn responsive_bar_stacks_without_overlap_when_narrow_and_stays_single_row_when_wide() {

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glow::HasContext;
-use keybr_engine::keyboard::{Finger, KeyboardLayout};
+use keybr_engine::keyboard::{Finger, KeyboardLayout, PhysicalKey, RowZone};
 use keybr_engine::settings::DeckModelId;
 use web_time::Instant;
 
@@ -90,6 +90,8 @@ impl KeyTransform3D {
 /// Resolved 3D key transforms for the currently active physical hardware deck.
 #[derive(Debug, Clone)]
 pub struct DeckGeometry {
+    /// Extra physical keys are local to this deck and never change the typing alphabet.
+    pub extended_layout: Option<KeyboardLayout>,
     pub model: DeckModelId,
     /// Sparse table indexed by `KeyboardLayout::keys` index (`None` if key omitted on compact split deck).
     pub keys: Vec<Option<KeyTransform3D>>,
@@ -99,6 +101,11 @@ pub struct DeckGeometry {
 
 impl DeckGeometry {
     pub fn build(model: DeckModelId, layout: &KeyboardLayout) -> Self {
+        let tkl = model == DeckModelId::HyperXOriginsCore;
+        let laptop = model == DeckModelId::MacBookPro;
+        let extended_layout = (tkl || laptop || model == DeckModelId::KeychronK2)
+            .then(|| extended_ansi_layout(layout, model));
+        let layout = extended_layout.as_ref().unwrap_or(layout);
         let mut keys = vec![None; layout.keys.len()];
         let find_code = |code: &str| layout.keys.iter().position(|k| k.code == code);
         let mut matrix_slots: Vec<usize> = Vec::new();
@@ -111,6 +118,37 @@ impl DeckGeometry {
         };
 
         match model {
+            DeckModelId::KeychronK2 | DeckModelId::HyperXOriginsCore | DeckModelId::MacBookPro => {
+                let half_width = if tkl { 9.125 } else if laptop { 7.5 } else { 8.0 };
+                for key in &layout.keys {
+                    let (x, y) = key.center();
+                    let row = key.y as usize;
+                    let role = match key.code {
+                        "Escape" => KeyRole::Accent,
+                        "F5" | "F6" | "F7" | "F8" | "Space" => KeyRole::Alpha,
+                        _ if key.is_modifier => KeyRole::Modifier,
+                        _ => KeyRole::Alpha,
+                    };
+                    keys[key.index] = Some(KeyTransform3D {
+                        key_index: key.index,
+                        center: [x - half_width, 0.0, y - 3.0],
+                        rot_xyz: if laptop { [0.0; 3] } else {
+                            [[0.04, 0.04, 0.01, -0.02, -0.055, -0.07][row], 0.0, 0.0]
+                        },
+                        width: key.width - 0.09,
+                        depth: key.height - 0.09,
+                        cap_height: if laptop { 0.17 } else { [0.51, 0.49, 0.44, 0.40, 0.42, 0.43][row] },
+                        low_profile: laptop,
+                        role,
+                        finger_override: None,
+                    });
+                    matrix_slots.push(key.index);
+                }
+                matrix_slots.sort_by(|&a, &b| {
+                    let (a, b) = (&layout.keys[a], &layout.keys[b]);
+                    a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
+                });
+            }
             DeckModelId::Slab60 => {
                 for k in &layout.keys {
                     let (cx, cy) = k.center();
@@ -714,6 +752,7 @@ impl DeckGeometry {
         }
 
         Self {
+            extended_layout,
             model,
             keys,
             matrix_slots,
@@ -733,6 +772,127 @@ impl DeckGeometry {
     }
 }
 
+// Keep the standard key indices stable for typing, statistics and replay.
+fn extended_ansi_layout(base: &KeyboardLayout, model: DeckModelId) -> KeyboardLayout {
+    let tkl = model == DeckModelId::HyperXOriginsCore;
+    let laptop = model == DeckModelId::MacBookPro;
+    let mut layout = base.clone();
+    for k in &mut layout.keys {
+        k.y += 1.0;
+        if laptop || tkl { continue; }
+        match k.code {
+            "ShiftRight" => k.width = 1.75,
+            "AltRight" => k.width = 1.0,
+            "MetaRight" => { k.x = 11.0; k.width = 1.0; }
+            "ControlRight" => { k.x = 12.0; k.width = 1.0; }
+            "ContextMenu" => {
+                k.code = "ArrowLeft";
+                k.label = "←".into();
+                k.x = 13.0;
+                k.width = 1.0;
+            }
+            _ => {}
+        }
+    }
+    let mut add = |code, label: &str, x: usize, y: usize| {
+        layout.keys.push(PhysicalKey {
+            index: layout.keys.len(), code, label: label.into(), normal: None, shifted: None,
+            x: x as f32, y: y as f32, width: 1.0, height: 1.0, row: RowZone::Number,
+            finger: if x < 8 { Finger::LeftPinky } else { Finger::RightPinky },
+            is_home_bump: false, is_modifier: true,
+        });
+    };
+    add("Escape", "Esc", 0, 0);
+    for (i, code) in ["F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12"].into_iter().enumerate() {
+        add(code, code, if tkl { i + 2 } else { i + 1 }, 0);
+    }
+    if laptop {
+        add("TouchID", "ID", 14, 0);
+        add("ArrowUp", "↑", 13, 5);
+        add("ArrowDown", "↓", 13, 5);
+        add("ArrowRight", "→", 14, 5);
+        for k in &mut layout.keys {
+            if k.y == 0.0 {
+                if k.code == "Escape" {
+                    k.width = 1.5;
+                } else if k.code == "TouchID" {
+                    k.x = 13.5;
+                    k.width = 1.5;
+                } else {
+                    k.x += 0.5;
+                }
+            }
+            k.label = match k.code {
+                "Escape" => "esc",
+                "Backspace" => "delete",
+                "Enter" => "return",
+                "Tab" => "tab",
+                "CapsLock" => "caps",
+                "ShiftLeft" | "ShiftRight" => "shift",
+                _ => &k.label,
+            }.into();
+            if k.y != 5.0 { continue; }
+            let (code, label, x, width) = match k.code {
+                "ControlLeft" => ("ControlLeft", "ctrl", 1.0, 1.0),
+                "AltLeft" => ("AltLeft", "opt", 2.0, 1.0),
+                "MetaLeft" => ("MetaLeft", "cmd", 3.0, 1.25),
+                "Space" => ("Space", "", 4.25, 5.5),
+                "MetaRight" => ("MetaRight", "cmd", 9.75, 1.25),
+                "AltRight" => ("AltRight", "opt", 11.0, 1.0),
+                "ContextMenu" => ("ArrowLeft", "←", 12.0, 1.0),
+                "ControlRight" => ("Fn", "fn", 0.0, 1.0),
+                _ => (k.code, k.label.as_str(), k.x, k.width),
+            };
+            k.label = label.into();
+            k.code = code;
+            k.x = x;
+            k.width = width;
+            if k.code.starts_with("Arrow") {
+                k.height = 0.5;
+                if k.code != "ArrowUp" { k.y += 0.5; }
+            }
+        }
+    } else if tkl {
+        for (row, keys) in [
+            [("PrintScreen", "Prt"), ("ScrollLock", "Scr"), ("Pause", "Pau")],
+            [("Insert", "Ins"), ("Home", "Home"), ("PageUp", "Pg↑")],
+            [("Delete", "Del"), ("End", "End"), ("PageDown", "Pg↓")],
+        ].into_iter().enumerate() {
+            for (col, (code, label)) in keys.into_iter().enumerate() {
+                add(code, label, 15 + col, row);
+            }
+        }
+        add("ArrowUp", "↑", 16, 4);
+        add("ArrowLeft", "←", 15, 5);
+        add("ArrowDown", "↓", 16, 5);
+        add("ArrowRight", "→", 17, 5);
+        for k in &mut layout.keys {
+            if k.x >= 15.0 {
+                k.x += 0.25;
+            } else if k.y == 0.0 && k.x > 0.0 {
+                k.x += ((k.x - 2.0) / 4.0).floor() * 0.5;
+            }
+            if k.y == 0.0 {
+                k.y -= 0.5;
+            }
+        }
+    } else {
+        add("PrintScreen", "Prt", 13, 0);
+        add("Delete", "Del", 14, 0);
+        add("Backlight", "LED", 15, 0);
+        add("PageUp", "Pg↑", 15, 1);
+        add("PageDown", "Pg↓", 15, 2);
+        add("Home", "Home", 15, 3);
+        add("End", "End", 15, 4);
+        add("ArrowUp", "↑", 14, 4);
+        add("ArrowDown", "↓", 14, 5);
+        add("ArrowRight", "→", 15, 5);
+    }
+    layout
+}
+
+pub const MAX_KEYS: usize = 87;
+
 /// Per-frame GPU uniform bundle driving all articulated keycaps + dynamic 3D lights.
 #[derive(Debug, Clone)]
 pub struct DeckMeshUniforms {
@@ -749,9 +909,10 @@ pub struct DeckMeshUniforms {
     pub dyn_light_pos: [f32; 4],
     pub dyn_light_col: [f32; 3],
     pub shockwave: [f32; 4],
-    pub key_depth: [f32; 64],
-    pub key_glow: [f32; 64],
-    pub key_tint: [[f32; 4]; 64],
+    pub key_depth: [f32; MAX_KEYS],
+    pub key_glow: [f32; MAX_KEYS],
+    /// Keycap RGB and bevel highlight strength.
+    pub key_tint: [[f32; 4]; MAX_KEYS],
 }
 
 impl Default for DeckMeshUniforms {
@@ -770,9 +931,9 @@ impl Default for DeckMeshUniforms {
             dyn_light_pos: [0.0, 1.5, 0.0, 0.0],
             dyn_light_col: [1.0, 0.42, 0.10],
             shockwave: [0.0, 0.0, 0.0, 0.0],
-            key_depth: [0.0; 64],
-            key_glow: [0.0; 64],
-            key_tint: [[0.14, 0.18, 0.25, 1.0]; 64],
+            key_depth: [0.0; MAX_KEYS],
+            key_glow: [0.0; MAX_KEYS],
+            key_tint: [[0.14, 0.18, 0.25, 0.10]; MAX_KEYS],
         }
     }
 }
@@ -807,7 +968,7 @@ layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_meta;
 
 uniform mat4 u_mvp;
-uniform float u_key_depth[64];
+uniform float u_key_depth[87];
 
 out vec3 v_world_pos;
 out vec3 v_normal;
@@ -816,7 +977,7 @@ out vec3 v_meta;
 void main() {
     vec3 p = a_pos;
     int kid = int(floor(a_meta.x + 0.5));
-    if (kid >= 0 && kid < 64 && a_meta.y < 2.5) {
+    if (kid >= 0 && kid < 87 && a_meta.y < 2.5) {
         p.y -= clamp(u_key_depth[kid], -0.05, 1.15) * 0.22;
     }
     v_world_pos = p;
@@ -845,8 +1006,8 @@ uniform vec3 u_accent_ter;
 uniform vec4 u_dyn_light_pos;
 uniform vec3 u_dyn_light_col;
 uniform vec4 u_shockwave;
-uniform float u_key_glow[64];
-uniform vec4 u_key_tint[64];
+uniform float u_key_glow[87];
+uniform vec4 u_key_tint[87];
 
 float ggx_spec(vec3 N, vec3 V, vec3 L, float rough) {
     vec3 H = normalize(L + V);
@@ -918,7 +1079,7 @@ void main() {
         rough = 0.08;
         float scan = smoothstep(0.42, 0.5, abs(fract(v_world_pos.z * 7.0) - 0.5));
         emissive += u_accent_sec * (0.14 + 0.14 * scan) * fx;
-    } else if (kid >= 0 && kid < 64) {
+    } else if (kid >= 0 && kid < 87) {
         vec3 ktint = u_key_tint[kid].rgb;
         float kglow = u_key_glow[kid];
         ao = mix(0.48, 1.0, smoothstep(0.05, 0.30, v_world_pos.y));
@@ -933,7 +1094,7 @@ void main() {
             rough = 0.38;
             emissive += ktint * (kglow * 0.24 * fx);
         } else if (part > 0.5) {
-            albedo = mix(ktint, vec3(0.85, 0.90, 0.98), 0.10);
+            albedo = mix(ktint, vec3(0.85, 0.90, 0.98), u_key_tint[kid].w);
             metallic = 0.68;
             rough = 0.15;
             emissive += mix(ktint, u_accent_pri, 0.25) * (0.04 + kglow * 0.45) * fx;
@@ -1141,9 +1302,7 @@ impl CyberMesh3DRenderer {
                 gl.uniform_1_f32_slice(Some(loc), &u.key_glow);
             }
             if let Some(loc) = &self.u_key_tint {
-                let flat: &[f32] =
-                    core::slice::from_raw_parts(u.key_tint.as_ptr() as *const f32, 64 * 4);
-                gl.uniform_4_f32_slice(Some(loc), flat);
+                gl.uniform_4_f32_slice(Some(loc), u.key_tint.as_flattened());
             }
 
             gl.bind_vertex_array(Some(self.vao));
@@ -1205,7 +1364,19 @@ pub fn paint_cyber_mesh_3d(
     had_key_event: bool,
 ) {
     let renderer_ref = Arc::clone(renderer);
-    let callback = egui_glow::CallbackFn::new(move |_info, painter| {
+    let callback = egui_glow::CallbackFn::new(move |info, painter| {
+        // egui clamps the GL viewport to the screen. Keep the full projection for
+        // partially scrolled decks so the mesh stays aligned with its 2D legends.
+        let px = |v: f32| (v * info.pixels_per_point).round() as i32;
+        let r = info.viewport;
+        unsafe {
+            painter.gl().viewport(
+                px(r.left()),
+                info.screen_size_px[1] as i32 - px(r.bottom()),
+                px(r.right()) - px(r.left()),
+                px(r.bottom()) - px(r.top()),
+            );
+        }
         if let Ok(mut guard) = renderer_ref.lock() {
             if let Some(ref mut mesh) = *guard {
                 let gl_t0 = Instant::now();
@@ -1235,6 +1406,35 @@ fn build_deck_mesh(geom: &DeckGeometry) -> Vec<MeshVertex> {
 
     // 1. Custom Physical Enclosure per Deck Model
     match geom.model {
+        DeckModelId::MacBookPro => {
+            push_chamfered_prism(&mut verts, -8.54, 8.54, -0.27, -0.025, -3.35, 3.35, 0.18, 0.04,
+                [-1.0, 0.0, 0.62], [-1.0, 1.0, 0.45]);
+            push_box(&mut verts, -7.56, 7.56, -0.035, 0.0, -3.06, 3.06, [-2.0, 0.0, 0.7]);
+            for x in [-8.04, 8.04] {
+                for i in 0..45 {
+                    let z = -2.64 + i as f32 * 0.12;
+                    push_box(&mut verts, x-0.25, x+0.25, -0.03, -0.02, z, z+0.035, [-2.0, 0.0, 0.4]);
+                }
+            }
+        }
+        DeckModelId::HyperXOriginsCore => {
+            push_chamfered_prism(&mut verts, -9.34, 9.34, -0.56, -0.04, -3.72, 3.22, 0.16, 0.08,
+                [-1.0, 0.0, 0.36], [-1.0, 1.0, 0.2]);
+            push_box(&mut verts, -9.2, 9.2, -0.06, 0.01, -3.58, 3.08, [-2.0, 0.0, 0.8]);
+        }
+        DeckModelId::KeychronK2 => {
+            // Compact aluminum frame, recessed switch plate and left-side USB-C port.
+            push_chamfered_prism(&mut verts, -8.23, 8.23, -0.64, -0.04, -3.23, 3.23, 0.13, 0.08,
+                [-1.0, 0.0, 0.42], [-1.0, 1.0, 0.21]);
+            push_box(&mut verts, -8.02, 8.02, -0.05, 0.01, -3.02, 3.02, [-2.0, 0.0, 0.8]);
+            for x in [-8.12, 8.12] {
+                push_box(&mut verts, x-0.10, x+0.10, -0.43, 0.18, -3.13, 3.13, [-1.0, 1.0, 0.24]);
+            }
+            for z in [-3.12, 3.12] {
+                push_box(&mut verts, -8.03, 8.03, -0.15, 0.16, z-0.10, z+0.10, [-1.0, 0.0, 0.32]);
+            }
+            push_box(&mut verts, -8.25, -8.22, -0.31, -0.12, -2.67, -2.21, [-2.0, 0.0, 0.8]);
+        }
         DeckModelId::Slab60 => build_slab60_chassis(&mut verts),
         DeckModelId::TotemSplit38 => build_totem_split_chassis(&mut verts),
         DeckModelId::Corne42 => build_corne42_chassis(&mut verts),
@@ -1915,7 +2115,7 @@ mod tests {
     use keybr_engine::keyboard::LayoutId;
 
     #[test]
-    fn all_eight_decks_build_valid_finite_3d_meshes() {
+    fn all_decks_build_valid_finite_3d_meshes() {
         let layout = KeyboardLayout::build(LayoutId::QwertyUs);
         for deck in DeckModelId::ALL {
             let geom = DeckGeometry::build(deck, &layout);
@@ -1936,9 +2136,28 @@ mod tests {
     }
 
     #[test]
-    fn split_decks_map_exact_unique_matrix_slots() {
+    fn k2_fills_six_rows_without_overlaps() {
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        let geom = DeckGeometry::build(DeckModelId::KeychronK2, &layout);
+        let extended = geom.extended_layout.unwrap();
+        let mut ends = [0.0; 6];
+        for idx in geom.matrix_slots {
+            assert!(idx < MAX_KEYS);
+            let key = &extended.keys[idx];
+            let x = &mut ends[key.y as usize];
+            assert_eq!(key.x, *x, "{}", key.code);
+            *x += key.width;
+        }
+        assert_eq!(ends, [16.0; 6]);
+    }
+
+    #[test]
+    fn decks_map_exact_unique_matrix_slots() {
         let layout = KeyboardLayout::build(LayoutId::QwertyUs);
         for (deck, expected) in [
+            (DeckModelId::KeychronK2, 84usize),
+            (DeckModelId::HyperXOriginsCore, 87usize),
+            (DeckModelId::MacBookPro, 78usize),
             (DeckModelId::TotemSplit38, 38usize),
             (DeckModelId::Corne42, 42usize),
             (DeckModelId::Sweep34, 34usize),

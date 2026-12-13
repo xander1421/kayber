@@ -181,14 +181,19 @@ impl TextInput {
 
     /// Rhythmic cadence steadiness in `[0.0, 1.0]` over the last 12 clean inter-keystroke intervals.
     pub fn cadence_steadiness(&self) -> f32 {
-        let times: Vec<f64> = self
+        let mut buffer = [0.0; 12];
+        let mut count = 0;
+        for step in self
             .steps
             .iter()
             .rev()
             .filter(|s| !s.typo && s.time_to_type_ms > 25.0 && s.time_to_type_ms < 1500.0)
-            .take(12)
-            .map(|s| s.time_to_type_ms)
-            .collect();
+            .take(buffer.len())
+        {
+            buffer[count] = step.time_to_type_ms;
+            count += 1;
+        }
+        let times = &buffer[..count];
         if times.len() < 4 {
             return 0.0;
         }
@@ -426,21 +431,7 @@ impl TextInput {
             time_to_type_ms: 0.0,
             typo: true,
         });
-        let rest: Vec<GarbageEntry> = self.garbage.drain(1..).collect();
-        self.garbage.clear();
-        for (idx, g) in rest.into_iter().enumerate() {
-            if !self.completed() {
-                let expected = self.target[self.pos()];
-                self.steps.push(Step {
-                    timestamp_ms: g.timestamp_ms,
-                    code_point: expected as u32,
-                    // Drop post-error hesitation on the first recovered char so it doesn't poison EMA.
-                    time_to_type_ms: if idx == 0 { 0.0 } else { g.time_to_type_ms },
-                    typo: false,
-                });
-            }
-        }
-        self.typo_active = false;
+        self.replay_recovery(1);
         true
     }
 
@@ -464,20 +455,22 @@ impl TextInput {
             time_to_type_ms: 0.0,
             typo: true,
         });
-        let all: Vec<GarbageEntry> = self.garbage.drain(..).collect();
-        for (idx, g) in all.into_iter().enumerate() {
-            if !self.completed() {
-                let expected = self.target[self.pos()];
-                self.steps.push(Step {
-                    timestamp_ms: g.timestamp_ms,
-                    code_point: expected as u32,
-                    time_to_type_ms: if idx == 0 { 0.0 } else { g.time_to_type_ms },
-                    typo: false,
-                });
-            }
+        self.replay_recovery(0);
+        true
+    }
+
+    fn replay_recovery(&mut self, skip: usize) {
+        let remaining = &self.target[self.steps.len()..];
+        for (i, (&expected, g)) in remaining.iter().zip(self.garbage.drain(..).skip(skip)).enumerate() {
+            self.steps.push(Step {
+                timestamp_ms: g.timestamp_ms,
+                code_point: expected as u32,
+                // Ignore the first hesitation after an error when computing key speed.
+                time_to_type_ms: if i == 0 { 0.0 } else { g.time_to_type_ms },
+                typo: false,
+            });
         }
         self.typo_active = false;
-        true
     }
 
     /// Build non-shifting display stream (completed hits/misses + cursor + remaining).
@@ -549,6 +542,19 @@ mod tests {
         assert_eq!(ti3.append_char(300.0, 'h'), Feedback::Recovered);
         assert_eq!(ti3.expected_char(), Some(' '));
         assert_eq!(ti3.missed_words(), vec!["the".to_string()]);
+    }
+
+    #[test]
+    fn cadence_uses_last_twelve_clean_intervals() {
+        let mut input = TextInput::new("aaaaaaaaaaaaaaaa", InputConfig::default());
+        for i in 0..4 {
+            input.append_char(i as f64 * 350.0, 'a');
+        }
+        assert_eq!(input.cadence_steadiness(), 0.0);
+        for i in 1..=12 {
+            input.append_char(1050.0 + i as f64 * 100.0, 'a');
+        }
+        assert_eq!(input.cadence_steadiness(), 1.0);
     }
 
     #[test]

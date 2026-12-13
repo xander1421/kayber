@@ -1,52 +1,116 @@
-# KEYBR // 2077 (`keybr-rs`)
+# Kayber (`keybr-rs`)
 
-Cleanroom Rust adaptive touch-typing trainer porting the full **keybr.com** engine to a **zero-browser, pure-Rust native binary** (OpenGL 3.3 / embedded OpenGL ES 3.0) and **WebAssembly** (`WebGL2`), powered by a real-time 3D GPU beveled polyhedral cyberdeck mesh engine.
+Kayber is an independent Rust typing trainer for native desktop and WebAssembly. It uses adaptive lessons and renders 3D keyboards with OpenGL or WebGL2.
 
-## Zero-Overhead Native & Embedded Design
+[Race online](https://www.alexpruteanu.cloud/kayber/#race) or choose **Race** in the navigation. Create a private room, copy the invitation and start when everyone has joined. See [room setup and load testing](rooms/README.md).
 
-- **Zero Chrome / Electron / WebKit / GTK** on desktop: links strictly to `libc`, `libm`, and `libgcc_s` (`~7.0 MB` stripped release binary, `~1.76 MB` gzipped WASM).
-- **Real 3D GPU Polyhedral Mesh Pipeline** (`crates/keybr-app/src/cyber_mesh_3d.rs`): procedurally builds watertight 3D sculpted mechanical keycaps (concave spherical dish, 4-way chamfer bevels, tapered skirts, glowing polycarbonate diffuser collars) and a chamfered brushed-titanium cyberdeck enclosure, rendered in **one GPU draw call** with a real 24-bit Z-buffer, Blinn-Phong specular + Fresnel neon rim lighting, and real-time dynamic 3D point lights.
-- **Desktop + Embedded ARM/GLES 3.0 + WebGL2**: automatically selects GLSL `330 core` on desktop OpenGL and GLSL `300 es` on embedded OpenGL ES 3.0 (Raspberry Pi, Linux handhelds/SBCs) and WebGL2 browsers.
-- **Lowest Latency Input**: captures raw `Event::Text` / `Event::Key` events at the top of each frame with monotonic microsecond timestamps before UI layout, zero event allocations on idle frames, and zero MSAA resolve lag.
+Analytics shows all-time and daily performance, a keyboard map of attempts and misses, and a separate 3D confidence view. Personal scores and progress are local to each browser or installation. There is no global leaderboard or account sync.
 
-## Engine & Features (`crates/keybr-engine`)
+## Quick start
 
-- Order-3 Phonetic Markov chain word generator trained from a cleanroom English lexicon with weak-key prefix indexing and compact `.kpm` binary codec.
-- Per-key EMA latency smoothing (`alpha = 0.1`), target speed confidence (`target_ms / filtered_ms`), progressive letter unlocking (starts at 6 keys), and weakest-key focus targeting.
-- Polynomial least-squares learning-rate regression (degrees 1–3, latest contiguous session, `R² >= 0.5`) forecasting remaining lessons to target WPM.
-- Strict stop-on-error, forgiving 3-char lookahead recovery (replaced & skipped characters), space-skips-words, and confusion matrix tracking.
-- All 6 lesson modes: **Guided**, **Word List**, **Books** (public-domain excerpts), **Custom Text**, **Code** (Rust/TypeScript/Python/C/SQL/JSON), and **Numbers** (Benford's law).
-- 8 physical layouts (**QWERTY US/UK, Dvorak, Colemak, Colemak-DH, Workman, AZERTY FR, QWERTZ DE**) with unigram/bigram ergonomic comparison (home/top/bottom row, hand alternation, finger switches, SFB, travel distance).
-- All 8 pages: **Practice**, **Profile**, **Typing Test**, **Layouts**, **Cyber-Race** (local AI bots + Ghost Replay), **High Scores**, **Help**, and **Account & Ads** (JSON + `.kbr` binary export/import, 6 themes, 3D FX controls, and configurable keybr.com-matching `970×90` + `160×600` web ad slots).
+Install a current stable Rust toolchain with rustup. On Linux the desktop build needs a C toolchain, pkg-config and the ALSA and D-Bus development libraries. The web build uses Make and Python 3 for local serving.
 
-## Install on Arch Linux (AUR / `makepkg`)
-
-```bash
-git clone https://github.com/xander1421/keybr-rs.git
-cd keybr-rs/packaging/arch
-makepkg -si
+```sh
+git clone https://github.com/xander1421/kayber.git
+cd kayber
+cargo test --locked --workspace
+cargo run --locked --release -p keybr-app
 ```
 
-Installs `/usr/bin/keybr-rs`, desktop launcher (`/usr/share/applications/keybr-rs.desktop`), and SVG icon (`/usr/share/icons/hicolor/scalable/apps/keybr-rs.svg`).
+For a browser build, run `make setup` once and then `make serve`. Open [localhost](http://127.0.0.1:8080). Practice runs locally. Online races need a room server. See the [room protocols and limits](rooms/README.md) before hosting your own instance. The Rust crates and desktop executable retain their original internal names.
 
-## Run Native Desktop from Source
+## How it works
+
+The desktop and browser clients share a Rust engine. The 3D view draws the keyboard with OpenGL or WebGL2. Lesson selection uses recent timing and accuracy for each letter. Desktop keyboard detection depends on the operating system. Browser users can choose their layout manually.
+
+## Keyboard navigation
+
+Tab and Shift+Tab move the focus outline. Use arrows to move between controls, then Enter or Space to activate one. Esc closes an open panel or returns to typing. Ctrl+R restarts the lesson, race or test while typing. On macOS use Command+R.
+
+Page Up and Page Down scroll by a screen with a few lines of overlap. Home and End jump to the top and bottom. With no control focused, Up and Down scroll smaller steps. Text fields keep their editing shortcuts. The desktop app uses AccessKit for screen readers.
+
+## Automatic keyboard detection
+
+Open **Practice** and select the keyboard name to see **Auto-detect keyboard**. The app checks connected keyboard names at startup and every three seconds. It matches the eleven available 3D decks, including MacBook Pro, Keychron K2 and HyperX Alloy Origins Core, by product name. Selecting a deck manually turns detection off. Turn it back on to resume matching. Your saved deck remains the fallback when detection cannot choose one.
+
+- Linux reads kernel input device metadata for USB and Bluetooth keyboards. With multiple recognized models and readable input devices, the Linux app checks which keyboard has a key down when you type in a focused lesson, test or race. If both boards have keys down or a tap has already ended, the current deck stays visible. Windows and macOS use HID product names.
+- On supported MacBooks the native app starts with the MacBook Pro deck. With one recognized external keyboard it follows the built-in keyboard and standard external ANSI, ISO or JIS types. Choose **Built-in** in Practice to keep the laptop deck visible. Unknown event types leave the current deck unchanged. It checks the keyboard type on local AppKit events. It needs no global Input Monitoring permission. Two keyboards reporting the same type cannot be distinguished. Select a deck manually when multiple external models match.
+- On the web, use **Choose HID device** to share a compatible device in browsers supporting [WebHID](https://developer.chrome.com/docs/capabilities/hid). Automatic checks see only previously shared devices. Browsers may hide standard keyboard interfaces. Manual selection works without WebHID.
+- Detection changes the visualization only. It does not change the typing layout, pair devices, capture input reports or modify firmware. Linux Studio refreshes its list every five seconds while open and disconnected. Keyboards without a detected Studio interface appear as **Typing only**, even if their exact 3D model is unavailable. Choose **Connect** on a Studio device to start an editing session.
+
+## Guided practice and the word corpus
+
+**Mastery WPM** sets a fixed per-letter goal. **Auto pace** tracks 110% of median key speed for practice. With **Recover slow keys** enabled, each active letter must meet the mastery goal at its current smoothed speed. Turning recovery off uses each letter’s best speed. Both settings check accuracy over the last five samples for that letter.
+
+| Path | Speed | Recent accuracy | Minimum evidence |
+| --- | --- | --- | --- |
+| Standard | Mastery WPM | 92% | 20 hits across at least 3 bursts |
+| Fast start | 112% of Mastery WPM | 94% | 15 hits in at least 1 burst |
+
+The default English sequence starts with **T E H A O N**. These letters allow 45 dictionary words. Adding **R** brings the pool to 98. Guided practice with **Real words** filters the full dictionary to active letters and any explicit drill letters. It favors words containing the focus letter and slow letter pairs, mixes in older letters, and retries missed words. With a review letter available, a normal burst targets 60% focus, 25% review and 15% unrestricted practice within the active alphabet. A new focus starts at 42%. If no real words match the focus, practice can use other unlocked words.
+
+### Offline generation
+
+Turn off **Real words** in Guided practice or select **Phonetic** in Typing Test to generate new letter sequences. The Rust model learns how often each character follows the previous two, including word boundaries. It trains locally on the embedded vocabulary. Generated words can be invented and can repeat. No model download or server is needed.
+
+For Guided practice the engine prepares weighted prefixes once per lesson and reuses token buffers. Dictionary mode scores each allowed word once and samples from cumulative weights. Run `make bench-model` to measure training and 2,000 seeded lessons per mode at six keys and the full English alphabet. Throughput counts output characters including spaces.
+
+### Neural sentence generation
+
+Select **Practice → Config → Lessons → Sentences (EN)** or **Test → Sentences (EN)**. Practice uses the full English alphabet and finishes the last sentence at or above the target character count. Adjust **Capitals** and **Punctuation** under **Typing and focus**. Test mode keeps the selected word count exact. Its punctuation switch also capitalizes sentence starts. Numbers appear as quantities.
+
+[The Rust trainer](crates/keybr-engine/build.rs) reads [sentences.txt](crates/keybr-engine/sentences.txt) at build time. Each line contains a plural subject, a present-tense verb, an adjective and a plural object, all lowercase English words. Save edits and rebuild to retrain. No typing history is used in training.
+
+The model combines two 16-dimensional word embeddings in a hidden layer. It predicts a verb from the subject, then scores objects using both subject and verb. [The decoder](crates/keybr-engine/src/sentences.rs) limits choices to learned grammatical roles, adds modifiers and time phrases, and avoids recent subjects. It produces short independent sentences within a fixed vocabulary. Phrases can recur and some combinations may sound unusual. Run `make bench-model` for a sample and generation timings.
+
+### Adding words
+
+Edit the lowercase lists in [corpus.rs](crates/keybr-engine/src/corpus.rs) and rebuild. Rust embeds the lists in the binary. At startup, [build_model_for_language](crates/keybr-engine/src/lib.rs) filters for the layout and gives earlier entries more weight when training the letter model. Reordering entries can change the unlock sequence. [lesson.rs](crates/keybr-engine/src/lesson.rs) samples practice words at runtime. Word List uses its configured pool size, Books reads consecutive words from a separate excerpt, and Custom uses pasted text.
+
+Run `cargo test --locked -p keybr-engine lesson::tests` after corpus edits to check progression and dictionary coverage.
+
+## Arch Linux
+
+From the checkout, run `make arch` to build a local package or `make update` to build, test and install it with pacman. The package name is `keybr-rs-git`.
+
+## Build desktop and web
+
+Both versions use the same Rust app and typing engine. The browser runs WebAssembly and saves progress in browser storage, separate from desktop. Live ZMK Studio over Bluetooth or USB requires the Linux desktop app.
+
+Install the web tools once. Keep the CLI version in sync with `wasm-bindgen` in `Cargo.lock`.
 
 ```bash
-cargo run --release -p keybr-app
+make setup
 ```
 
-## Build & Serve WebAssembly Locally
-
-Requires `wasm32-unknown-unknown` target and `wasm-bindgen-cli`:
+Run from the repository root with Make installed.
 
 ```bash
-./web/build-web.sh
-python3 -m http.server 8080 --directory dist
-# Open http://127.0.0.1:8080
+make build      # Arch Linux only. Build, test and install or upgrade keybr-rs-git via pacman
+make arch       # Arch Linux package only, saved under target/arch/
+make rebuild    # Build desktop and web for release
+make native     # Build only target/release/keybr-rs
+make web        # Compile Rust to WebAssembly and generate dist/
+make serve      # Build web and serve http://127.0.0.1:8080 with Python 3
 ```
+
+Use `make serve PORT=8081` to change ports. After Rust edits, run `make web` in another terminal and refresh the page. To deploy, publish the contents of `dist/` together on a static HTTP server that serves `.wasm` as `application/wasm`.
+
+## Package the desktop app
+
+With Rust, Make and the platform build tools installed, `make package` builds the package for the current host. The scripts use `target/` unless `CARGO_TARGET_DIR` is set. Web setup is independent.
+
+- **Linux x86-64** — `make appimage` creates `target/Kayber-x86_64.AppImage`. Install the ALSA and D-Bus development packages, pkg-config, curl, coreutils and librsvg (`rsvg-convert`). First build downloads appimagetool and the AppImage runtime and verifies their SHA-256 hashes. The image uses system glibc, ALSA, D-Bus and graphics drivers. Build on the oldest distribution you intend to support.
+- **Windows x64** — Run `rustup target add x86_64-pc-windows-msvc` once. On Windows use the MSVC build tools and Windows SDK. For cross-compilation on Linux install `cargo-xwin` and LLVM with Clang and LLD. Run `make windows` to generate `target/x86_64-pc-windows-msvc/release/keybr-rs.exe`. The executable uses a static C runtime. The manual **Windows x64** workflow runs tests on a Windows runner and archives the executable. Live ZMK Studio is Linux-only.
+- **macOS** — Install Xcode Command Line Tools and run `brew install librsvg`. Then `make mac` packages the host architecture in `target/Kayber-<architecture>.dmg`. Open the disk image and drag Kayber to Applications. The app is ad hoc signed for local use. Public distribution requires Developer ID signing and notarization. The manual **macOS disk image** GitHub Actions workflow builds, verifies and archives a DMG on a Mac runner.
 
 ## Run Tests
 
 ```bash
 cargo test --workspace
 ```
+
+
+## Licenses
+
+Kayber source is [MIT licensed](LICENSE). The bundled [Geist](crates/keybr-app/assets/fonts/Geist-OFL.txt) and [JetBrains Mono](crates/keybr-app/assets/fonts/JetBrainsMono-OFL.txt) fonts have their own SIL Open Font Licenses.

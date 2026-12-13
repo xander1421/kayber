@@ -5,7 +5,7 @@
 use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use keybr_engine::lesson::TypingTestSource;
 
-use crate::app::{KeybrApp, TestMode};
+use crate::app::{KeybrApp, TestMetrics, TestMode};
 use crate::pages::practice::{paint_typing_ribbon_cached, telemetry_divider, telemetry_readout};
 use crate::theme::{
     CyberPalette, RIBBON_MAX_W, SHELL_MAX_W, card_frame, centered_column, responsive_bar,
@@ -13,21 +13,18 @@ use crate::theme::{
 };
 
 pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
-    let now_ms = app.monotonic_ms();
-    let elapsed_sec = app.test_input.elapsed_ms(now_ms) / 1000.0;
-    let live_wpm = app.test_input.live_wpm(now_ms);
-    let raw_wpm = if elapsed_sec > 0.25 {
-        ((app.test_input.total_keystrokes as f64) / 5.0) / (elapsed_sec / 60.0)
-    } else {
-        0.0
-    };
-    let acc = app.test_input.live_accuracy() * 100.0;
+    let metrics = app.test_result.unwrap_or_else(|| TestMetrics::at(&app.test_input, app.monotonic_ms()));
+    let elapsed_sec = metrics.elapsed_sec;
+    let live_wpm = metrics.wpm;
+    let raw_wpm = metrics.raw_wpm;
+    let acc = metrics.accuracy * 100.0;
     let focus_alpha = 1.0 - 0.58 * app.focus_dim;
 
     let (counter_label, remaining_text) = match app.test_mode {
+        TestMode::Timed(_) if app.test_result.is_some() => ("Duration", format!("{elapsed_sec:.1}s")),
         TestMode::Timed(secs) => {
             let rem = ((secs as f64) - elapsed_sec).max(0.0);
-            ("TIMER", format!("{rem:.1}s"))
+            ("Timer", format!("{rem:.1}s"))
         }
         TestMode::Words(w) => {
             let done_words = if app.test_input.completed() {
@@ -39,7 +36,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     .filter(|&&c| c == ' ')
                     .count()
             };
-            ("WORDS", format!("{done_words}/{w}"))
+            ("Words", format!("{done_words}/{w}"))
         }
     };
 
@@ -49,98 +46,90 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         // 1. Controls + Borderless Telemetry Header
         card_frame(ui, palette.hud_frame(), |ui| {
-            responsive_bar_with(
-                ui,
-                app,
-                880.0,
-                |app, ui| {
-                    ui.label(
-                        RichText::new("MODE:")
-                            .monospace()
-                            .size(11.0)
-                            .color(scale_alpha(palette.accent_primary, focus_alpha)),
-                    );
-                    for mode in [
-                        TestMode::Timed(15),
-                        TestMode::Timed(30),
-                        TestMode::Timed(60),
-                        TestMode::Timed(120),
-                        TestMode::Words(25),
-                        TestMode::Words(50),
-                        TestMode::Words(100),
-                    ] {
-                        if ui
-                            .selectable_label(
-                                app.test_mode == mode,
-                                RichText::new(mode.label())
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(scale_alpha(palette.text_primary, focus_alpha)),
-                            )
-                            .clicked()
-                        {
-                            app.test_mode = mode;
-                            app.reset_typing_test();
-                        }
-                    }
-
-                    ui.separator();
-                    for src in TypingTestSource::ALL {
-                        if ui
-                            .selectable_label(
-                                app.test_source == src,
-                                RichText::new(src.label())
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(scale_alpha(palette.accent_secondary, focus_alpha)),
-                            )
-                            .clicked()
-                        {
-                            app.test_source = src;
-                            app.reset_typing_test();
-                        }
-                    }
-                    ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(
+                    RichText::new("Test").size(12.0)
+                        .color(scale_alpha(palette.accent_primary, focus_alpha)),
+                );
+                for mode in [
+                    TestMode::Timed(15),
+                    TestMode::Timed(30),
+                    TestMode::Timed(60),
+                    TestMode::Timed(120),
+                    TestMode::Words(25),
+                    TestMode::Words(50),
+                    TestMode::Words(100),
+                ] {
                     if ui
-                        .checkbox(
-                            &mut app.test_punctuation,
-                            RichText::new("Punct").monospace().size(11.0),
+                        .selectable_label(
+                            app.test_mode == mode,
+                            RichText::new(mode.label())
+                                .monospace()
+                                .size(11.0)
+                                .color(scale_alpha(palette.text_primary, focus_alpha)),
                         )
-                        .changed()
-                    {
-                        app.reset_typing_test();
-                    }
-                    if ui
-                        .checkbox(
-                            &mut app.test_numbers,
-                            RichText::new("Nums").monospace().size(11.0),
-                        )
-                        .changed()
-                    {
-                        app.reset_typing_test();
-                    }
-                },
-                |app, ui, _| {
-                    if ui
-                        .button(RichText::new("RESTART [TAB]").monospace().size(11.0))
                         .clicked()
                     {
+                        app.test_mode = mode;
                         app.reset_typing_test();
                     }
-                },
-            );
+                }
+
+                ui.separator();
+                for src in TypingTestSource::ALL {
+                    if ui
+                        .selectable_label(
+                            app.test_source == src,
+                            RichText::new(src.label())
+                                .monospace()
+                                .size(11.0)
+                                .color(scale_alpha(palette.accent_secondary, focus_alpha)),
+                        )
+                        .clicked()
+                    {
+                        app.test_source = src;
+                        app.reset_typing_test();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .checkbox(
+                        &mut app.test_punctuation,
+                        RichText::new("Punctuation").size(12.0),
+                    )
+                    .changed()
+                {
+                    app.reset_typing_test();
+                }
+                if ui
+                    .checkbox(
+                        &mut app.test_numbers,
+                        RichText::new("Numbers").size(12.0),
+                    )
+                    .changed()
+                {
+                    app.reset_typing_test();
+                }
+                if ui
+                    .button(RichText::new("Restart (Ctrl+R)").size(12.0))
+                    .clicked()
+                {
+                    app.reset_typing_test();
+                }
+            });
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 telemetry_readout(ui, counter_label, &remaining_text, palette.accent_primary, palette.text_muted);
                 telemetry_divider(ui, palette);
-                telemetry_readout(ui, "WPM", &format!("{live_wpm:04.1}"), scale_alpha(palette.accent_secondary, focus_alpha), palette.text_muted);
+                telemetry_readout(ui, "WPM", &format!("{live_wpm:.1}"), scale_alpha(palette.accent_secondary, focus_alpha), palette.text_muted);
                 telemetry_divider(ui, palette);
-                telemetry_readout(ui, "RAW WPM", &format!("{raw_wpm:04.1}"), scale_alpha(palette.text_secondary, focus_alpha), palette.text_muted);
+                telemetry_readout(ui, "Raw WPM", &format!("{raw_wpm:.1}"), scale_alpha(palette.text_secondary, focus_alpha), palette.text_muted);
                 telemetry_divider(ui, palette);
                 telemetry_readout(
                     ui,
-                    "ACCURACY",
+                    "Accuracy",
                     &format!("{acc:04.1}%"),
                     scale_alpha(if acc >= 95.0 { palette.success } else { palette.warning }, focus_alpha),
                     palette.text_muted,
@@ -148,7 +137,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 telemetry_divider(ui, palette);
                 telemetry_readout(
                     ui,
-                    "ERRORS",
+                    "Errors",
                     &format!("{}", app.test_input.total_errors),
                     scale_alpha(
                         if app.test_input.total_errors == 0 {
@@ -167,7 +156,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         // 2. Centered Hero Typing Ribbon OR Finished Summary Card (`RIBBON_MAX_W = 880px`)
         centered_column(ui, RIBBON_MAX_W, |ui| {
-            if app.test_finished {
+            if let Some(result) = app.test_result {
                 card_frame(ui, palette.hud_frame_accent(), |ui| {
                     responsive_bar_with(
                         ui,
@@ -176,9 +165,9 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         |app, ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "TEST COMPLETE · {:.1} WPM · {:.1}% ACCURACY · CONSISTENCY {:.0}%",
-                                    app.test_final_wpm,
-                                    app.test_final_acc * 100.0,
+                                    "Finished · {:.1} wpm · {:.1}% accuracy · {:.0}% consistency",
+                                    result.wpm,
+                                    result.accuracy * 100.0,
                                     app.test_consistency
                                 ))
                                 .monospace()
@@ -189,7 +178,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         },
                         |app, ui, _| {
                             if ui
-                                .button(RichText::new("RUN AGAIN [TAB]").monospace().size(11.0))
+                                .button(RichText::new("Run again (Ctrl+R)").size(12.0))
                                 .clicked()
                             {
                                 app.reset_typing_test();
@@ -199,7 +188,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                     .selectable_label(
                                         app.replay_active,
                                         RichText::new(if app.replay_active {
-                                            "SHOW WPM GRAPH"
+                                            "Speed graph"
                                         } else {
                                             "3D REPLAY"
                                         })
@@ -231,7 +220,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                 ui,
                                 560.0,
                                 |ui| {
-                                    let btn = if app.replay_playing { "PAUSE" } else { "PLAY" };
+                                    let btn = if app.replay_playing { "Pause" } else { "Play" };
                                     if ui
                                         .button(
                                             RichText::new(btn)
@@ -289,8 +278,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                 &snap,
                                 &mut app.replay_ribbon_cache,
                                 app.clock,
-                                0.0,
-                                0,
+                                false,
                                 palette,
                                 92.0,
                             );
@@ -305,10 +293,9 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     &app.test_input,
                     &mut app.test_ribbon_cache,
                     app.clock,
-                    app.focus_dim,
-                    app.test_input.current_streak,
+                    true,
                     palette,
-                    152.0,
+                    (ui.available_height() - 200.0).clamp(92.0, 152.0),
                 );
                 let prog = app.test_input.progress_ratio();
                 if prog > 0.002 {
@@ -330,8 +317,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         ui.add_space(12.0);
 
         // 3. Unboxed Centered 3D Hardware Keyboard
-        let deck_h = (ui.available_height() - 8.0).clamp(240.0, 400.0);
-        let replay_expected = if app.test_finished && app.replay_active {
+        let deck_h = (ui.available_height() - 8.0).clamp(236.0, 400.0);
+        let replay_expected = if app.test_result.is_some() && app.replay_active {
             app.test_replay.as_ref().and_then(|r| {
                 let idx = r.completed_at(app.replay_playhead_ms);
                 r.target.get(idx).copied()
@@ -345,7 +332,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             &app.layout,
             None,
             None,
-            if app.test_finished {
+            if app.test_result.is_some() {
                 replay_expected
             } else {
                 app.test_input.expected_char()
@@ -390,11 +377,8 @@ fn paint_test_wpm_curve(
         Pos2::new(rect.right() - 12.0, rect.bottom() - 16.0),
     );
     let max_t = samples.last().map(|&(t, _)| t).unwrap_or(1.0).max(1.0);
-    let max_w = samples
-        .iter()
-        .map(|&(_, w)| w)
-        .fold(40.0f32, f32::max)
-        * 1.15;
+    let peak = samples.iter().map(|&(_, w)| w).fold(0.0f32, f32::max);
+    let max_w = peak.max(40.0) * 1.15;
 
     for i in 0..=2 {
         let frac = (i as f32) / 2.0;
@@ -426,7 +410,7 @@ fn paint_test_wpm_curve(
     painter.text(
         Pos2::new(plot.left(), rect.top() + 2.0),
         Align2::LEFT_TOP,
-        format!("LIVE WPM TIMELINE (PEAK {:.0} WPM)", max_w / 1.15),
+        format!("Typing speed · Peak {peak:.0} wpm"),
         FontId::monospace(10.5),
         palette.text_secondary,
     );

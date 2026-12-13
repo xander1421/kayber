@@ -52,6 +52,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     // True Flight Focus: quiet peripheral chrome fades smoothly down to 16% during active typing!
     let focus_alpha = 1.0 - 0.84 * app.focus_dim;
     let eff_target = app.effective_target_wpm();
+    let mastery_wpm = app.profile.settings.lesson.mastery_wpm();
 
     let raw_speed = unit.format(if live_wpm > 0.0 {
         live_wpm * 5.0
@@ -149,7 +150,16 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         }
                     };
                     let draw_deck = |app: &mut KeybrApp, ui: &mut egui::Ui| {
-                        let lbl = app.profile.settings.cyber_fx.deck_model.label();
+                        #[cfg(target_os = "macos")]
+                        if app.detector.has_builtin() && app.profile.settings.cyber_fx.active_deck() != DeckModelId::MacBookPro {
+                            if ghost_pill_button(ui, "Built-in", false, palette, focus_alpha)
+                                .on_hover_text("Keep the MacBook Pro visible. Enable auto-detect in the keyboard menu to resume switching.")
+                                .clicked()
+                            {
+                                app.profile.settings.cyber_fx.select_deck(DeckModelId::MacBookPro);
+                            }
+                        }
+                        let lbl = app.profile.settings.cyber_fx.active_deck().label();
                         if ghost_pill_button(ui, lbl, app.show_deck_armory, palette, focus_alpha)
                             .clicked()
                         {
@@ -160,8 +170,8 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         }
                     };
                     let draw_reset = |app: &mut KeybrApp, ui: &mut egui::Ui| {
-                        if ghost_pill_button(ui, "Reset", false, palette, focus_alpha)
-                            .on_hover_text("Generate fresh burst [Tab or Ctrl+R]")
+                        if ghost_pill_button(ui, "New lesson", false, palette, focus_alpha)
+                            .on_hover_text("Start a new lesson (Ctrl+R)")
                             .clicked()
                         {
                             app.rest_remaining_sec = 0.0;
@@ -191,9 +201,9 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 .map(|k| format!("Focus {}", k.letter.ch.to_ascii_uppercase()))
                 .unwrap_or_else(|| "All Mastered".to_string());
             let target_lbl = if app.profile.settings.lesson.auto_target {
-                format!("Auto target {:.0} wpm", eff_target)
+                format!("Mastery {mastery_wpm:.0} · Practice pace {eff_target:.0} wpm")
             } else {
-                format!("Target {:.0} wpm", eff_target)
+                format!("Mastery {:.0} wpm", eff_target)
             };
 
             let key_count = app.lesson_keys.keys.len();
@@ -278,16 +288,19 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                 .map(|c| format!("{:.0}%", (c * 100.0).min(150.0)))
                                 .unwrap_or_else(|| "0%".into());
                             format!(
-                                "{} · {wpm_s} · confidence {conf_s} · acc {:.0}% · click to inspect",
+                                "{} · {wpm_s} · confidence {conf_s} · acc {:.0}% · inspect letter",
                                 lk.letter.ch.to_ascii_uppercase(),
                                 lk.recent_accuracy * 100.0
                             )
                         } else {
                             format!(
-                                "{} · locked (reach target cleanly on active keys)",
+                                "{} · locked (active keys need {mastery_wpm:.0} wpm, ≥92% accuracy and enough practice)",
                                 lk.letter.ch.to_ascii_uppercase()
                             )
                         };
+                        resp.widget_info(|| egui::WidgetInfo::selected(
+                            egui::Role::Button, resp.enabled(), is_inspected, &tip,
+                        ));
                         if resp.on_hover_text(tip).clicked() {
                             clicked_letter = Some(lk.letter.code_point);
                         }
@@ -311,7 +324,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 |ui| {
                     if let Some(cp) = app.inspected_key_cp {
                         if let Some(ks) = app.key_stats.get(cp) {
-                            let target = Target::from_wpm(eff_target);
+                            let target = Target::from_wpm(mastery_wpm);
                             let lr = LearningRate::compute(&ks.samples, target);
                             let wpm_str = ks
                                 .current_wpm()
@@ -333,6 +346,13 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                                 .color(palette.accent_secondary),
                             );
                         }
+                    } else if ui.ctx().egui_wants_keyboard_input() && !app.show_lesson_settings && !app.show_deck_armory {
+                        let hint = if ui.available_width() >= 440.0 {
+                            "Tab to move   ·   Enter to select   ·   Esc to type"
+                        } else {
+                            "Esc to type"
+                        };
+                        ui.label(RichText::new(hint).font(ui_medium(12.0)).color(palette.text_secondary));
                     } else if let Some(s) = app.last_lesson_summary.clone().filter(|_| app.focus_dim < 0.45) {
                         let delta_s = if s.delta_wpm.abs() >= 0.2 {
                             format!(" ({:+.1})", s.delta_wpm)
@@ -400,10 +420,17 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                             app.active_drill_chars.clear();
                             app.regenerate_practice_lesson();
                         }
+                    } else if app.profile.settings.lesson.lesson_type != LessonType::Guided {
+                        let mode = app.profile.settings.lesson.lesson_type.label();
+                        ui.label(
+                            RichText::new(format!("{mode} · Pace {eff_target:.0} wpm"))
+                                .font(ui_font(11.5))
+                                .color(scale_alpha(palette.text_muted, focus_alpha)),
+                        );
                     } else if app.profile.results.len() < 3 && app.focus_dim < 0.3 {
                         ui.label(
                             RichText::new(
-                                "Start typing to calibrate — reach target speed cleanly (>=94% acc) to unlock the next key",
+                                "Reach mastery speed with ≥92% accuracy on each active key to unlock the next letter",
                             )
                             .font(ui_font(11.5))
                             .color(scale_alpha(palette.text_muted, focus_alpha)),
@@ -427,7 +454,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             ui.add_space(12.0);
 
             // ZONE 2C: Sleek Recessed Typing Stage (28px JetBrains Mono NL, subtle graphite surface!)
-            let ribbon_h = 158.0;
+            let ribbon_h = (ui.available_height() - 264.0).clamp(92.0, 158.0);
             let frame_resp = egui::Frame::new()
                 .fill(with_alpha(
                     palette.panel_bg,
@@ -445,8 +472,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         &app.practice_input,
                         &mut app.practice_ribbon_cache,
                         app.clock,
-                        app.focus_dim,
-                        app.session_streak,
+                        true,
                         palette,
                         ribbon_h,
                     )
@@ -464,9 +490,9 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 );
                 let secs = app.rest_remaining_sec.ceil() as i32;
                 let msg = if app.rest_guard_sec <= 0.0 {
-                    format!("Consolidating · {secs}s  —  Press Space or Esc to begin")
+                    format!("Rest · {secs}s   Press Space or Esc to continue")
                 } else {
-                    format!("Consolidating · {secs}s")
+                    format!("Rest · {secs}s")
                 };
                 p.text(
                     card_rect.center(),
@@ -498,7 +524,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         ui.add_space(10.0);
 
         // ZONE 3: Anchored Studio-Lit 3D Hardware Keyboard Stage + Unified Quiet Control Bar
-        let deck_h = (ui.available_height() - 52.0).clamp(240.0, 440.0);
+        let deck_h = (ui.available_height() - 44.0).clamp(236.0, 440.0);
         let expected = if app.rest_remaining_sec > 0.0 {
             None
         } else {
@@ -588,26 +614,37 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
-            .max_width(820.0)
+            .default_size(Vec2::new(820.0, 440.0))
+            .max_height((ui.ctx().content_rect().height() - 140.0).max(180.0))
+            .max_width((ui.ctx().content_rect().width() - 48.0).clamp(200.0, 820.0))
+            .vscroll(true)
             .frame(palette.hud_frame_accent())
             .show(ui.ctx(), |ui| {
+                ui.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
                 show_deck_armory_panel(app, ui, palette);
+                crate::theme::keyboard_scroll(ui);
             });
         if !open {
             app.show_deck_armory = false;
         }
     } else if app.show_lesson_settings {
         let mut open = true;
+        let viewport = ui.ctx().content_rect();
+        let width = (viewport.width() - 48.0).clamp(200.0, 700.0);
+        let height = (viewport.height() - 104.0).clamp(180.0, 448.0);
         egui::Window::new("Practice Settings")
             .id(egui::Id::unique("practice_config_sheet"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
-            .max_width(760.0)
+            .fixed_size(Vec2::new(width, height))
+            .vscroll(true)
             .frame(palette.hud_frame_accent())
             .show(ui.ctx(), |ui| {
+                ui.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
                 show_lesson_settings_panel(app, ui, palette);
+                crate::theme::keyboard_scroll(ui);
             });
         if !open {
             app.show_lesson_settings = false;
@@ -747,10 +784,17 @@ pub fn telemetry_readout(
     accent: Color32,
     label_color: Color32,
 ) {
-    ui.vertical(|ui| {
+    // Reserve both lines as one item so an RTL toolbar or a wrapped row can place it intact.
+    let label = ui.painter().layout_no_wrap(label.into(), ui_medium(11.0), label_color);
+    let value = ui.painter().layout_no_wrap(value.into(), mono_semibold(17.5), accent);
+    let size = Vec2::new(
+        label.size().x.max(value.size().x),
+        label.size().y + 1.0 + value.size().y,
+    );
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(RichText::new(label).font(ui_medium(11.0)).color(label_color));
-        ui.label(RichText::new(value).font(mono_semibold(17.5)).color(accent));
+        ui.label(label);
+        ui.label(value);
     });
 }
 
@@ -769,7 +813,7 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
     ui.vertical(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("All 8 physical hardware decks are immediately selectable.")
+                RichText::new("Choose a keyboard")
                     .font(ui_font(12.0))
                     .color(palette.text_secondary),
             );
@@ -784,17 +828,25 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
 
         ui.add_space(10.0);
 
-        let cols_per_row = if ui.available_width() >= 660.0 { 4 } else { 2 };
-        for row_chunk in DeckModelId::ALL.chunks(cols_per_row) {
+        app.detector.controls(ui, &mut app.profile.settings.cyber_fx);
+        ui.add_space(8.0);
+        let cols_per_row = if ui.available_width() >= 510.0 { 3 } else { 2 };
+        let mut decks = DeckModelId::ALL;
+        if cfg!(target_os = "macos") {
+            if let Some(index) = decks.iter().position(|&d| d == DeckModelId::MacBookPro) {
+                decks.swap(0, index);
+            }
+        }
+        for row_chunk in decks.chunks(cols_per_row) {
             ui.columns(cols_per_row, |cols| {
                 for (i, &deck) in row_chunk.iter().enumerate() {
-                    let is_equipped = app.profile.settings.cyber_fx.deck_model == deck;
+                    let is_equipped = app.profile.settings.cyber_fx.active_deck() == deck;
                     let border = if is_equipped {
                         palette.accent_primary
                     } else {
                         palette.border_default()
                     };
-                    egui::Frame::new()
+                    let card = egui::Frame::new()
                         .fill(if is_equipped {
                             with_alpha(palette.accent_primary, 24)
                         } else {
@@ -804,7 +856,8 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
                         .corner_radius(8.0)
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(&mut cols[i], |ui| {
-                            ui.set_min_size(Vec2::new(ui.available_width(), 76.0));
+                            ui.set_min_size(Vec2::new(ui.available_width(), 50.0));
+                            ui.style_mut().interaction.selectable_labels = false;
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
                                 ui.label(
@@ -821,21 +874,25 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
                                         .font(ui_font(11.0))
                                         .color(palette.text_muted),
                                 );
-                                ui.add_space(2.0);
-                                let btn_lbl = if is_equipped { "Active" } else { "Select" };
-                                if ui
-                                    .add_enabled(
-                                        !is_equipped,
-                                        egui::Button::new(
-                                            RichText::new(btn_lbl).font(ui_medium(11.0)),
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    app.profile.settings.cyber_fx.deck_model = deck;
-                                }
                             });
-                        });
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    card.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, card.enabled(), is_equipped, deck.label())
+                    });
+                    if card.hovered() || card.has_focus() {
+                        cols[i].painter().rect_stroke(
+                            card.rect,
+                            8.0,
+                            Stroke::new(1.5, palette.accent_primary),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if card.clicked() {
+                        app.profile.settings.cyber_fx.select_deck(deck);
+                    }
                 }
             });
             ui.add_space(6.0);
@@ -851,7 +908,7 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
 pub fn show_deck_color_studio(ui: &mut egui::Ui, fx: &mut CyberFxSettings, palette: CyberPalette) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new("COLORWAY STUDIO")
+            RichText::new("Color presets")
                 .monospace()
                 .strong()
                 .size(11.5)
@@ -859,39 +916,23 @@ pub fn show_deck_color_studio(ui: &mut egui::Ui, fx: &mut CyberFxSettings, palet
         );
         ui.checkbox(
             &mut fx.deck_colors.use_custom_colors,
-            RichText::new("Custom Colors").monospace().size(10.5),
+            RichText::new("Custom colors").size(12.0),
         );
         ui.checkbox(
             &mut fx.show_heatmap_on_deck,
-            RichText::new("Heatmap Overlay").monospace().size(10.5),
+            RichText::new("Heatmap").size(12.0),
         );
-        ui.separator();
+    });
+    ui.horizontal_wrapped(|ui| {
+        let width = (ui.available_width() / 3.0 - ui.spacing().item_spacing.x).max(164.0);
         for preset in DeckColors::all_presets() {
             let active =
                 fx.deck_colors.use_custom_colors && fx.deck_colors.preset_name == preset.preset_name;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                // Inline 3-chip swatch BEFORE preset name (zero overlap with text descenders!)
-                let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 10.0), Sense::hover());
-                let chips = [preset.alpha_rgb, preset.modifier_rgb, preset.accent_key_rgb];
-                for (i, rgb) in chips.iter().enumerate() {
-                    let x0 = sw_rect.left() + (i as f32) * 7.5;
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(Pos2::new(x0, sw_rect.top() + 1.0), Vec2::new(6.0, 8.0)),
-                        1.5,
-                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                    );
-                }
-                if ui
-                    .selectable_label(
-                        active,
-                        RichText::new(&preset.preset_name).monospace().size(10.5),
-                    )
-                    .clicked()
-                {
-                    fx.deck_colors = preset;
-                }
-            });
+            let colors = [preset.alpha_rgb, preset.modifier_rgb, preset.accent_key_rgb]
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b));
+            if crate::theme::swatch_button(ui, width, &preset.preset_name, &colors, active, palette).clicked() {
+                fx.deck_colors = preset;
+            }
         }
     });
 
@@ -922,7 +963,8 @@ pub fn show_deck_color_studio(ui: &mut egui::Ui, fx: &mut CyberFxSettings, palet
 
 fn color_zone_picker(ui: &mut egui::Ui, label: &str, rgb: &mut [u8; 3], palette: CyberPalette) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    let size = Vec2::new(110.0, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new(label).monospace().size(10.5).color(palette.text_secondary));
         changed = ui.color_edit_button_srgb(rgb).changed();
@@ -938,7 +980,7 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        for (idx, lbl) in [(0u8, "Drill & Curriculum"), (1u8, "Input & Focus"), (2u8, "Keymap")] {
+        for (idx, lbl) in [(0u8, "Lessons"), (1u8, "Typing and focus"), (2u8, "Keymap")] {
             if ghost_pill_button(ui, lbl, app.config_tab == idx, palette, 1.0).clicked() {
                 app.config_tab = idx;
             }
@@ -993,60 +1035,70 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
                     });
             });
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .checkbox(
-                        &mut app.profile.settings.lesson.auto_target,
-                        RichText::new("Auto target (~110% current pace)").font(ui_font(12.0)),
-                    )
-                    .changed()
-                {
-                    dirty_lesson = true;
-                }
-                ui.add_enabled_ui(!app.profile.settings.lesson.auto_target, |ui| {
-                    ui.label(RichText::new("Target WPM").font(ui_font(12.0)));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut app.profile.settings.lesson.target_wpm, 15.0..=120.0)
-                                .step_by(1.0),
-                        )
-                        .changed()
-                    {
-                        dirty_lesson = true;
+            let lesson = &mut app.profile.settings.lesson;
+            let guided = lesson.lesson_type == LessonType::Guided;
+            egui::Grid::new("practice_targets")
+                .num_columns(2)
+                .spacing(Vec2::new(16.0, 8.0))
+                .show(ui, |ui| {
+                    ui.spacing_mut().slider_width = 216.0;
+                    ui.visuals_mut().widgets.inactive.bg_fill = with_alpha(palette.text_secondary, 85);
+                    ui.label("Mastery speed");
+                    dirty_lesson |= ui.add(egui::Slider::new(&mut lesson.target_wpm, 15.0..=120.0)
+                        .step_by(1.0).suffix(" wpm")).changed();
+                    ui.end_row();
+                    ui.label("Practice pace");
+                    dirty_lesson |= ui.checkbox(&mut lesson.auto_target, "Auto (110% of median key speed)")
+                        .on_hover_text("Your practice pace can change without raising the mastery speed.")
+                        .changed();
+                    ui.end_row();
+                    if guided {
+                        ui.label("Duration");
+                        let mut seconds = lesson.guided_seconds().round() as u32;
+                        if ui.add(egui::Slider::new(&mut seconds, 24..=60).suffix(" s"))
+                            .on_hover_text("Approximate duration. Lessons contain 115–240 characters.")
+                            .changed()
+                        {
+                            lesson.length_factor = (seconds as f64 - 24.0) / 18.0;
+                            dirty_lesson = true;
+                        }
+                        ui.end_row();
+                        ui.label("Extra letters");
+                        let available = app.model.letters.len().saturating_sub(keybr_engine::lesson::MIN_UNLOCKED_KEYS);
+                        let mut extra = (lesson.alphabet_size * available as f64).round() as usize;
+                        if available > 0 && ui.add(egui::Slider::new(&mut extra, 0..=available))
+                            .on_hover_text("Include more letters from the start, regardless of mastery.")
+                            .changed()
+                        {
+                            lesson.alphabet_size = extra as f64 / available as f64;
+                            dirty_lesson = true;
+                        }
+                        ui.end_row();
+                    } else if lesson.lesson_type != LessonType::Numbers {
+                        let max_chars = match lesson.lesson_type {
+                            LessonType::Symbols => 130,
+                            LessonType::Code => 180,
+                            _ => 300,
+                        };
+                        ui.label("Lesson length");
+                        let mut chars = lesson.lesson_chars().min(max_chars);
+                        if ui.add(egui::Slider::new(&mut chars, 100..=max_chars).step_by(10.0).suffix(" chars")).changed() {
+                            lesson.length_factor = chars.saturating_sub(100) as f64 / 100.0;
+                            dirty_lesson = true;
+                        }
+                        ui.end_row();
                     }
+                    ui.label("Daily goal");
+                    ui.add(egui::Slider::new(&mut lesson.daily_goal_minutes, 5..=60).suffix(" min"));
+                    ui.end_row();
                 });
-                ui.label(RichText::new("Burst").font(ui_font(12.0)));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.profile.settings.lesson.length_factor, 0.0..=2.0)
-                            .step_by(0.1),
-                    )
-                    .changed()
-                {
-                    dirty_lesson = true;
-                }
-                ui.label(RichText::new("Daily goal (min)").font(ui_font(12.0)));
-                ui.add(egui::Slider::new(
-                    &mut app.profile.settings.lesson.daily_goal_minutes,
-                    5..=60,
-                ));
-            });
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if app.profile.settings.lesson.lesson_type == LessonType::Guided {
-                    ui.label(RichText::new("Alphabet").font(ui_font(12.0)));
+                if guided {
                     if ui
-                        .add(
-                            egui::Slider::new(&mut app.profile.settings.lesson.alphabet_size, 0.0..=1.0)
-                                .step_by(0.05),
-                        )
-                        .changed()
-                    {
-                        dirty_lesson = true;
-                    }
-                    if ui
-                        .checkbox(&mut app.profile.settings.lesson.natural_words, "Real English words")
+                        .checkbox(&mut app.profile.settings.lesson.natural_words, "Real words")
+                        .on_hover_text("Turn off to generate phonetic words offline from your unlocked letters.")
                         .changed()
                     {
                         dirty_lesson = true;
@@ -1103,8 +1155,8 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
                         dirty_lesson = true;
                     }
                 } else if app.profile.settings.lesson.lesson_type == LessonType::Custom {
-                    ui.checkbox(&mut app.profile.settings.lesson.custom_shuffle, "Shuffle words");
-                    ui.checkbox(&mut app.profile.settings.lesson.custom_repeat, "Loop text");
+                    dirty_lesson |= ui.checkbox(&mut app.profile.settings.lesson.custom_shuffle, "Shuffle words").changed();
+                    dirty_lesson |= ui.checkbox(&mut app.profile.settings.lesson.custom_repeat, "Loop text").changed();
                 }
             });
 
@@ -1141,28 +1193,27 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
                             }
                         }
                     });
-                ui.add_space(10.0);
-                ui.label(RichText::new("Capitals").font(ui_font(12.0)));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.profile.settings.lesson.capitals_ratio, 0.0..=1.0)
-                            .step_by(0.1),
-                    )
-                    .changed()
-                {
-                    dirty_lesson = true;
-                }
-                ui.label(RichText::new("Punctuation").font(ui_font(12.0)));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut app.profile.settings.lesson.punctuation_ratio, 0.0..=1.0)
-                            .step_by(0.1),
-                    )
-                    .changed()
-                {
-                    dirty_lesson = true;
-                }
             });
+            let lesson = &mut app.profile.settings.lesson;
+            egui::Grid::new("practice_word_options")
+                .num_columns(2)
+                .spacing(Vec2::new(16.0, 8.0))
+                .show(ui, |ui| {
+                    ui.spacing_mut().slider_width = 216.0;
+                    ui.visuals_mut().widgets.inactive.bg_fill = with_alpha(palette.text_secondary, 85);
+                    for (label, ratio) in [
+                        ("Capitals", &mut lesson.capitals_ratio),
+                        ("Punctuation", &mut lesson.punctuation_ratio),
+                    ] {
+                        ui.label(label);
+                        let mut percent = (*ratio * 100.0).round() as u32;
+                        if ui.add(egui::Slider::new(&mut percent, 0..=100).step_by(10.0).suffix("%")).changed() {
+                            *ratio = percent as f64 / 100.0;
+                            dirty_lesson = true;
+                        }
+                        ui.end_row();
+                    }
+                });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -1181,10 +1232,10 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 let fx = &mut app.profile.settings.cyber_fx;
-                ui.checkbox(&mut fx.flight_focus, "Flight focus (dim chrome while typing)");
-                ui.checkbox(&mut fx.post_lesson_rest, "10s micro-rest between bursts");
-                ui.checkbox(&mut fx.adaptive_scaffolding, "Fade mastered cues");
-                ui.checkbox(&mut fx.mastery_blank_caps, "Blank mastered keycaps");
+                ui.checkbox(&mut fx.flight_focus, "Dim controls while typing");
+                ui.checkbox(&mut fx.post_lesson_rest, "Rest 10 seconds between lessons");
+                ui.checkbox(&mut fx.adaptive_scaffolding, "Fade hints for mastered keys");
+                ui.checkbox(&mut fx.mastery_blank_caps, "Hide labels on mastered keys");
             });
         }
         _ => {
@@ -1295,7 +1346,7 @@ pub fn show_keymap_layer_bar(
 pub fn show_keymap_loader_controls(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new("KEYMAP READER (YAML / ZMK):")
+            RichText::new("Keymap (YAML or ZMK)")
                 .monospace()
                 .strong()
                 .size(10.5)
@@ -1317,7 +1368,7 @@ pub fn show_keymap_loader_controls(app: &mut KeybrApp, ui: &mut egui::Ui, palett
             );
             let path_clone = app.profile.keymap_path.clone();
             if ui
-                .button(RichText::new("LOAD / RELOAD").monospace().size(10.5))
+                .button(RichText::new("Load").size(12.0))
                 .on_hover_text("Read keymap-drawer YAML or ZMK .keymap from disk")
                 .clicked()
             {
@@ -1326,7 +1377,7 @@ pub fn show_keymap_loader_controls(app: &mut KeybrApp, ui: &mut egui::Ui, palett
         }
 
         if ui
-            .button(RichText::new("TOTEM 38 PRESET").monospace().size(10.5))
+            .button(RichText::new("Totem 38 preset").size(12.0))
             .on_hover_text("Load built-in 4-layer Totem 38 keymap (BASE/NAVI/SYM/ADJ)")
             .clicked()
         {
@@ -1335,7 +1386,7 @@ pub fn show_keymap_loader_controls(app: &mut KeybrApp, ui: &mut egui::Ui, palett
         if ui
             .selectable_label(
                 app.show_keymap_paste,
-                RichText::new("PASTE YAML/ZMK").monospace().size(10.5),
+                RichText::new("Paste keymap").size(12.0),
             )
             .clicked()
         {
@@ -1343,7 +1394,7 @@ pub fn show_keymap_loader_controls(app: &mut KeybrApp, ui: &mut egui::Ui, palett
         }
         if app.profile.custom_keymap.is_some()
             && ui
-                .button(RichText::new("CLEAR").monospace().size(10.5))
+                .button(RichText::new("Clear").size(12.0))
                 .clicked()
         {
             app.clear_custom_keymap();
@@ -1373,7 +1424,7 @@ pub fn show_keymap_loader_controls(app: &mut KeybrApp, ui: &mut egui::Ui, palett
                 RichText::new(format!(
                     "Note: loaded keymap has {} keys, active 3D deck ({}) has {} matrix slots — switch DECK to match.",
                     km.key_count(),
-                    app.profile.settings.cyber_fx.deck_model.label(),
+                    app.profile.settings.cyber_fx.active_deck().label(),
                     deck_slots
                 ))
                 .monospace()
@@ -1394,9 +1445,7 @@ pub fn show_keymap_loader_controls(app: &mut KeybrApp, ui: &mut egui::Ui, palett
         ui.horizontal(|ui| {
             if ui
                 .button(
-                    RichText::new("APPLY PASTED KEYMAP")
-                        .monospace()
-                        .size(10.5)
+                    RichText::new("Apply keymap").size(12.0)
                         .color(palette.accent_primary),
                 )
                 .clicked()
@@ -1429,13 +1478,32 @@ pub fn paint_typing_ribbon_cached(
     input: &TextInput,
     cache: &mut RibbonRenderCache,
     clock: f32,
-    focus_dim: f32,
-    _streak: usize,
+    interactive: bool,
     palette: CyberPalette,
     height: f32,
 ) -> Rect {
     let desired = Vec2::new(ui.available_width().max(260.0), height);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let sense = if interactive { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    response.widget_info(|| {
+        let next: String = input.target_chars().iter().skip(input.pos()).take(80).collect();
+        let (role, action) = if interactive {
+            (egui::Role::Button, "Resume typing")
+        } else {
+            (egui::Role::Label, "Replay")
+        };
+        let position = (input.pos() + 1).min(input.len());
+        egui::WidgetInfo::labeled(role, response.enabled(),
+            format!("{action}. Character {position} of {}. {next}", input.len()))
+    });
+    if interactive {
+        if response.clicked() {
+            response.surrender_focus();
+        }
+        if cache.key_pos != input.pos() && !ui.ctx().egui_wants_keyboard_input() {
+            response.scroll_to_me(None);
+        }
+    }
     let painter = ui.painter_at(rect);
 
     let pad_x = 4.0;
@@ -1574,18 +1642,16 @@ pub fn paint_typing_ribbon_cached(
         } else {
             palette.accent_primary
         };
-        let alpha_f = if focus_dim > 0.35 {
-            1.0
-        } else {
-            0.55 + 0.45 * (clock * 4.2).sin()
-        };
         let y0 = caret_pos.y + 3.0;
         let y1 = caret_pos.y + cache.font_size * 1.24;
         let beam = Rect::from_min_max(
             Pos2::new(caret_pos.x - 1.2, y0),
             Pos2::new(caret_pos.x + 1.3, y1),
         );
-        painter.rect_filled(beam, 1.2, scale_alpha(caret_col, alpha_f));
+        if !interactive || (!ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.focused)
+            && ui.memory(|m| m.top_modal_layer().is_none()) && !egui::Popup::is_any_open(ui.ctx())) {
+            painter.rect_filled(beam, 1.2, caret_col);
+        }
 
         if let Some(bad_ch) = input.latest_garbage_char() {
             let chip_txt = if bad_ch == ' ' { "␣".to_string() } else { bad_ch.to_string() };
@@ -1639,4 +1705,92 @@ fn wrap_display_chars(chars: &[DisplayChar], max_cols: usize) -> Vec<Vec<Display
         lines.push(current);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn race_metrics_share_one_row_without_consuming_the_slider_space() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let palette = CyberPalette::for_theme(ThemeId::Cyberpunk2077);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(1000.0);
+            let row = ui.horizontal(|ui| {
+                ui.allocate_space(Vec2::new(270.0, 24.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let _ = ui.button("New race (Ctrl+R)");
+                    telemetry_readout(ui, "Your WPM", "123.4", palette.success, palette.text_muted);
+                    telemetry_divider(ui, palette);
+                    telemetry_readout(ui, "Rank", "#4/5", palette.accent_primary, palette.text_muted);
+                    assert!(ui.available_width() > 350.0, "metrics occupied the remaining row");
+                });
+            });
+            assert!(row.response.rect.height() < 50.0, "metric wrapped onto extra lines");
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn typing_target_exposes_position_and_text_to_accesskit() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let input = TextInput::new("hello world", Default::default());
+        let mut cache = RibbonRenderCache::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            paint_typing_ribbon_cached(ui, &input, &mut cache, 0.0, true,
+                CyberPalette::for_theme(ThemeId::Cyberpunk2077), 120.0);
+        });
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.unwrap();
+        assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::Role::Button
+            && node.label().is_some_and(|s| s.contains("Character 1 of 11. hello world"))));
+    }
+
+    #[test]
+    fn swatch_and_blank_space_both_select_the_preset() {
+        let ctx = egui::Context::default();
+        let palette = CyberPalette::for_settings(ThemeId::Cyberpunk2077, &Default::default());
+        let mut bounds = Rect::NOTHING;
+        for offset in [12.0, 180.0] {
+            let mut clicked = false;
+            for pressed in [None, Some(true), Some(false)] {
+                let mut input = egui::RawInput::default();
+                if let Some(pressed) = pressed {
+                    let pos = bounds.left_center() + Vec2::new(offset, 0.0);
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                    });
+                }
+                ctx.run_ui(input, |ui| {
+                    let response = crate::theme::swatch_button(
+                        ui, 200.0, "Graphite", &[palette.accent_primary], false, palette,
+                    );
+                    bounds = response.rect;
+                    clicked |= response.clicked();
+                }).drop_without_applying_deltas();
+            }
+            assert!(clicked, "missed click at {offset}");
+        }
+    }
+
+    #[test]
+    fn color_studio_fits_account_column_and_deck_popup() {
+        let palette = CyberPalette::for_settings(ThemeId::Cyberpunk2077, &Default::default());
+        let mut fx = CyberFxSettings::default();
+        fx.deck_colors.use_custom_colors = true;
+        for width in [320.0, 630.0, 778.0] {
+            egui::Context::default()
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    show_deck_color_studio(ui, &mut fx, palette);
+                    assert!(ui.min_rect().width() <= width + 1.0, "{width}: {:?}", ui.min_rect());
+                })
+                .drop_without_applying_deltas();
+        }
+    }
 }

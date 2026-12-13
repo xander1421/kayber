@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=KEYBR // 2077
+Name=Kayber
 GenericName=Adaptive Touch Typing Trainer
 Comment=Cleanroom Rust 3D Cyberpunk adaptive touch-typing trainer (native OpenGL, zero browser overhead)
 Exec=/usr/bin/keybr-rs

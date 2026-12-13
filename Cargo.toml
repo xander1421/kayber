@@ -17,7 +17,7 @@ web-time = "1.1"
 egui = { version = "0.38.0", default-features = false, features = ["default_fonts", "bytemuck", "serde"] }
 egui_glow = { version = "0.38.0", default-features = false }
 glow = "0.17.0"
-# Minimal native + WASM features: drops accesskit/zbus/atspi/wgpu bloat for minimum RAM & binary size.
+# Native builds additionally enable the AccessKit screen reader bridge in keybr-app.
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "clipboard", "default_fonts", "persistence", "wayland", "x11"] }
 
 [profile.release]

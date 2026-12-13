@@ -3,9 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="KEYBR — Precision touch-typing engine and 3D ZMK hardware keymap studio built with Rust and WebAssembly." />
+  <meta name="description" content="Kayber — Precision touch-typing engine with a 3D keyboard built with Rust and WebAssembly." />
   <meta name="theme-color" content="#0c0d10" />
-  <title>KEYBR — Precision Typing &amp; ZMK Hardware Studio</title>
+  <link rel="icon" href="./keybr-rs.svg" type="image/svg+xml" />
+  <title>Kayber — Precision Typing</title>
+  <link rel="canonical" href="https://www.alexpruteanu.cloud/kayber/" />
+  <meta property="og:title" content="Kayber — Precision Typing" />
+  <meta property="og:image" content="https://www.alexpruteanu.cloud/og-image.png" />
   <style>
     :root {
       --bg: #0c0d10;
@@ -200,7 +204,7 @@
   </style>
 </head>
 <body>
-  <noscript>KEYBR requires JavaScript and WebAssembly with WebGL2 enabled to run.</noscript>
+  <noscript>Kayber requires JavaScript and WebAssembly with WebGL2 enabled to run.</noscript>
 
   <div id="shell">
     <!-- Optional 970x90 top ad slot (disabled by default; controlled via Settings on Web) -->
@@ -217,22 +221,22 @@
       <!-- WebGL2 Rust/WASM Canvas -->
       <main id="canvas-host">
         <div id="boot-overlay" role="status" aria-live="polite">
-          <div id="boot-title">KEYBR<span>STUDIO</span></div>
+          <h1 id="boot-title">Kayber<span>STUDIO</span></h1>
           <div id="boot-status">Initializing WebAssembly engine &amp; WebGL2 renderer...</div>
         </div>
         <canvas
           id="keybr_canvas"
           tabindex="0"
           role="application"
-          aria-label="KEYBR Precision Typing and ZMK Hardware Studio"
-        >KEYBR requires a browser with HTML5 Canvas and WebGL2 support.</canvas>
+          aria-label="Kayber Precision Typing"
+        >Kayber requires a browser with HTML5 Canvas and WebGL2 support.</canvas>
       </main>
     </div>
   </div>
 
   <script src="./ads.js"></script>
+  <script src="./rooms.js"></script>
   <script type="module">
-    import init, { WebHandle } from "./pkg/keybr_app.js";
 
     const statusEl = document.getElementById("boot-status");
     const overlayEl = document.getElementById("boot-overlay");
@@ -240,6 +244,7 @@
 
     async function boot() {
       try {
+        const { default: init, WebHandle } = await import("./pkg/keybr_app.js");
         await init();
         const handle = new WebHandle();
         await handle.start(canvas);
@@ -261,7 +266,7 @@
           }
         });
       } catch (err) {
-        console.error("keybr-rs WASM boot error:", err);
+        console.error("Kayber WASM boot error:", err);
         statusEl.textContent = "Failed to start WebAssembly app: " + err;
       }
     }

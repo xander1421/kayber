@@ -16,18 +16,14 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let mut ads_changed = false;
     let mut preview_sound = false;
 
-    centered_scroll_page(ui, SHELL_MAX_W, |ui| {
+    centered_scroll_page(ui, app.page, SHELL_MAX_W, |ui| {
         // Rebalanced 2-column layout (matched heights, aligned egui::Grid forms)
         ui.columns(2, |cols| {
             // Left Column: Identity, Theme, Learning & 3D FX Tuner
             card_frame(&mut cols[0], palette.hud_frame(), |ui| {
                 ui.set_min_height(430.0);
                 ui.label(
-                    RichText::new("IDENTITY & VISUAL WORLD")
-                        .monospace()
-                        .strong()
-                        .size(13.0)
-                        .color(palette.accent_primary),
+                    RichText::new("Profile").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                 );
                 ui.add_space(8.0);
 
@@ -37,14 +33,14 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         .num_columns(2)
                         .spacing([12.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Player Handle:").monospace().size(11.5).color(palette.text_secondary));
+                            ui.label(RichText::new("Name").size(12.0).color(palette.text_secondary));
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.profile.settings.player_name)
                                     .desired_width(195.0),
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new("Speed Unit:").monospace().size(11.5).color(palette.text_secondary));
+                            ui.label(RichText::new("Speed unit").size(12.0).color(palette.text_secondary));
                             ui.horizontal(|ui| {
                                 ui.selectable_value(&mut app.profile.settings.speed_unit, SpeedUnit::Wpm, "WPM");
                                 ui.selectable_value(&mut app.profile.settings.speed_unit, SpeedUnit::Cpm, "CPM");
@@ -54,7 +50,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 });
 
                 ui.add_space(8.0);
-                ui.label(RichText::new("THEME PALETTE").monospace().size(11.0).color(palette.accent_secondary));
+                ui.label(RichText::new("Theme").size(12.0).color(palette.accent_secondary));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for theme in ThemeId::ALL {
@@ -85,36 +81,32 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 ui.separator();
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("MOTOR-LEARNING & 3D ENGINE FX")
-                        .monospace()
-                        .strong()
-                        .size(12.5)
-                        .color(palette.accent_secondary),
+                    RichText::new("Practice and effects").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                 );
                 ui.add_space(6.0);
                 let fx = &mut app.profile.settings.cyber_fx;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("FX Intensity:").monospace().size(11.0));
+                    ui.label(RichText::new("Effect intensity").size(12.0));
                     ui.add(egui::Slider::new(&mut fx.fx_intensity, 0.0..=1.0));
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut fx.sound_enabled, "Tactile Synth Audio (Desktop + Web)");
-                    ui.checkbox(&mut fx.flight_focus, "Flight Focus Dimming");
-                    ui.checkbox(&mut fx.post_lesson_rest, "10s Micro-Consolidation Rest");
-                    ui.checkbox(&mut fx.adaptive_scaffolding, "Fade Mastered Key Cues");
-                    ui.checkbox(&mut fx.mastery_blank_caps, "Mastery Blank Keycaps");
-                    ui.checkbox(&mut fx.finger_guides, "3D Holo Finger Guide Arcs");
-                    ui.checkbox(&mut fx.gpu_shader_bg, "GPU Studio Backdrop Shader");
-                    ui.checkbox(&mut fx.show_heatmap_on_deck, "Heatmap Overlay on Deck");
-                    ui.checkbox(&mut fx.particles, "3D Spark Particles");
-                    ui.checkbox(&mut fx.shockwaves, "Shockwave Rings");
-                    ui.checkbox(&mut fx.camera_recoil, "Keystroke Camera Recoil");
-                    ui.checkbox(&mut fx.error_glitch, "Error Peripheral Wash");
+                    ui.checkbox(&mut fx.sound_enabled, "Key sounds");
+                    ui.checkbox(&mut fx.flight_focus, "Dim controls while typing");
+                    ui.checkbox(&mut fx.post_lesson_rest, "Rest 10 seconds between lessons");
+                    ui.checkbox(&mut fx.adaptive_scaffolding, "Fade hints for mastered keys");
+                    ui.checkbox(&mut fx.mastery_blank_caps, "Hide labels on mastered keys");
+                    ui.checkbox(&mut fx.finger_guides, "Finger guides");
+                    ui.checkbox(&mut fx.gpu_shader_bg, "Animated background");
+                    ui.checkbox(&mut fx.show_heatmap_on_deck, "Keyboard heatmap");
+                    ui.checkbox(&mut fx.particles, "Key sparks");
+                    ui.checkbox(&mut fx.shockwaves, "Ripple effect");
+                    ui.checkbox(&mut fx.camera_recoil, "Camera movement on keypress");
+                    ui.checkbox(&mut fx.error_glitch, "Flash on mistakes");
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Switch SFX:").monospace().size(11.0).color(palette.text_secondary));
+                    ui.label(RichText::new("Switch sound").size(12.0).color(palette.text_secondary));
                     for sp in SoundProfile::ALL {
                         if ui
                             .selectable_value(&mut fx.sound_profile, sp, sp.label())
@@ -123,7 +115,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                             preview_sound = true;
                         }
                     }
-                    if ui.button(RichText::new("TEST").monospace().size(10.5)).clicked() {
+                    if ui.button(RichText::new("Test").size(12.0)).clicked() {
                         preview_sound = true;
                     }
                 });
@@ -140,20 +132,16 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             cols[1].vertical(|ui| {
                 card_frame(ui, palette.hud_frame(), |ui| {
                     ui.label(
-                        RichText::new("3D HARDWARE DECKS & COLORWAY STUDIO")
-                            .monospace()
-                            .strong()
-                            .size(13.0)
-                            .color(palette.accent_primary),
+                        RichText::new("Keyboard and colors").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                     );
                     ui.add_space(6.0);
+                    app.detector.controls(ui, &mut app.profile.settings.cyber_fx);
                     ui.horizontal_wrapped(|ui| {
+                        let fx = &mut app.profile.settings.cyber_fx;
                         for deck in DeckModelId::ALL {
-                            ui.selectable_value(
-                                &mut app.profile.settings.cyber_fx.deck_model,
-                                deck,
-                                deck.label(),
-                            );
+                            if ui.selectable_label(fx.active_deck() == deck, deck.label()).clicked() {
+                                fx.select_deck(deck);
+                            }
                         }
                     });
                     ui.add_space(6.0);
@@ -169,11 +157,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 #[cfg(target_arch = "wasm32")]
                 card_frame(ui, palette.hud_frame(), |ui| {
                     ui.label(
-                        RichText::new("WEB AD SLOTS CONFIG")
-                            .monospace()
-                            .strong()
-                            .size(12.5)
-                            .color(palette.accent_secondary),
+                        RichText::new("Web ad slots").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
@@ -230,11 +214,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 #[cfg(not(target_arch = "wasm32"))]
                 card_frame(ui, palette.hud_frame(), |ui| {
                     ui.label(
-                        RichText::new("RENDER & ENGINE DIAGNOSTICS")
-                            .monospace()
-                            .strong()
-                            .size(12.5)
-                            .color(palette.accent_secondary),
+                        RichText::new("Performance").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -296,11 +276,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         // Local Data Export / Import (JSON + Compact Binary .kbr Hex) & Full Reset
         card_frame(ui, palette.hud_frame(), |ui| {
             ui.label(
-                RichText::new("LOCAL STORAGE · EXPORT / IMPORT (JSON & COMPACT .KBR BINARY)")
-                    .monospace()
-                    .strong()
-                    .size(13.0)
-                    .color(palette.accent_secondary),
+                RichText::new("Import and export").font(crate::theme::ui_semibold(14.0)).color(palette.text_primary),
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
