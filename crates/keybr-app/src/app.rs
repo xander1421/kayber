@@ -540,6 +540,7 @@ impl KeybrApp {
         };
         app.profile.book_word_cursor = book_cursor;
         app.profile.custom_word_cursor = custom_cursor;
+        #[cfg(target_arch = "wasm32")]
         app.sync_web_ads_bridge();
         app
     }
@@ -775,17 +776,14 @@ impl KeybrApp {
         self.race_was_pb = false;
     }
 
-    /// Push Web Ad Slot settings into `web/ads.js` DOM controller on WebAssembly builds.
+    #[cfg(target_arch = "wasm32")]
     pub fn sync_web_ads_bridge(&self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast;
-            if let Ok(json) = serde_json::to_string(&self.profile.settings.ads) {
-                if let Some(win) = web_sys::window() {
-                    if let Ok(func_val) = js_sys::Reflect::get(&win, &"__keybrSetAdsConfig".into()) {
-                        if let Ok(func) = func_val.dyn_into::<js_sys::Function>() {
-                            let _ = func.call1(&win, &json.into());
-                        }
+        use wasm_bindgen::JsCast;
+        if let Ok(json) = serde_json::to_string(&self.profile.settings.ads) {
+            if let Some(win) = web_sys::window() {
+                if let Ok(func_val) = js_sys::Reflect::get(&win, &"__keybrSetAdsConfig".into()) {
+                    if let Ok(func) = func_val.dyn_into::<js_sys::Function>() {
+                        let _ = func.call1(&win, &json.into());
                     }
                 }
             }

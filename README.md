@@ -2,6 +2,8 @@
 
 Kayber is an independent Rust typing trainer for native desktop and WebAssembly. It uses adaptive lessons and renders 3D keyboards with OpenGL or WebGL2.
 
+**The Linux, macOS and Windows clients are free and ad-free.** No subscription is needed to practise on your own machine. Lessons, keyboard rendering and progress tracking run locally. Advertising support is compiled only for the web version and is off by default.
+
 [Race online](https://www.alexpruteanu.cloud/kayber/#race) or choose **Race** in the navigation. Create a private room, copy the invitation and start when everyone has joined. See [room setup and load testing](rooms/README.md).
 
 Analytics shows all-time and daily performance, a keyboard map of attempts and misses, and a separate 3D confidence view. Personal scores and progress are local to each browser or installation. There is no global leaderboard or account sync.

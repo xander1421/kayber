@@ -224,7 +224,7 @@ impl Default for LessonSettings {
     }
 }
 
-/// Configurable ad banner slots matching keybr.com's layout (`970x90` top + `160x600` left).
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdSlotSettings {
     pub enabled: bool,
@@ -234,10 +234,9 @@ pub struct AdSlotSettings {
     pub left_slot_id: String,
     pub provider_script_url: String,
     pub show_placeholder_in_local_mode: bool,
-    #[serde(default)]
-    pub show_desktop_preview: bool,
 }
 
+#[cfg(target_arch = "wasm32")]
 impl Default for AdSlotSettings {
     fn default() -> Self {
         Self {
@@ -248,7 +247,6 @@ impl Default for AdSlotSettings {
             left_slot_id: "keybr_160x600_Left".to_string(),
             provider_script_url: String::new(),
             show_placeholder_in_local_mode: false,
-            show_desktop_preview: false,
         }
     }
 }
@@ -572,6 +570,8 @@ pub struct AppSettings {
     pub lesson: LessonSettings,
     pub input: InputConfig,
     pub cyber_fx: CyberFxSettings,
+    #[cfg(target_arch = "wasm32")]
+    #[serde(default)]
     pub ads: AdSlotSettings,
     pub bot_race_wpm: f64,
 }
@@ -586,6 +586,7 @@ impl Default for AppSettings {
             lesson: LessonSettings::default(),
             input: InputConfig::default(),
             cyber_fx: CyberFxSettings::default(),
+            #[cfg(target_arch = "wasm32")]
             ads: AdSlotSettings::default(),
             bot_race_wpm: 55.0,
         }

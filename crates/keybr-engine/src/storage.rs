@@ -280,6 +280,20 @@ mod tests {
     use super::*;
     use crate::result::{CharSample, Histogram};
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_drops_legacy_ads_and_keeps_progress() {
+        let mut profile = ProfileState::default();
+        profile.results.push(dummy_result(200.0, 0.98, 0));
+        let mut legacy = serde_json::to_value(&profile).unwrap();
+        legacy["settings"]["ads"] = serde_json::json!({"enabled": true, "show_desktop_preview": true});
+
+        let loaded = ProfileState::from_json(&legacy.to_string()).unwrap();
+        let saved = serde_json::to_value(loaded).unwrap();
+        assert_eq!(saved["results"], legacy["results"]);
+        assert!(saved["settings"].get("ads").is_none());
+    }
+
     fn dummy_result(speed_cpm: f64, accuracy: f64, day_offset: i64) -> TypingResult {
         TypingResult {
             layout: LayoutId::QwertyUs,
