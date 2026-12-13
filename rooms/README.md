@@ -68,7 +68,9 @@ cargo run --release --locked --manifest-path rooms/quic/Cargo.toml
 
 Share the same event URL with everyone on a configured host. Entries open five minutes before the start and close at the start. KAYBER_MAX_CONNECTIONS defaults to 128 with a maximum setting of 100000. Each admission consumes one event slot, including a disconnect. Reconnecting does not recover a slot. Unfinished entries retain their last position. No automatic scaling, persistence or cross-host coordination is provided.
 
-One atomic byte stores each racer's position. The lobby refreshes changed attendance at five-second intervals and the browser runs the countdown. Once per second during a race, a single scan records positions, the leader and the number ahead at each position. The server sends that snapshot in groups spaced 10 ms apart. At maximum group count the last group receives the same ranking up to 790 ms later, before network delay. If position, rank, leader and attendance are unchanged, the server skips repeat datagrams for up to two ticks. It refreshes on the third tick to recover from lost updates. The reliable finish bypasses this filter.
+One atomic byte stores each racer's position. The lobby refreshes changed attendance at five-second intervals and the browser runs the countdown. Once per second during a race, a single scan records positions, the leader and the number ahead at each position. On valid input the server sends any pending result from that frozen snapshot immediately. This gives QUIC the opportunity to include the result with its acknowledgement. A scheduled pass covers idle players and late inputs. Both paths check the last successful send under the same lock, so the second path skips a result already queued for that tick.
+
+Fallback groups run 10 ms apart for up to 790 ms per snapshot. Each player has a regular group. When the next input is expected later in the same window, the server can defer the fallback to the first group at least 1,050 ms after the last input. This allows 50 ms of jitter. A group stops accepting deferred players once it reaches twice the normal group size. Players still receive the same snapshot regardless of group. If position, rank, leader and attendance are unchanged, the server skips repeat datagrams for up to two ticks. It refreshes on the third tick to recover from lost updates. The reliable finish bypasses this filter.
 
 Equal progress shares a provisional rank. Finish order uses an atomic counter. Player updates are throttled to once per second plus the reliable finish message. Each racer sees personal rank and the leader. There is no broadcast of a complete player list.
 
@@ -84,7 +86,7 @@ For the ten-browser room check, start both local servers in private-room mode. W
 
 Run `RACERS=1000 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture` on a development host. Start with 128 on a smaller machine. The test binds both endpoints to ephemeral IPv4 loopback ports, pins a new certificate, and exercises the production session handler and scheduled audience protocol. It requires no credentials or remote deployment.
 
-The harness permits 1–20,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. A separate process drives simulated clients. Each client sends one new position per second for eight seconds by default. Set `RACE_UPDATES=60` for a minute of progress. Values from 8 to 90 keep every simulated position short of the finish line. All clients attempt a reliable finish two seconds after the progress interval. The test requires every participant admitted and active through the progress interval, every finish acknowledged with a distinct place from 1 through N, and at least 99% of intermediate positions observed. A missing progress datagram can be superseded by the next update. A missing finish fails the run.
+The harness permits 1–20,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. A separate process drives simulated clients. Each client sends one new position per second for eight seconds by default. Set `RACE_UPDATES=60` for a minute of progress. Values from 8 to 90 keep every simulated position short of the finish line. All clients attempt a reliable finish two seconds after the progress interval. The test requires every participant admitted and active through the progress interval, every finish acknowledged with a distinct place from 1 through N, and at least 99% of intermediate positions observed. A missing progress datagram can be superseded by the next update. A missing finish fails the run. The harness rejects duplicate standings ticks per player while allowing reordered ticks. Mean echo time runs from a position’s scheduled send time to its first appearance in a received snapshot. This includes client scheduling and the wait for the next ranking. Missing positions are counted separately.
 
 Linux reports server peak resident memory through completion and server CPU seconds separately for the last ten lobby seconds (when available) and the chosen progress interval. Divide by the length of each sample to get average cores. The join percentile includes time spent waiting for the handshake gate.
 
@@ -128,3 +130,20 @@ Two version 2 runs with 20,000 simulated clients on the same Ryzen host used the
 | 2 | 7.78 s | 0.872 | 1,542 MiB | 1,195,724 / 1,200,000 | 20,000 |
 
 Compared with the one-worker version 1 run, version 2 joined faster and used more memory. Active CPU was similar. Both runs returned all final positions, although some intermediate positions were missed. The second run showed no kernel socket drops in the sampled counters. Snapshot timing can skip a position even when all datagrams arrive.
+
+#### Adaptive audience delivery
+
+The current server uses two Tokio workers plus the UDP receive thread. The ranking task sends scheduled results directly, so a tick no longer wakes every session to poll its reliable stream. A weak connection reference lets the roster outlive a disconnect. The reliable finish and the round deadline work independently of standings delivery.
+
+The sustained command above ran on the same host with 20,000 encrypted loopback clients and 60 seconds of active racing. CPU seconds cover only the server during that interval. All rows confirmed 20,000 unique finishes. The original and single-worker adaptive rows failed the 99% position check. The first row predates the echo timer. The control row runs the original delivery code on the single-worker Tokio multithread runtime.
+
+| Server | CPU seconds | p95 join | Peak RSS | Positions of 1,200,000 | Mean echo |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original (bf69f1d) | 51.67 | 8.32 s | 1,492 MiB | 1,187,758 | unmeasured |
+| Original delivery, one worker | 51.06 | 9.00 s | 1,468 MiB | 1,194,173 | 971 ms |
+| Early reply, fixed fallback, one worker | 45.13 | 9.09 s | 1,547 MiB | 1,198,938 | 881 ms |
+| Adaptive fallback, one worker | 38.12 | 8.80 s | 1,444 MiB | 1,185,524 | 1,009 ms |
+| Adaptive fallback, two workers, run 1 | 37.73 | 5.39 s | 1,523 MiB | 1,200,000 | 995 ms |
+| Adaptive fallback, two workers, run 2 | 38.35 | 5.43 s | 1,515 MiB | 1,200,000 | 995 ms |
+
+Across the last two runs, active server CPU averaged 0.634 cores and p95 join averaged 5.41 seconds. Peak RSS increased by 23–31 MiB over the original run. Mean echo grew by about 24 ms relative to the control. Simulated clients send regularly once per second, which favors adaptive scheduling. Real typing pauses, network jitter and host contention may change the results. Neither run establishes a production capacity limit.

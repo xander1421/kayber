@@ -12,7 +12,7 @@ fn update_count() -> Result<usize> {
     Ok(updates)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual local load test"]
 async fn loopback_audience() -> Result<()> {
     let n: usize = env::var("RACERS")
@@ -192,6 +192,8 @@ async fn audience_clients() -> Result<()> {
             drop(permit);
             let send_at = start + Duration::from_millis(200 + (i % 500) as u64);
             let mut seen = [false; 90];
+            let mut ticks = [false; 486];
+            let mut response = Duration::ZERO;
             let mut sent = 0;
             let mut received = 0;
             loop {
@@ -209,8 +211,16 @@ async fn audience_clients() -> Result<()> {
                   msg=conn.receive_datagram()=>{
                      let bytes=msg?;
                      ensure!(bytes.len()==8);
-                     let pos=bytes[2] as usize;
-                     if (1..=updates).contains(&pos) {seen[pos-1]=true}
+                     // Scheduled and early delivery must never emit the same tick twice.
+                     // Allow out-of-order datagrams.
+                     let tick = (u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3fff) as usize;
+                     ensure!((1..ticks.len()).contains(&tick) && !ticks[tick]);
+                     ticks[tick] = true;
+                     let pos = bytes[2] as usize;
+                     if (1..=updates).contains(&pos) && !seen[pos-1] {
+                         seen[pos-1] = true;
+                         response += (send_at + Duration::from_secs((pos-1) as u64)).elapsed();
+                     }
                      if pos>0 {received+=1;}
                   }
                 }
@@ -225,6 +235,7 @@ async fn audience_clients() -> Result<()> {
                 joined,
                 seen.into_iter().filter(|p| *p).count(),
                 received,
+                response,
                 place,
             ))
         });
@@ -233,16 +244,18 @@ async fn audience_clients() -> Result<()> {
     let mut places = vec![false; n];
     let mut times = Vec::new();
     let mut distinct = 0;
+    let mut response = Duration::ZERO;
     let mut received = 0;
     let mut failures = 0;
     timeout(Duration::from_secs(12), async {
         while let Some(job) = jobs.join_next().await {
             match job {
-                Ok(Ok((time, seen, packets, place))) => {
+                Ok(Ok((time, seen, packets, latency, place))) => {
                     assert!(!places[place - 1], "duplicate place {place}");
                     places[place - 1] = true;
                     times.push(time);
                     distinct += seen;
+                    response += latency;
                     received += packets;
                 }
                 err => {
@@ -256,6 +269,10 @@ async fn audience_clients() -> Result<()> {
     })
     .await?;
     times.sort_unstable();
+    eprintln!(
+        "mean scheduled position to first echo: {:?}",
+        response.checked_div(distinct as u32)
+    );
     eprintln!(
         "requested={n} confirmed_finishes={} failures={failures} echoed_positions={distinct}/{} datagrams_received={received} p95_join_from_launch={:?}",
         times.len(),

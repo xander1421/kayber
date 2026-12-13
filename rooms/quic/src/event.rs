@@ -1,8 +1,8 @@
 // A scheduled audience race. One fixed roster, no per-player fan-out or database.
 use super::*;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::watch;
 
 const MAX: usize = 100_000;
 const WINDOW: Duration = Duration::from_secs(300);
@@ -13,8 +13,71 @@ pub struct Event {
     slots: Box<[AtomicU8]>,
     joined: AtomicU32,
     finished: AtomicU32,
-    boards: Box<[watch::Sender<Arc<Board>>]>,
+    broadcast: Mutex<Broadcast>,
 }
+
+#[derive(Default)]
+struct Recipient {
+    conn: Weak<Connection>,
+    binary: bool,
+    progress_ms: u32,
+    last_sent: [u8; 13],
+}
+
+struct Broadcast {
+    board: Board,
+    recipients: Box<[Recipient]>,
+}
+
+const GROUP_MS: u64 = 10;
+impl Broadcast {
+    // A progress message and its scheduled fallback can both reach this path.
+    // Check and record delivery under one short lock, never across an await.
+    fn send(&mut self, index: usize) {
+        let Some(&pos) = self.board.positions.get(index) else {
+            return;
+        };
+        let packet = self.board.packet(pos);
+        let recipient = &mut self.recipients[index];
+        if !needs_update(&recipient.last_sent, &packet) {
+            return;
+        }
+        let Some(conn) = recipient.conn.upgrade() else {
+            return;
+        };
+        let data = if recipient.binary {
+            &self.board.compact[pos as usize][..]
+        } else {
+            &packet[..]
+        };
+        if conn.send_datagram(data).is_ok() {
+            recipient.last_sent = packet;
+        }
+    }
+
+    fn schedule(&self, batches: &mut [Vec<usize>], now_ms: u32) {
+        let groups = batches.len();
+        let n = self.board.positions.len();
+        let limit = n.div_ceil(groups) * 2;
+        for (i, recipient) in self.recipients[..n].iter().enumerate() {
+            let usual = i % groups;
+            // Expect the next input one second later, plus 50 ms of jitter.
+            // Keep idle clients on their usual schedule and bound extra work
+            // per group if many people type in sync.
+            let last = recipient.progress_ms;
+            let due = (last + 1050)
+                .saturating_sub(now_ms)
+                .div_ceil(GROUP_MS as u32) as usize;
+            let group = if last != 0 && due > usual && due < groups && batches[due].len() < limit {
+                due
+            } else {
+                usual
+            };
+            batches[group].push(i);
+        }
+    }
+}
+
 struct Board {
     positions: Box<[u8]>,
     packets: [[u8; 13]; 256],
@@ -94,7 +157,7 @@ impl Event {
         let passages: Vec<&str> = serde_json::from_str(include_str!("../../passages.json"))?;
         let text = passages[seconds as usize % passages.len()];
         ensure!(text.is_ascii() && (3..256).contains(&text.len()));
-        let empty = Arc::new(Board::scan(&[], 0));
+        let groups = cap.div_ceil(256).clamp(1, 80);
         let e = Arc::new(Self {
             path: format!("event/{seconds}"),
             start: Instant::now() + wait,
@@ -102,9 +165,10 @@ impl Event {
             slots: (0..cap).map(|_| AtomicU8::new(0)).collect(),
             joined: AtomicU32::new(0),
             finished: AtomicU32::new(0),
-            boards: (0..cap.div_ceil(256).clamp(1, 80))
-                .map(|_| watch::channel(empty.clone()).0)
-                .collect(),
+            broadcast: Mutex::new(Broadcast {
+                board: Board::scan(&[], 0),
+                recipients: (0..cap).map(|_| Recipient::default()).collect(),
+            }),
         });
         let event = e.clone();
         tokio::spawn(async move {
@@ -112,6 +176,7 @@ impl Event {
             let remaining = event.start.saturating_duration_since(Instant::now());
             let first = event.start - WINDOW.min(Duration::from_secs(remaining.as_secs()));
             let mut cadence = tokio::time::interval_at(first.into(), Duration::from_secs(1));
+            let mut batches = vec![Vec::new(); groups];
             let mut last_count = 0;
             cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             for tick in 1..=485 {
@@ -127,24 +192,37 @@ impl Event {
                     }
                     last_count = n;
                 }
-                if now.into_std() >= event.start && event.finished.load(Relaxed) as usize == n {
+                if ended
+                    || (now.into_std() >= event.start && event.finished.load(Relaxed) as usize == n)
+                {
                     break;
                 }
-                if n > 0 {
-                    // One shared ranking. Pace fan-out to avoid a burst of simultaneous QUIC ACKs.
-                    let board = Arc::new(Board::scan(&event.slots[..n], tick));
-                    for (group, tx) in event.boards.iter().enumerate() {
-                        if group > 0 && !ended {
-                            tokio::time::sleep_until(
-                                now + Duration::from_millis(10 * group as u64),
-                            )
-                            .await;
-                        }
-                        tx.send_replace(board.clone());
+                // Send directly from the ranking task. Waking every game task here
+                // also polls thousands of idle reliable streams on each tick.
+                let board = Board::scan(&event.slots[..n], tick);
+                let ms = now
+                    .into_std()
+                    .saturating_duration_since(event.start)
+                    .as_millis() as u32;
+                {
+                    let mut broadcast = event.broadcast.lock().unwrap();
+                    broadcast.board = board;
+                    broadcast.schedule(&mut batches, ms);
+                }
+                for (group, batch) in batches.iter_mut().enumerate() {
+                    if batch.is_empty() {
+                        continue;
                     }
-                }
-                if ended {
-                    break;
+                    if group > 0 {
+                        tokio::time::sleep_until(
+                            now + Duration::from_millis(GROUP_MS * group as u64),
+                        )
+                        .await;
+                    }
+                    let mut broadcast = event.broadcast.lock().unwrap();
+                    for i in batch.drain(..) {
+                        broadcast.send(i);
+                    }
                 }
             }
         });
@@ -168,9 +246,18 @@ impl Event {
             conn.close(1u32.into(), b"Event full");
             return Ok(());
         };
-        let slot = &self.slots[index as usize];
-        let mut updates = self.boards[index as usize % self.boards.len()].subscribe();
-        let mut last_sent = [0; 13];
+        let index = index as usize;
+        let slot = &self.slots[index];
+        // The roster must not keep disconnected players' QUIC connections alive.
+        let conn = Arc::new(conn);
+        self.broadcast.lock().unwrap().recipients[index] = Recipient {
+            conn: Arc::downgrade(&conn),
+            binary,
+            ..Recipient::default()
+        };
+        let deadline = (self.start + ROUND).into();
+        let timer = tokio::time::sleep_until(deadline);
+        tokio::pin!(timer);
         let mut seq = 0;
         let mut count = 0;
         let mut window = Instant::now();
@@ -179,11 +266,14 @@ impl Event {
         let mut publish = true;
         loop {
             if publish {
-                let (tick, leader) = {
-                    let board = updates.borrow_and_update();
-                    (board.tick, board.leader)
-                };
                 let ended = self.start.elapsed() >= ROUND || finish > 0;
+                let (tick, leader) = {
+                    let mut broadcast = self.broadcast.lock().unwrap();
+                    if ended {
+                        broadcast.recipients[index].conn = Weak::new();
+                    }
+                    (broadcast.board.tick, broadcast.board.leader)
+                };
                 let elapsed = if self.start > Instant::now() {
                     -(self
                         .start
@@ -222,29 +312,12 @@ impl Event {
                 publish = false;
             }
             let (data, reliable) = tokio::select! {
-                _=conn.closed()=>break,
-                changed=updates.changed()=>{
-                    changed?;
-                    if self.start.elapsed()>=ROUND {publish=true;continue}
-                    let (packet, compact) = {
-                        let board = updates.borrow_and_update();
-                        // A connection can join after this snapshot was taken.
-                        let Some(&pos) = board.positions.get(index as usize) else { continue };
-                        (board.packet(pos), board.compact[pos as usize])
-                    };
-                    if needs_update(&last_sent, &packet) {
-                        conn.send_datagram(if binary { &compact[..] } else { &packet[..] })?;
-                        last_sent = packet;
-                    }
-                    continue
+                biased;
+                _ = &mut timer => {
+                    publish = true;
+                    continue;
                 }
-                op=rx.read_u8()=>{
-                    ensure!(op?==3);
-                    let mut packet=[0;4];
-                    rx.read_exact(&mut packet).await?;
-                    (packet,true)
-                }
-                d=conn.receive_datagram()=>{
+                d = conn.receive_datagram() => {
                     let d=d?;
                     if binary {
                         let [lo,hi,pos] = <[u8;3]>::try_from(&d[..])?;
@@ -252,6 +325,15 @@ impl Event {
                     } else {
                         (<[u8;4]>::try_from(&d[..])?,false)
                     }
+                }
+                op = rx.read_u8() => {
+                    ensure!(op? == 3);
+                    let mut packet = [0; 4];
+                    match tokio::time::timeout_at(deadline, rx.read_exact(&mut packet)).await {
+                        Ok(result) => { result?; }
+                        Err(_) => { publish = true; continue; }
+                    }
+                    (packet, true)
                 }
             };
             if window.elapsed().as_secs() > 0 {
@@ -283,14 +365,45 @@ impl Event {
             }
             slot.store(pos, Relaxed);
             seq = serial;
+            if !reliable {
+                let mut broadcast = self.broadcast.lock().unwrap();
+                broadcast.recipients[index].progress_ms = elapsed.as_millis() as u32;
+                // Send the frozen result early if still pending. QUIC can carry
+                // it with the ACK. The scheduled pass covers idle players.
+                broadcast.send(index);
+            }
         }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fallback_is_bounded_and_covers_each_player_once() {
+        let slots = [0; 80].map(AtomicU8::new);
+        let mut broadcast = Broadcast {
+            board: Board::scan(&slots, 2),
+            recipients: (0..80).map(|_| Recipient::default()).collect(),
+        };
+        let mut batches = vec![Vec::new(); 8];
+        // Most players expect the same next input, one is idle and one
+        // would exceed the last group. Both retain their usual deadline.
+        for r in &mut broadcast.recipients[2..] {
+            r.progress_ms = 1010;
+        }
+        broadcast.recipients[1].progress_ms = 1500;
+        broadcast.schedule(&mut batches, 2000);
+        assert!(batches[0].contains(&0));
+        assert!(batches[1].contains(&1));
+        assert!(batches[6].contains(&2));
+        assert!(batches[7].contains(&7));
+        assert!(batches.iter().all(|batch| batch.len() <= 30));
+        let mut ids: Vec<_> = batches.into_iter().flatten().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..80).collect::<Vec<_>>());
+    }
+
     #[test]
     fn ranks_ties_and_packet_size() {
         let slots = [3, 1, 3, 0, 2].map(AtomicU8::new);

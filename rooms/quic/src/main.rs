@@ -435,7 +435,7 @@ async fn race_endpoint(
 }
 
 // Keep QUIC tasks near the shared socket instead of waking every CPU on the host.
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let local = env::var_os("KAYBER_CERT").is_none();
     let identity = if local {
