@@ -455,7 +455,7 @@ async fn main() -> Result<()> {
     let cap = env::var("KAYBER_MAX_CONNECTIONS")
         .unwrap_or_else(|_| "128".into())
         .parse::<usize>()?;
-    ensure!((1..=100_000).contains(&cap));
+    ensure!((1..=event::MAX).contains(&cap));
     let permits = Arc::new(tokio::sync::Semaphore::new(cap));
     let event = event::Event::schedule(cap)?;
     let lobby = Shared::default();

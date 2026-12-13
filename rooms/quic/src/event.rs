@@ -4,7 +4,7 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX: usize = 100_000;
+pub(super) const MAX: usize = 100_000;
 const WINDOW: Duration = Duration::from_secs(300);
 pub struct Event {
     pub path: String,
@@ -30,6 +30,10 @@ struct Broadcast {
 }
 
 const GROUP_MS: u64 = 10;
+fn group_count(cap: usize) -> usize {
+    cap.div_ceil(256).clamp(1, 80)
+}
+
 impl Broadcast {
     // A progress message and its scheduled fallback can both reach this path.
     // Check and record delivery under one short lock, never across an await.
@@ -157,7 +161,7 @@ impl Event {
         let passages: Vec<&str> = serde_json::from_str(include_str!("../../passages.json"))?;
         let text = passages[seconds as usize % passages.len()];
         ensure!(text.is_ascii() && (3..256).contains(&text.len()));
-        let groups = cap.div_ceil(256).clamp(1, 80);
+        let groups = group_count(cap);
         let e = Arc::new(Self {
             path: format!("event/{seconds}"),
             start: Instant::now() + wait,
@@ -460,23 +464,47 @@ mod tests {
     }
 
     #[test]
-    fn hundred_thousand_racers() {
-        let slots: Vec<_> = (0..MAX).map(|_| AtomicU8::new(0)).collect();
-        let start = Instant::now();
-        for tick in 1..=180 {
-            for (i, s) in slots.iter().enumerate() {
-                s.store(((i + tick) % 100) as u8, Relaxed)
+    fn audience_capacity() {
+        for n in [50_000, 100_000] {
+            let slots: Vec<_> = (0..n).map(|_| AtomicU8::new(0)).collect();
+            let mut broadcast = Broadcast {
+                board: Board::scan(&[], 0),
+                recipients: (0..n).map(|_| Recipient::default()).collect(),
+            };
+            let mut batches = vec![Vec::new(); group_count(n)];
+            let mut seen = vec![0; n];
+            let start = Instant::now();
+            for tick in 1..=180u16 {
+                let now = u32::from(tick) * 1000;
+                for (i, slot) in slots.iter().enumerate() {
+                    slot.store(((i + tick as usize) % 100) as u8, Relaxed);
+                    broadcast.recipients[i].progress_ms = now - 800 + (i % 500) as u32;
+                }
+                broadcast.board = Board::scan(&slots, tick);
+                broadcast.schedule(&mut batches, now);
+                let mut count = 0;
+                for batch in &mut batches {
+                    for i in batch.drain(..) {
+                        assert_ne!(seen[i], tick);
+                        seen[i] = tick;
+                        count += 1;
+                        let pos = broadcast.board.positions[i] as usize;
+                        let p = broadcast.board.compact[pos];
+                        let rank = u16::from_le_bytes([p[4], p[5]]) as usize
+                            | ((p[1] as usize & 64) << 10);
+                        let crowd = u16::from_le_bytes([p[6], p[7]]) as usize
+                            | ((p[1] as usize & 128) << 9);
+                        assert_eq!(rank, 1 + (99 - pos) * (n / 100));
+                        assert_eq!(crowd, n);
+                    }
+                }
+                assert_eq!(count, n);
             }
-            let b = Board::scan(&slots, tick as u16);
-            assert_eq!(&b.packet(1)[5..9], &98_001u32.to_le_bytes());
-            for s in &slots {
-                std::hint::black_box(b.packet(s.load(Relaxed)));
-            }
+            eprintln!(
+                "{n} players, 180 in-memory ranking and scheduling ticks: {:?}",
+                start.elapsed()
+            );
         }
-        eprintln!(
-            "180 ticks, 100k players, including packet construction: {:?}",
-            start.elapsed()
-        );
     }
 }
 

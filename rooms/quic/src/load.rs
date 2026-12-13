@@ -18,7 +18,7 @@ async fn loopback_audience() -> Result<()> {
     let n: usize = env::var("RACERS")
         .unwrap_or_else(|_| "128".into())
         .parse()?;
-    ensure!((1..=20000).contains(&n));
+    ensure!((1..=MAX).contains(&n));
     let updates = update_count()?;
     let identity = Identity::self_signed(["127.0.0.1"])?;
     let pin = identity.certificate_chain().as_slice()[0].hash();
@@ -150,7 +150,7 @@ async fn read_state(rx: &mut wtransport::RecvStream) -> Result<Vec<u8>> {
 #[ignore = "spawned by loopback_audience"]
 async fn audience_clients() -> Result<()> {
     let n: usize = env::var("RACERS")?.parse()?;
-    ensure!((1..=20000).contains(&n));
+    ensure!((1..=MAX).contains(&n));
     let updates = update_count()?;
     let port: u16 = env::var("TEST_PORT")?.parse()?;
     let seconds: u64 = env::var("TEST_START")?.parse()?;
