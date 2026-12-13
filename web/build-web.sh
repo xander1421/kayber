@@ -36,6 +36,7 @@ cp "$ROOT_DIR/packaging/keybr-rs.svg" "$DIST_DIR/keybr-rs.svg"
 cp "$ROOT_DIR/web/index.html" "$DIST_DIR/index.html"
 cp "$ROOT_DIR/web/ads.js" "$DIST_DIR/ads.js"
 cp "$ROOT_DIR/web/rooms.js" "$DIST_DIR/rooms.js"
+cp "$ROOT_DIR/web/support.js" "$DIST_DIR/support.js"
 
 echo "Done! Serve locally with:"
 echo "  python3 -m http.server 8080 --bind 127.0.0.1 --directory \"$DIST_DIR\""

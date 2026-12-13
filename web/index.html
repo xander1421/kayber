@@ -201,6 +201,19 @@
       text-align: center;
       z-index: 30;
     }
+    #support { color-scheme:dark; background:#181b20; color:#eff1f4; width:min(480px,90vw); max-height:86dvh; border:1px solid #43464a; border-radius:12px; padding:24px; margin:auto; font:15px/1.5 system-ui; overflow:auto; }
+    #support::backdrop {background:#08090bba}
+    #support h2,#support h3 {font-weight:600;margin:0 0 6px}
+    #support h3 {font-size:16px;margin-top:22px}
+    #support p {color:#c2c8d0;margin:6px 0}
+    #support a {color:#7cddd5;text-underline-offset:3px}
+    #support a[href^="mailto:"] {display:block; margin-bottom:6px}
+    #support :is(button,input) {padding:8px 12px;border:1px solid #51565e;background:#262a30;color:inherit;border-radius:6px;margin:4px 6px 4px 0;font:inherit}
+    #support button {cursor:pointer}
+    #support button:hover {border-color:#ff9957}
+    #support input {max-width:100%;display:block}
+    #support #close {float:right;margin:0;font-size:13px}
+    #support #notice {color:#ffaf77}
   </style>
 </head>
 <body>
@@ -234,9 +247,35 @@
     </div>
   </div>
 
+  <dialog id="support" aria-labelledby="supportTitle">
+    <button id="close" aria-label="Close" autofocus>Close</button>
+    <h2 id="supportTitle">Support Kayber</h2>
+    <p>Practice, races and every keyboard layout are free. Desktop builds run locally without ads.</p>
+    <section id="purchase" hidden>
+      <p>Pro and founding supporters get encrypted progress backups, both switch and color sets, and ad-free web practice. The color pack includes the two sets only.</p>
+      <div id="plans"></div>
+      <p id="unlock"><label>License key from your receipt<input id="license" type="password" autocomplete="off"></label>
+        <button id="enter">Unlock</button></p>
+      <button id="forget" hidden>Sign out</button>
+      <section id="backup" hidden>
+        <h3>Progress backup</h3>
+        <p>Only lesson results, including key timing and errors, are encrypted and saved. Keep your passphrase safe. It cannot be recovered. Merge before saving on another device.</p>
+        <label>Backup passphrase<input id="password" type="password" autocomplete="off"></label>
+        <button id="load">Merge from cloud</button><button id="save">Save to cloud</button><button id="remove">Delete cloud backup</button>
+      </section>
+    </section>
+    <p id="notice" role="status"></p>
+    <h3>Try a keyboard</h3>
+    <p><a href="https://www.keychron.com/?ref=kayber" target="_blank" rel="sponsored noopener noreferrer">Shop Keychron ↗</a> · I may earn a commission on purchases through this link.</p>
+    <h3>Work with me</h3>
+    <p><a href="mailto:alexpruteanu@hotmail.com?subject=Kayber%20keyboard%20sponsorship">Sponsor a keyboard model</a>
+    <a href="mailto:alexpruteanu@hotmail.com?subject=Kayber%20team%20or%20classroom">Discuss a class or team</a>
+    <a href="mailto:alexpruteanu@hotmail.com?subject=Kayber%20event">Plan a tournament</a></p>
+  </dialog>
   <script src="./ads.js"></script>
   <script src="./rooms.js"></script>
   <script type="module">
+    import { installSupport } from "./support.js";
 
     const statusEl = document.getElementById("boot-status");
     const overlayEl = document.getElementById("boot-overlay");
@@ -247,6 +286,7 @@
         const { default: init, WebHandle } = await import("./pkg/keybr_app.js");
         await init();
         const handle = new WebHandle();
+        installSupport(handle);
         await handle.start(canvas);
         overlayEl.classList.add("done");
         setTimeout(() => overlayEl.remove(), 260);

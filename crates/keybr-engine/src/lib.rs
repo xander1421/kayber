@@ -10,6 +10,7 @@
 //! - Typing Test, Local Cyber-Race with AI bots + Ghost Replay, and `.kbr` binary result codec
 
 pub mod corpus;
+pub mod developer;
 pub mod keyboard;
 pub mod keymap;
 pub mod lesson;

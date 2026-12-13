@@ -1,0 +1,18 @@
+name = "kayber-support"
+main = "index.js"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+preview_urls = false
+[limits]
+cpu_ms = 10
+
+[vars]
+DODO_PAYMENTS_ENVIRONMENT = "test_mode"
+
+[[durable_objects.bindings]]
+name = "BACKUPS"
+class_name = "ProfileBackup"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProfileBackup"]

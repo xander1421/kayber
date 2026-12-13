@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 use crate::corpus::{
-    LanguageId, code_snippets, public_domain_books, typing_quotes, word_lexicon,
+    LanguageId, public_domain_books, typing_quotes, word_lexicon,
 };
 use crate::keyboard::KeyboardLayout;
 use crate::keymap::CustomKeymap;
@@ -486,20 +486,23 @@ pub fn generate_lesson_text_adaptive(
     )
 }
 
-/// Session-only cooldown for practice. Stores generated words, never typed input.
+/// Session-only practice state. Kept outside the saved profile.
 #[derive(Default)]
-pub struct WordHistory(VecDeque<String>);
+pub struct WordHistory {
+    words: VecDeque<String>,
+    pub code: crate::developer::CodePractice,
+}
 
 impl WordHistory {
     fn remember(&mut self, word: &str, limit: usize) {
-        while self.0.len() >= limit {
-            self.0.pop_front();
+        while self.words.len() >= limit {
+            self.words.pop_front();
         }
-        self.0.push_back(word.to_owned());
+        self.words.push_back(word.to_owned());
     }
 
     fn contains(&self, word: &str) -> bool {
-        self.0.iter().any(|seen| seen == word)
+        self.words.iter().any(|seen| seen == word)
     }
 
     fn draw(
@@ -661,8 +664,8 @@ pub fn generate_lesson_text_for_keymap(
             // Leave enough choices for random sampling even with only six letters.
             let pool_size = if drill_chars.is_empty() { anchor_dict.len() } else { focus_pool.len() };
             let cooldown = if pool_size == 0 { 6 } else { (pool_size * 4 / 5).clamp(1, 128) };
-            while history.0.len() > cooldown {
-                history.0.pop_front();
+            while history.words.len() > cooldown {
+                history.words.pop_front();
             }
 
             // Filter missed words for spaced corrective re-encoding: when `natural_words` is active,
@@ -738,7 +741,7 @@ pub fn generate_lesson_text_for_keymap(
         LessonType::WordList => {
             let mut pool = common_words(settings.language, Some(model), settings.wordlist_size.max(50), rng);
             // Pop unseen words first while preserving the shuffled order of each group.
-            let blocked: std::collections::HashSet<_> = history.0.iter().map(String::as_str).collect();
+            let blocked: std::collections::HashSet<_> = history.words.iter().map(String::as_str).collect();
             pool.sort_by_key(|w| !blocked.contains(w));
             let mut draw = shuffled_draw(pool);
             let mut next_word = |rng: &mut Rng| {
@@ -811,20 +814,7 @@ pub fn generate_lesson_text_for_keymap(
             }
             words.join(" ")
         }
-        LessonType::Code => {
-            let snippets = code_snippets(settings.code_language);
-            let mut chosen: Vec<&str> = Vec::new();
-            let mut chars_acc = 0usize;
-            while chars_acc < target_chars.min(180) {
-                let s = *rng.choose(snippets).unwrap_or(&snippets[0]);
-                chars_acc += s.len() + 1;
-                chosen.push(s);
-                if chosen.len() >= 2 {
-                    break;
-                }
-            }
-            chosen.join(" ")
-        }
+        LessonType::Code => history.code.lesson(settings.code_language, target_chars.min(180), rng),
         LessonType::Numbers => generate_numbers_lesson(settings.benford_numbers, rng),
         LessonType::Symbols => generate_symbols_lesson(custom_keymap, target_chars.min(130), rng),
     }

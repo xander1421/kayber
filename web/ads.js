@@ -67,6 +67,7 @@
 
   function applyAdsConfig(cfg) {
     const merged = Object.assign({}, DEFAULT_CONFIG, cfg || {});
+    if (window.kayberBilling) merged.enabled = false;
     const topWrap = document.getElementById("ad-slot-top-wrap");
     const leftWrap = document.getElementById("ad-slot-left-wrap");
     const topEl = document.getElementById("ad-slot-top");

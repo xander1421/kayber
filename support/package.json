@@ -1,0 +1,1 @@
+{"name":"kayber-support","private":true,"type":"module","scripts":{"test":"node --test"},"dependencies":{"dodopayments":"^2.66.0"}}

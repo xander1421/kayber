@@ -10,6 +10,16 @@ The Cloudflare Worker routes by a random room identifier. Race state is transien
 
 From the repository root, run `make web` to build the frontend. Run `cd rooms && wrangler deploy` to update the hosted service. The frontend uses the endpoint in web/rooms.js. Allow only trusted frontend origins in worker.js.
 
+## Streaming a private series
+
+1. Open the web app, choose **Race → Create private room → Stream tools** and allow the scoreboard popup. Keep the main tab open. Choose a title, accent and one, three or five rounds. Title and standings stay in the host browser.
+2. In OBS add **Window Capture** and select **Kayber leaderboard**. Click **Capture view** in the popup to hide controls. Crop the captured window to the scoreboard after entrants join. Press Escape in the popup or click the board to restore controls.
+3. Share **Copy invite** with up to nine friends. If Nightbot already moderates your Twitch channel, **Copy Nightbot command** prepares an `!commands add !race` command. Check the text before posting. Pasting it in chat makes the invite public. Use `!commands edit !race` for a new URL and `!commands delete !race` when finished. [Nightbot command reference](https://docs.nightbot.tv/commands/commands).
+4. Start in the main tab. Choose **Rematch** for later rounds. First place earns 10 points, second 9, down to 1 for tenth. Tied times share rank. Unfinished racers score zero. The highest total wins.
+5. **Save replay** exports the latest completed round as an animated SVG. Open in a browser to play and reload to replay. **Save results** downloads CSV rows with racer numbers, finish times in milliseconds, characters and points. Save before starting a new series, resetting points, anyone joining or leaving, host transfer or room expiry. These events clear the series.
+
+The board uses the host's existing connection and keeps up to five rounds in memory. Replays sample progress at most four times a second plus the finish snapshot. Exports omit the room link and passage. No cloud archive, Twitch credentials or extra spectator slots are involved. This is a local scoreboard for ordinary rooms. The ten-minute connection limit still applies, so longer rounds can expire before the series ends. The separate HTTP/3 audience event only reports personal rank and leader progress.
+
 ## Native HTTP/3
 
 Run these in separate terminals from the repository root.
@@ -47,4 +57,4 @@ cargo test --release --locked --manifest-path rooms/quic/Cargo.toml -- --nocaptu
 
 The 100000-player test covers progress updates, ranking and packet construction in memory. It excludes QUIC, encryption, handshakes, sockets and bandwidth. Measure those on a provisioned host before increasing capacity. At 100000 active racers, one 13-byte update per second for 180 seconds is 234 MB outbound payload before lobby traffic and protocol overhead. Cloudflare billing policies do not cap a separately hosted Rust process.
 
-For the ten-browser room check, start both local servers in private-room mode. With Playwright installed and Chromium available, run `KAYBER_PIN='[...printed bytes...]' node rooms/test-quic.cjs` from the repository root. Set CHROMIUM to use a system browser. This exercises the web transport adapter, ten joins, overflow rejection, timing, host transfer, rematch and pairing.
+For the ten-browser room check, start both local servers in private-room mode. With Playwright installed and Chromium available, run `KAYBER_PIN='[...printed bytes...]' node rooms/test-quic.cjs` from the repository root. Set CHROMIUM to use a system browser. This exercises the web transport adapter, ten joins, overflow rejection, timing, the host scoreboard, CSV and animated SVG exports, host transfer, rematch and pairing.

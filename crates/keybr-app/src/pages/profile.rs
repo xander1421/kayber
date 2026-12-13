@@ -112,6 +112,11 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         });
         let top_weak_keys: Vec<char> = bottlenecks.iter().take(3).map(|k| k.letter.ch).collect();
         let slow_bigrams = app.bigram_stats.slowest_bigrams(target_ms, 4);
+        let repeat_risk = bottlenecks.iter().filter_map(|k| {
+            let history = &app.key_stats.get(k.letter.code_point)?.samples;
+            let (risk, misses, count) = miss_forecast(history.iter().rev().map(|s| s.miss_count > 0))?;
+            Some((risk, misses, count, k.letter.ch))
+        }).max_by(|a, b| a.0.total_cmp(&b.0));
         let lesson = &app.profile.settings.lesson;
         let blockers = app.lesson_keys.keys.iter()
             .filter(|k| k.is_included && !k.is_ready(lesson.recover_keys));
@@ -175,6 +180,17 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             );
             ui.add_space(6.0);
             ui.label(RichText::new(coach_diagnosis).size(12.5).color(palette.text_primary));
+            if let Some((risk, misses, count, ch)) = repeat_risk {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("You missed {ch} in {misses} of its last {count} lessons."));
+                    if ui.button(format!("Practice {ch}")).on_hover_text(format!(
+                        "Estimated chance of another miss in a lesson containing {ch} is {:.0}%. Based on your recent history.",
+                        risk * 100.0
+                    )).clicked() {
+                        launch_drill = Some(vec![ch]);
+                    }
+                });
+            }
             ui.add_space(6.0);
             if lesson.lesson_type == LessonType::Guided && app.lesson_keys.unlocked_count() < app.lesson_keys.keys.len() {
                 for key in blockers {
@@ -511,4 +527,22 @@ fn format_duration(ms: u64) -> String {
     } else {
         format!("{m}m {s:02}s")
     }
+}
+
+// Beta(1, 1) prior for a miss in a lesson containing this key. Count lessons
+// rather than individual keystrokes so a single bad burst cannot dominate.
+fn miss_forecast(history: impl Iterator<Item = bool>) -> Option<(f64, usize, usize)> {
+    let (mut misses, mut count) = (0, 0);
+    for missed in history.take(10) {
+        count += 1;
+        misses += usize::from(missed);
+    }
+    (count >= 4 && misses >= 2).then_some(((misses + 1) as f64 / (count + 2) as f64, misses, count))
+}
+
+#[test]
+fn miss_forecast_needs_repeat_evidence_and_forgets_old_errors() {
+    assert_eq!(miss_forecast([true; 3].into_iter()), None);
+    assert_eq!(miss_forecast([true, false, false, true].into_iter()), Some((0.5, 2, 4)));
+    assert_eq!(miss_forecast([false; 10].into_iter().chain([true; 4])), None);
 }

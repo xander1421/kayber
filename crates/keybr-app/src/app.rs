@@ -258,7 +258,7 @@ pub struct KeybrApp {
     pub keyboard_3d: CyberKeyboard3D,
     shader: Arc<Mutex<Option<CyberShaderRenderer>>>,
     audio: CyberAudio,
-    word_history: WordHistory,
+    pub(crate) word_history: WordHistory,
     rng: Rng,
     start_instant: Instant,
     last_frame: Instant,
@@ -655,6 +655,7 @@ impl KeybrApp {
         self.remediation_words.clear();
         self.word_had_error = false;
         self.practice_input = TextInput::new(&text, self.profile.settings.input);
+        self.practice_ribbon_cache = Default::default();
     }
 
     /// Load and parse a `keymap-drawer` YAML or ZMK `.keymap` file from disk (native builds).
@@ -1127,7 +1128,13 @@ impl KeybrApp {
             }
         };
 
-        self.remediation_words = self.practice_input.missed_words();
+        let local_code = self.profile.settings.lesson.lesson_type == LessonType::Code
+            && self.word_history.code.is_local();
+        self.remediation_words = if local_code {
+            Vec::new()
+        } else {
+            self.practice_input.missed_words()
+        };
         let kind = self.profile.settings.lesson.lesson_type.text_kind();
         let mut played_unlock = false;
 
@@ -1159,7 +1166,7 @@ impl KeybrApp {
 
             self.last_lesson_speed_cpm = res.speed_cpm;
             self.last_lesson_score = res.score;
-            let was_valid = res.is_valid();
+            let was_valid = res.is_valid() && !local_code;
             if was_valid {
                 self.profile.record_result(res);
                 self.recompute_curriculum();

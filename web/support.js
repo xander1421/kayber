@@ -1,0 +1,154 @@
+// Leave empty on static mirrors and until merchant setup is complete.
+const endpoint = "";
+const plans = {
+  monthly: ["Pro monthly", "$2.99 / month"],
+  annual: ["Pro annual", "$24 / year"],
+  founder: ["Founding supporter", "$39 once"],
+  colors: ["Tidepool and Cinder", "$4 once"],
+};
+
+async function crypt(password, salt) {
+  const raw = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:600000, hash:"SHA-256"},
+    raw, {name:"AES-GCM", length:256}, false, ["encrypt","decrypt"]);
+}
+
+export async function seal(json, password) {
+  const blob = new Blob([json]);
+  if (blob.size > 16000000) throw Error("History exceeds 16 MB. Use local export instead.");
+  const compressed = await new Response(blob.stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+  if (compressed.byteLength > 749900) throw Error("Backup too large. Use local export instead.");
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({name:"AES-GCM", iv}, await crypt(password, salt), compressed);
+  const packed = new Uint8Array(await new Blob([salt,iv,data]).arrayBuffer());
+  let bytes = "";
+  for (let i = 0; i < packed.length; i += 8192) bytes += String.fromCharCode(...packed.subarray(i,i+8192));
+  return btoa(bytes);
+}
+
+export async function unseal(encoded, password) {
+  const data = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+  const compressed = await crypto.subtle.decrypt({name:"AES-GCM",iv:data.slice(16,28)},
+    await crypt(password,data.slice(0,16)), data.slice(28));
+  const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const reader = stream.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const {done,value} = await reader.read();
+    if (done) return new Blob(chunks).text();
+    size += value.length;
+    if (size > 16000000) { await reader.cancel(); throw Error("Backup too large."); }
+    chunks.push(value);
+  }
+}
+
+export function installSupport(handle) {
+  // Never load user-configured third-party JavaScript on the checkout origin.
+  if (endpoint) window.kayberBilling = true;
+  const dialog = document.querySelector("#support");
+  const el = id => dialog.querySelector("#" + id);
+  const status = el("notice");
+  let key = "", plan = "", version = null;
+  const api = async (action, body = {}) => {
+    const res = await fetch(endpoint + "/" + action, {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(body), credentials:"omit", redirect:"error", signal:AbortSignal.timeout(20000)});
+    if (res.status === 409) throw Error("Another backup exists. Merge it before saving.");
+    if (res.status === 403) throw Error("License unavailable. Check your purchase email.");
+    if (!res.ok) throw Error("Service unavailable. Your local progress is unchanged.");
+    return res.json();
+  };
+  let busy = false;
+  function run(fn) {
+    return async () => {
+      if (busy) return;
+      busy = true;
+      status.textContent = "Working…";
+      try { status.textContent = await fn(); }
+      catch (e) { status.textContent = e.message || String(e); }
+      finally { busy = false; }
+    };
+  }
+  const display = () => {
+    el("unlock").hidden = !!plan;
+    el("forget").hidden = !plan;
+    el("backup").hidden = !plan || plan === "colors";
+    window.kayberPro = !!plan && plan !== "colors";
+    if (window.kayberPro) window.__keybrSetAdsConfig({enabled:false});
+  };
+  el("enter").onclick = run(async () => {
+    const input = el("license");
+    const candidate = input.value.trim();
+    input.value = "";
+    const verified = await api("unlock", {key:candidate});
+    key = candidate;
+    plan = verified.plan;
+    display();
+    return plans[plan][0] + " unlocked for this session.";
+  });
+  el("forget").onclick = run(() => {
+    key = plan = el("password").value = "";
+    version = null;
+    display();
+    return "Signed out on this device.";
+  });
+  function password() {
+    if (el("password").value.length < 12) throw Error("Choose at least 12 characters.");
+    return el("password").value;
+  }
+  el("save").onclick = run(async () => {
+    const data = await seal(handle.progress(), password());
+    const saved = await api("save", {key,version,data});
+    version = saved.version;
+    return "Encrypted backup saved.";
+  });
+  el("load").onclick = run(async () => {
+    const pass = password();
+    const saved = await api("load", {key});
+    if (!saved.data) { version = null; return "No backup yet."; }
+    const json = await unseal(saved.data, pass).catch(() => { throw Error("Cannot unlock backup. Check your passphrase."); });
+    const count = handle.merge_progress(json);
+    version = saved.version;
+    return count + " new results merged. Save to send this device’s results too.";
+  });
+  el("remove").onclick = run(async () => {
+    if (!confirm("Delete your cloud backup? Local results will stay on this device.")) return "Canceled.";
+    const current = await api("load", {key});
+    if (current.version) await api("remove", {key, version:current.version});
+    version = null;
+    return "Cloud backup deleted.";
+  });
+  const start = run(async () => {
+    const config = await api("plans");
+    el("plans").replaceChildren();
+    for (const id of config.products) {
+      if (!Object.hasOwn(plans,id)) continue;
+      const button = document.createElement("button");
+      button.textContent = plans[id].join(" · ");
+      button.onclick = run(async () => {
+        const {url} = await api("checkout", {plan:id});
+        location.assign(url);
+        return "Opening checkout…";
+      });
+      el("plans").append(button);
+    }
+    el("purchase").hidden = false;
+    return config.test ? "Test checkout only. No real purchases." : "Manage renewal through your purchase email.";
+  });
+  function open() {
+    if (dialog.open) return;
+    dialog.showModal();
+    if (endpoint && !plan) start();
+  }
+  dialog.onclose = () => {
+    el("license").value = el("password").value = "";
+    document.querySelector("canvas").focus();
+  };
+  el("close").onclick = () => dialog.close();
+  window.kayberSupport = show => {
+    if (show) queueMicrotask(open);
+    return !endpoint || !!plan;
+  };
+  if (location.hash === "#support") open();
+}

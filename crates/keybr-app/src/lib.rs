@@ -62,6 +62,34 @@ mod web {
         }
 
         #[wasm_bindgen]
+        // Only results travel between devices. Keep local files, settings and provider URLs local.
+        pub fn progress(&self) -> Result<String, JsValue> {
+            let app = self.runner.app_mut::<KeybrApp>().ok_or("App busy")?;
+            serde_json::to_string(&app.profile.results).map_err(|_| "Cannot read progress".into())
+        }
+
+        pub fn merge_progress(&self, json: &str) -> Result<usize, JsValue> {
+            use keybr_engine::result::TypingResult;
+            if json.len() > 16_000_000 {
+                return Err("Backup too large".into());
+            }
+            let incoming: Vec<TypingResult> =
+                serde_json::from_str(json).map_err(|_| "Invalid backup")?;
+            let mut app = self.runner.app_mut::<KeybrApp>().ok_or("App busy")?;
+            let results = &mut app.profile.results;
+            let before = results.len();
+            let mut seen: std::collections::HashSet<_> =
+                results.iter().map(|r| r.timestamp_ms).collect();
+            results.extend(incoming.into_iter().filter(|r| seen.insert(r.timestamp_ms)));
+            results.sort_by_key(|r| r.timestamp_ms);
+            let added = results.len() - before;
+            if added > 0 {
+                app.recompute_curriculum();
+                app.regenerate_practice_lesson();
+            }
+            Ok(added)
+        }
+
         pub fn destroy(&self) {
             self.runner.destroy();
         }

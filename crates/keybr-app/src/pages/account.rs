@@ -151,6 +151,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         &mut app.profile.settings.cyber_fx,
                         palette,
                     );
+                    super::collection::show(app, ui, palette);
                 });
 
                 ui.add_space(10.0);

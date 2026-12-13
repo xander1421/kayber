@@ -34,6 +34,8 @@ pub struct Room {
     ended: bool,
     #[serde(skip)]
     started: f64,
+    #[serde(skip)]
+    invite: String,
 }
 
 pub fn leave(app: &mut KeybrApp) {
@@ -55,6 +57,9 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
         app.page = Page::Multiplayer;
         if next.open {
             return;
+        }
+        if next.crowd == 0 && (next.round == 0 || next.ended) {
+            next.invite = room("link", 0);
         }
         next.started = now - next.elapsed;
         if next.round > 0 && app.room.as_ref().map(|r| r.round) != Some(next.round) {
@@ -167,8 +172,23 @@ pub fn header(app: &mut KeybrApp, ui: &mut egui::Ui) -> bool {
             let host = state.players[0].id == state.me;
             ui.strong(format!("{} / 10 racers", state.players.len()));
             if state.round == 0 || state.ended {
-                if ui.button("Copy invite").clicked() {
-                    ui.ctx().copy_text(room("link", 0));
+                if !state.invite.is_empty() {
+                    if ui.button("Copy invite").clicked() {
+                        ui.ctx().copy_text(state.invite.clone());
+                    }
+                    if host
+                        && ui
+                            .button("Copy Nightbot command")
+                            .on_hover_text(
+                                "Paste in Twitch chat to make your room invite public with !race.",
+                            )
+                            .clicked()
+                    {
+                        ui.ctx().copy_text(format!(
+                            "!commands add !race Join my Kayber race (10 seats) {}",
+                            state.invite
+                        ));
+                    }
                 }
                 if host {
                     if ui
@@ -194,6 +214,24 @@ pub fn header(app: &mut KeybrApp, ui: &mut egui::Ui) -> bool {
                 ));
                 ui.weak("Correct mistakes to advance");
             }
+            if host {
+                let id = ui.scope_id().with("stream_tools_error");
+                if ui
+                    .button("Stream tools")
+                    .on_hover_text(
+                        "Open a scoreboard for OBS Window Capture and save race replays.",
+                    )
+                    .clicked()
+                {
+                    let error = room("stream", 0);
+                    ui.data_mut(|data| data.insert_temp(id, error));
+                }
+                if let Some(message) = ui.data(|data| data.get_temp::<String>(id))
+                    && !message.is_empty()
+                {
+                    ui.label(message);
+                }
+            }
         }
         leave_room = ui.button("Leave room").clicked();
     });
@@ -216,7 +254,11 @@ pub fn header(app: &mut KeybrApp, ui: &mut egui::Ui) -> bool {
         return true;
     }
     if state.round == 0 || state.ended {
-        ui.weak("Anyone with the link can join. Share the address bar link if copying is blocked.");
+        if !state.invite.is_empty() {
+            ui.weak(
+                "Anyone with the link can join. Share the address bar link if copying is blocked.",
+            );
+        }
         ui.add_space(12.);
         ui.heading(if state.ended { "Results" } else { "Race lobby" });
         let mut order = app.race.cars.iter().collect::<Vec<_>>();

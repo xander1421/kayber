@@ -570,6 +570,40 @@ impl CyberKeyboard3D {
         custom_keymap: Option<&CustomKeymap>,
         layer_override: Option<usize>,
     ) -> Option<usize> {
+        self.show_stage(ui, height, layout, lesson_keys, heat_override, expected_char, combo_streak,
+            wpm_energy, palette, fx, focus_dim, is_error_state, custom_keymap, layer_override, false)
+    }
+
+    pub(crate) fn show_preview(
+        &mut self,
+        ui: &mut egui::Ui,
+        height: f32,
+        layout: &KeyboardLayout,
+        palette: CyberPalette,
+        fx: &CyberFxSettings,
+    ) {
+        self.show_stage(ui, height, layout, None, None, None, 0, 0.0, palette, fx, 0.0, false, None, None, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_stage(
+        &mut self,
+        ui: &mut egui::Ui,
+        height: f32,
+        layout: &KeyboardLayout,
+        lesson_keys: Option<&LessonKeys>,
+        heat_override: Option<&HashMap<usize, f64>>,
+        expected_char: Option<char>,
+        combo_streak: usize,
+        wpm_energy: f32,
+        palette: CyberPalette,
+        fx: &CyberFxSettings,
+        focus_dim: f32,
+        is_error_state: bool,
+        custom_keymap: Option<&CustomKeymap>,
+        layer_override: Option<usize>,
+        preview: bool,
+    ) -> Option<usize> {
         self.ensure_geometry(fx.active_deck(), layout);
         self.last_clicked_key = None;
         let layout = self.geometry.extended_layout.as_ref().unwrap_or(layout);
@@ -580,7 +614,7 @@ impl CyberKeyboard3D {
                 && km.key_count() == self.geometry.matrix_slots.len()
         });
 
-        let desired_size = Vec2::new(ui.available_width().max(320.0), height);
+        let desired_size = Vec2::new(ui.available_width().max(if preview { 1.0 } else { 320.0 }), height);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
 
         response.widget_info(|| egui::WidgetInfo::labeled(
@@ -625,7 +659,11 @@ impl CyberKeyboard3D {
         let pitch = (self.pitch + hover_pitch).clamp(0.24, 1.46);
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.5);
 
-        let base_dist = camera_distance(fx.active_deck(), aspect, self.zoom);
+        let mut base_dist = camera_distance(fx.active_deck(), aspect, self.zoom);
+        if preview {
+            // In the wide showroom, a rotated keyboard needs vertical clearance.
+            base_dist *= 1.0 + yaw.sin().abs() * (aspect / 3.0).min(1.0) * (0.6 + 0.9 * pitch.sin());
+        }
         let shake_x = if self.glitch_shake > 0.01 {
             (self.clock * 78.0).sin() * 0.12 * self.glitch_shake
         } else {
@@ -1090,6 +1128,13 @@ impl CyberKeyboard3D {
                     label_color = scale_alpha(label_color, 0.12 + 0.88 * scaffold);
                 }
 
+                if preview {
+                    // Preserve hit testing while hiding legends that would overlap adjacent caps.
+                    let width = est_key_px * pose.width * yaw.cos();
+                    if est_key_px * pitch.sin() < 13.0 || width < (pri_char_count as f32 * 5.0).max(10.0) {
+                        continue;
+                    }
+                }
                 let is_long = pri_char_count > 2;
                 let fid = if key.is_modifier || is_long {
                     font_mod.clone()
