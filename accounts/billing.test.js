@@ -175,3 +175,27 @@ test("checkout through the SDK restores without exposing the license to the brow
   assert.equal(value.pending, undefined);
   assert.deepEqual(await call("restore"), { automatic: true, plan: "monthly" });
 });
+
+test("permission denial offers hosted checkout but ambiguous failure does not", async (t) => {
+  let status = 403;
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ code: "denied" }, { status }),
+  );
+  const url = "https://test.checkout.dodopayments.com/buy/pdt_monthly";
+  const env = {
+    ORIGIN: "https://example.org",
+    MONTHLY_ID: "pdt_monthly",
+    LICENSE_WRAP_KEY: "test",
+    DODO_PAYMENTS_API_KEY: "dodo_test_mock",
+    SUPPORT: { fetch: async () => Response.json({ url }) },
+  };
+  const call = () =>
+    billing(
+      env,
+      { purchase: async () => ({}) },
+      { action: "checkout", uid: "user", plan: "monthly" },
+    );
+  assert.deepEqual(await call(), { url, receiptRequired: true });
+  status = 502;
+  await assert.rejects(call(), { status: 502 });
+});

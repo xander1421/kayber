@@ -90,11 +90,19 @@ export async function billing(env, store, body) {
     if (!automatic) return support("checkout", { plan: body.plan });
     const product = env[body.plan.toUpperCase() + "_ID"];
     const home = env.ORIGIN + "/kayber/";
-    const session = await client.checkoutSessions.create({
-      product_cart: [{ product_id: product, quantity: 1 }],
-      return_url: home + "#support",
-      cancel_url: home,
-    });
+    let session;
+    try {
+      session = await client.checkoutSessions.create({
+        product_cart: [{ product_id: product, quantity: 1 }],
+        return_url: home + "#support",
+        cancel_url: home,
+      });
+    } catch (error) {
+      // Only fall back on definite authorization failures. A timeout may have created a session.
+      if (error.status !== 403 && error.status !== 401) throw error;
+      const link = await support("checkout", { plan: body.plan });
+      return { ...link, receiptRequired: true };
+    }
     if (!session.session_id || !session.checkout_url) return { error: 502 };
     if (
       !(await replace({

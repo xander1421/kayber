@@ -150,9 +150,12 @@ export function installSupport(handle, uid) {
       price.textContent = plans[id][1];
       button.append(price);
       button.onclick = run(async () => {
-        const {url} = await api("checkout", {plan:id});
+        const {url, receiptRequired} = await api("checkout", {plan:id});
         if (new URL(url).origin !== (config.test ? "https://test.checkout.dodopayments.com" : "https://checkout.dodopayments.com")) {
           throw Error("Invalid checkout address.");
+        }
+        if (receiptRequired && !confirm("Automatic activation is unavailable. Continue with checkout and link the key from your receipt?")) {
+          return "Checkout canceled. You can try again later.";
         }
         location.assign(url);
         return "Opening checkout…";
