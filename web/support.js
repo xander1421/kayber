@@ -4,8 +4,8 @@ const endpoint = ["www.alexpruteanu.cloud", "kayber.vercel.app"].includes(global
 const plans = {
   monthly: ["Pro monthly", "$2.99 / month"],
   annual: ["Pro annual", "$24 / year"],
-  founder: ["Founding supporter", "$39 once"],
-  colors: ["Tidepool and Cinder", "$4 once"],
+  founder: ["Lifetime supporter", "$39 once"],
+  colors: ["Web color pack", "$4 once"],
 };
 
 async function crypt(password, salt) {
@@ -61,7 +61,7 @@ export function installSupport(handle) {
     return res.json();
   };
   let busy = false;
-  let collectionForSale = false;
+  let collectionForSale = !!endpoint;
   let catalogChecked = false;
   function run(fn) {
     return async () => {
@@ -74,6 +74,7 @@ export function installSupport(handle) {
     };
   }
   const display = () => {
+    el("offer").hidden = !!plan;
     el("unlock").hidden = !!plan;
     el("forget").hidden = !plan;
     el("backup").hidden = !plan || plan === "colors";
@@ -83,8 +84,9 @@ export function installSupport(handle) {
   el("enter").onclick = run(async () => {
     const input = el("license");
     const candidate = input.value.trim();
-    input.value = "";
+    if (!candidate) throw Error("Enter the license key from Dodo Payments.");
     const verified = await api("unlock", {key:candidate});
+    input.value = "";
     key = candidate;
     plan = verified.plan;
     display();
@@ -129,9 +131,15 @@ export function installSupport(handle) {
     for (const id of config.products) {
       if (!Object.hasOwn(plans,id)) continue;
       const button = document.createElement("button");
-      button.textContent = plans[id].join(" · ");
+      button.textContent = plans[id][0];
+      const price = document.createElement("span");
+      price.textContent = plans[id][1];
+      button.append(price);
       button.onclick = run(async () => {
         const {url} = await api("checkout", {plan:id});
+        if (new URL(url).origin !== (config.test ? "https://test.checkout.dodopayments.com" : "https://checkout.dodopayments.com")) {
+          throw Error("Invalid checkout address.");
+        }
         location.assign(url);
         return "Opening checkout…";
       });
@@ -140,7 +148,7 @@ export function installSupport(handle) {
     collectionForSale = config.products.includes("colors");
     el("purchase").hidden = !el("plans").childElementCount;
     if (el("purchase").hidden) return "";
-    return config.test ? "Test checkout only. No real purchases." : "Manage renewal through your purchase email.";
+    return config.test ? "Test checkout only. No real purchases." : "Dodo Payments handles checkout and emails your license key.";
   });
   function open() {
     if (dialog.open) return;

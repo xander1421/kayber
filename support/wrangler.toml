@@ -27,6 +27,10 @@ cpu_ms = 10
 [env.production.vars]
 DODO_PAYMENTS_ENVIRONMENT = "live_mode"
 HOSTED_LINKS = "true"
+MONTHLY_ID = "pdt_0Nu1Oy4gFbfoy96QmAtEI"
+ANNUAL_ID = "pdt_0Nu1OyDA2dxcAhVskIJR2"
+FOUNDER_ID = "pdt_0Nu1OyL6bjm1GtLTAkFFQ"
+COLORS_ID = "pdt_0Nu1OyTGlTw6WobqWzMDG"
 
 [[env.production.durable_objects.bindings]]
 name = "BACKUPS"

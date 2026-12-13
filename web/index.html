@@ -213,7 +213,13 @@
     #support button:hover {border-color:#ff9957}
     #support input {max-width:100%;display:block}
     #support #close {float:right;margin:0;font-size:13px}
-    #support #notice {color:#ffaf77}
+    #support #notice {color:#ffaf77;font-size:14px}
+    #support #plans button {width:100%;display:flex;justify-content:space-between;align-items:center;text-align:left;gap:8px}
+    #support #plans button span {color:#7cddd5;white-space:nowrap}
+    #support #unlock {border-top:1px solid #43464a;padding-top:14px;margin-top:14px}
+    #support #unlock input {width:100%}
+    #support #offer small {display:block;color:#c2c8d0;margin:6px 0}
+    @media (max-width:430px) {#support {padding:16px} #support #plans button {flex-wrap:wrap;font-size:14px}}
   </style>
 </head>
 <body>
@@ -252,9 +258,13 @@
     <h2 id="supportTitle">Support Kayber</h2>
     <p>Practice, races and every keyboard layout are free. Desktop builds run locally without ads.</p>
     <section id="purchase" hidden>
-      <p>Pro and founding supporters get encrypted progress backups, both switch and color sets, and ad-free web practice. The color pack includes the two sets only.</p>
-      <div id="plans"></div>
-      <p id="unlock"><label>License key from your receipt<input id="license" type="password" autocomplete="off"></label>
+      <div id="offer">
+        <h3>Kayber Pro</h3>
+        <p>Back up your progress across browsers, practice ad-free and unlock the Tidepool and Cinder color and sound sets. Lifetime includes the same benefits.</p>
+        <div id="plans"></div>
+        <small>Monthly and annual plans renew automatically. Lifetime and the web color pack are one-time purchases. The pack includes only the two sets, both free on desktop. Prices in USD. Taxes may apply at checkout.</small>
+      </div>
+      <p id="unlock"><label>Already paid? Enter your emailed license key.<input id="license" type="password" autocomplete="off" maxlength="160"></label>
         <button id="enter">Unlock</button></p>
       <button id="forget" hidden>Sign out</button>
       <section id="backup" hidden>

@@ -14,7 +14,7 @@ Analytics shows all-time and daily performance, a keyboard map of attempts and m
 - Under **Practice → Config → Lessons → Code**, choose Rust, Go, Python, TypeScript, C, SQL, JSON, Kubernetes YAML, Terraform, Bash or Vim notation. Paste while the panel is open or drop up to 32 ASCII source files, 256 KiB total. Whitespace is normalized. Clear the source or change lesson mode to discard it. Source and local drill results stay out of saved history. Vim exercises teach notation and do not execute commands.
 - **Analytics → What to practice** can suggest a single-key drill. A local beta-binomial estimate ranks keys by lessons with at least one miss out of their last ten observations. The suggestion requires four lessons containing that key and misses in at least two.
 - Web race hosts can [run a series and capture the leaderboard in OBS](rooms/README.md#streaming-a-private-series).
-- [Support Kayber](https://www.alexpruteanu.cloud/kayber/#support) has optional affiliate and partnership links. All sets are free in the public build. Checkout and encrypted backups are disabled until the [merchant and Worker setup](support/README.md) is complete.
+- [Support Kayber](https://www.alexpruteanu.cloud/kayber/#support) offers Pro for $2.99 per month or $24 per year, lifetime access for $39, or the web color pack alone for $4. Pro and lifetime include manual encrypted browser backups. Enter the emailed license key in Settings → Support Kayber each session. Desktop builds include both sets free. See [billing and backup setup](support/README.md).
 
 ## Desktop downloads
 
