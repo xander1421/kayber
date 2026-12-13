@@ -6,7 +6,9 @@ Kayber is an independent Rust typing trainer for native desktop and WebAssembly.
 
 [Race online](https://www.alexpruteanu.cloud/kayber/#race) or choose **Race** in the navigation. Create a private room, copy the invitation and start when everyone has joined. See [room setup and load testing](rooms/README.md).
 
-Analytics shows all-time and daily performance, a keyboard map of attempts and misses, and a separate 3D confidence view. Personal scores and progress are local to each browser or installation. There is no global leaderboard or account sync.
+Analytics shows all-time and daily performance, a keyboard map of attempts and misses, and a separate 3D confidence view. Guests and desktop users keep progress locally. There is no global leaderboard.
+
+[Sign in on the web](https://www.alexpruteanu.cloud/kayber/#account) with Google, GitHub or a passkey for free lesson history sync. Choose **Import guest history** on the original browser, then use the same sign-in method on each device. Different providers create separate accounts. Settings stay local. Use **Backups** in the footer to download or restore a JSON copy. Keep the file private. See [account setup and limits](accounts/README.md) and [privacy](https://www.alexpruteanu.cloud/kayber/privacy/).
 
 ## Practice and support
 

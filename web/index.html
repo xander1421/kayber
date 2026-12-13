@@ -201,25 +201,48 @@
       text-align: center;
       z-index: 30;
     }
-    #support { color-scheme:dark; background:#181b20; color:#eff1f4; width:min(480px,90vw); max-height:86dvh; border:1px solid #43464a; border-radius:12px; padding:24px; margin:auto; font:15px/1.5 system-ui; overflow:auto; }
-    #support::backdrop {background:#08090bba}
-    #support h2,#support h3 {font-weight:600;margin:0 0 6px}
-    #support h3 {font-size:16px;margin-top:22px}
-    #support p {color:#c2c8d0;margin:6px 0}
+    dialog { color-scheme:dark; background:#181b20; color:#eff1f4; width:min(480px,90vw); max-height:86dvh; border:1px solid #43464a; border-radius:12px; padding:24px; margin:auto; font:15px/1.5 system-ui; overflow:auto; }
+    dialog::backdrop {background:#08090bba}
+    dialog h2,dialog h3 {font-weight:600;margin:0 0 6px}
+    dialog h3 {font-size:16px;margin-top:22px}
+    dialog p {color:#c2c8d0;margin:6px 0}
     #support a {color:#7cddd5;text-underline-offset:3px}
     #support a[href^="mailto:"] {display:block; margin-bottom:6px}
-    #support :is(button,input) {padding:8px 12px;border:1px solid #51565e;background:#262a30;color:inherit;border-radius:6px;margin:4px 6px 4px 0;font:inherit}
-    #support button {cursor:pointer}
-    #support button:hover {border-color:#ff9957}
+    dialog :is(button,input) {padding:8px 12px;border:1px solid #51565e;background:#262a30;color:inherit;border-radius:6px;margin:4px 6px 4px 0;font:inherit}
+    dialog button {cursor:pointer}
+    dialog button:hover {border-color:#ff9957}
     #support input {max-width:100%;display:block}
-    #support #close {float:right;margin:0;font-size:13px}
-    #support #notice {color:#ffaf77;font-size:14px}
+    dialog button[aria-label="Close"] {float:right;margin:0;font-size:13px}
+    #notice,#fileStatus {color:#ffaf77;font-size:14px}
     #support #plans button {width:100%;display:flex;justify-content:space-between;align-items:center;text-align:left;gap:8px}
     #support #plans button span {color:#7cddd5;white-space:nowrap}
     #support #unlock {border-top:1px solid #43464a;padding-top:14px;margin-top:14px}
     #support #unlock input {width:100%}
     #support #offer small {display:block;color:#c2c8d0;margin:6px 0}
-    @media (max-width:430px) {#support {padding:16px} #support #plans button {flex-wrap:wrap;font-size:14px}}
+    @media (max-width:430px) {dialog {padding:16px} #support #plans button {flex-wrap:wrap;font-size:14px}}
+    footer {flex:none;background:#14161b;border-top:1px solid var(--border);padding-bottom:env(safe-area-inset-bottom)}
+    footer nav {display:flex;align-items:center;max-width:1072px;margin:auto;padding:0 16px;gap:22px;font:13px/1.25 system-ui}
+    footer :is(button,a) {font:inherit;color:#bbc2cc;background:none;border:0;cursor:pointer;text-decoration:none;padding:10px 0}
+    footer :is(button,a):hover,footer :focus-visible {color:white;text-decoration:underline;text-underline-offset:3px}
+    #historyButton {margin-right:auto;color:#7cddd5}
+    #storageStatus {color:#abb2bd;margin-right:10px}
+    #storageStatus::after {content:"·";margin-left:10px}
+    #historyButton.failed,#historyButton.failed span {color:#ffaf77}
+    #keyboardShop small {color:#abb2bd;margin-left:3px}
+    #pro {color:#ffab72;font-weight:600}
+    #historyFile[hidden] {display:none}
+    #downloadHistory,#openCloud {color:#7cddd5}
+    #methods button {display:block;width:100%;text-align:left;padding:12px}
+    #methods button:first-child,#sync {color:#7cddd5}
+    #account details {margin-top:16px}
+    #account summary {cursor:pointer}
+    #accountStatus,#deleteAccount {color:#ffaf77}
+    #historyButton.failed span {display:inline}
+    #historyButton.failed {color:#ffaf77}
+    footer nav {min-height:40px}
+    @media(max-width:960px) {footer .wide {display:none} footer nav {gap:12px;justify-content:space-between} #storageStatus {display:none} #historyButton {margin:0}}
+    @media(max-width:420px) {#keyboardShop {display:none}}
+    @media(max-width:450px) {footer nav {font-size:12px;padding:0 10px;gap:4px} #keyboardShop small {display:block;margin:0} footer :is(button,a) {padding:6px 0}}
   </style>
 </head>
 <body>
@@ -251,7 +274,58 @@
         >Kayber requires a browser with HTML5 Canvas and WebGL2 support.</canvas>
       </main>
     </div>
+    <footer>
+      <nav aria-label="Kayber services">
+        <button id="historyButton" aria-haspopup="dialog"><span id="storageStatus">On this browser</span>Backups</button>
+        <a class="wide" href="https://github.com/xander1421/kayber/releases/latest" target="_blank" rel="noopener">Free desktop app ↗</a>
+        <a id="keyboardShop" href="https://www.keychron.com/?ref=kayber" target="_blank" rel="sponsored noopener noreferrer">Keychron ↗ <small>Affiliate link</small></a>
+        <button class="wide" id="partners" aria-haspopup="dialog">Sponsorships</button>
+        <a href="./privacy/" target="_blank" rel="noopener">Privacy</a>
+        <button id="accountButton" aria-haspopup="dialog">Sign in</button>
+        <button id="pro" aria-haspopup="dialog">Kayber Pro</button>
+      </nav>
+    </footer>
   </div>
+
+  <dialog id="account" aria-labelledby="accountTitle">
+    <button aria-label="Close" autofocus>Close</button>
+    <h2 id="accountTitle">Kayber account</h2>
+    <div id="guest">
+      <p>Sign in for free to sync completed lessons across browsers. Stay a guest to keep practice on this device.</p>
+      <p>Account sync stores lesson results, key timings and errors. Settings and imported code stay local. Your guest history stays separate until you import it. <a href="./privacy/" target="_blank" rel="noopener">Privacy</a></p>
+      <div id="methods"></div>
+      <p id="accountHint"></p>
+    </div>
+    <div id="member" hidden>
+      <p id="identity"></p>
+      <p>New results sync automatically. Use the same sign-in method on your other devices. Removing a local result does not erase it from your account.</p>
+      <button id="sync">Sync now</button>
+      <button id="importGuest">Import guest history</button>
+      <button id="logout">Sign out</button>
+      <details><summary>Manage account data</summary>
+        <p>Each account holds up to 10,000 results. Download a copy in Backups before deleting. Encrypted Pro backups are managed separately.</p>
+        <button id="deleteAccount">Delete account and synced results</button>
+      </details>
+    </div>
+    <p id="accountStatus" role="status"></p>
+  </dialog>
+
+  <dialog id="history" aria-labelledby="historyTitle">
+    <button id="closeHistory" aria-label="Close" autofocus>Close</button>
+    <h2 id="historyTitle">Back up progress</h2>
+    <p id="historySummary"></p>
+    <p>Clearing site data removes your local profile. Other browsers and the desktop app keep separate copies.</p>
+    <h3>Free file backup</h3>
+    <p>Download lesson history, including key timings and errors, as an unencrypted JSON file. Keep it private. Restore adds missing results without replacing existing ones.</p>
+    <button id="downloadHistory">Download history</button>
+    <button id="restoreHistory">Restore file</button>
+    <input id="historyFile" type="file" accept=".json,application/json" hidden>
+    <p id="fileStatus" role="status"></p>
+    <p>For settings and custom layouts too, use the full JSON export in Settings.</p>
+    <h3>Encrypted cloud backup</h3>
+    <p>Pro and lifetime users can save and merge results manually. Keep your license email and backup passphrase. These backups are separate from account sync.</p>
+    <button id="openCloud">Cloud backup</button>
+  </dialog>
 
   <dialog id="support" aria-labelledby="supportTitle">
     <button id="close" aria-label="Close" autofocus>Close</button>
@@ -277,7 +351,7 @@
     <p id="notice" role="status"></p>
     <h3>Try a keyboard</h3>
     <p><a href="https://www.keychron.com/?ref=kayber" target="_blank" rel="sponsored noopener noreferrer">Shop Keychron ↗</a> · I may earn a commission on purchases through this link.</p>
-    <h3>Work with me</h3>
+    <h3 id="partnerships" tabindex="-1">Work with me</h3>
     <p><a href="mailto:alexpruteanu@hotmail.com?subject=Kayber%20keyboard%20sponsorship">Sponsor a keyboard model</a>
     <a href="mailto:alexpruteanu@hotmail.com?subject=Kayber%20team%20or%20classroom">Discuss a class or team</a>
     <a href="mailto:alexpruteanu@hotmail.com?subject=Kayber%20event">Plan a tournament</a></p>
@@ -285,6 +359,7 @@
   <script src="./ads.js"></script>
   <script src="./rooms.js"></script>
   <script type="module">
+    import { prepareAccount } from "./account.js";
     import { installSupport } from "./support.js";
 
     const statusEl = document.getElementById("boot-status");
@@ -294,10 +369,12 @@
     async function boot() {
       try {
         const { default: init, WebHandle } = await import("./pkg/keybr_app.js");
+        const ready = await prepareAccount();
         await init();
         const handle = new WebHandle();
         installSupport(handle);
         await handle.start(canvas);
+        ready(handle);
         overlayEl.classList.add("done");
         setTimeout(() => overlayEl.remove(), 260);
         canvas.focus();

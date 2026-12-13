@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kayber privacy and account data</title>
+<meta name="description" content="How Kayber stores typing history, uses Google and GitHub sign-in, syncs results, and lets you export or delete account data.">
+<link rel="canonical" href="https://www.alexpruteanu.cloud/kayber/privacy/">
+<meta property="og:title" content="Kayber privacy and account data">
+<meta property="og:image" content="https://www.alexpruteanu.cloud/og-image.png">
+<style>
+  :root{color-scheme:dark;background:#121418;color:#c6cdd6;font:17px/1.58 system-ui,sans-serif}
+  main{max-width:680px;margin:4rem auto;padding:0 1.3rem 3rem}
+  h1,h2{color:#f0f2f4;line-height:1.2;letter-spacing:-.025em}
+  h2{font-size:1.24rem;margin:2rem 0 .5rem}
+  a{color:#7cddd5;text-underline-offset:3px}p{margin:.5rem 0}
+</style>
+<main>
+<a href="../">← Back to Kayber</a>
+<h1>Privacy and account data</h1>
+<p>Kayber is a typing trainer by Alexandru Pruteanu. You can practice without an account. Sign in to carry your lesson history between browsers.</p>
+<h2>On your device</h2>
+<p>Kayber stores settings and practice history in browser storage or the desktop profile. Guest history stays on the device unless you choose to import it into an account or save a cloud backup. Files imported for code drills stay in memory and those drills are excluded from saved results.</p>
+<h2>What sign-in shares</h2>
+<p>When you choose Google or GitHub, Kayber requests an identifier to recognize you when you return. The server uses a temporary OAuth token to read the identifier, stores a hash of the provider and identifier, and discards the token. Kayber does not store your Google or GitHub email or request access to private repositories. Signing in with a passkey stores its public credential. Your device handles verification.</p>
+<p>Kayber assigns an account ID, counts accounts by sign-in method and uses a secure session cookie for up to 30 days. Different sign-in methods create separate accounts. Kayber uses provider data for account access and sync only.</p>
+<h2>What sync saves</h2>
+<p>Signed-in browsers send completed lesson results to Kayber on Cloudflare. These can include layout, exercise type, time, speed, accuracy, errors, key pairs and timing statistics. They can reveal typing patterns. Kayber stores up to 10,000 results per account to restore progress and calculate statistics. Account sync is separate from passphrase-encrypted backups. Settings and keyboard files stay local.</p>
+<p>When you race online, the room service processes your room ID, race progress and finish time. Cloudflare handles requests and uses IP addresses to limit traffic. Other players can see race progress. Hosts can export results and replays.</p>
+<h2>Purchases and backups</h2>
+<p>Dodo Payments handles checkout and delivers licenses. Kayber sends your license key to Dodo for validation when you unlock or use a Pro backup. A backup is encrypted in the browser with your passphrase and stored on Cloudflare under a license identifier. Keep the passphrase safe. Keychron affiliate links send a referral code to Keychron when opened.</p>
+<h2>Export or delete your data</h2>
+<p>Open Backups to download your results. The file is unencrypted. Sign out to end the session. Clearing site data removes local profiles on that browser and does not delete an account.</p>
+<p>In Account, open Manage account data to delete the account and its synced history. Clear site data on any other devices where you signed in to remove cached copies. Delete encrypted backups separately under Kayber Pro while the license is active. Deleting a Kayber account does not cancel a subscription or remove the payment provider’s records.</p>
+<p>For help, access or deletion requests, contact <a href="mailto:alexpruteanu@hotmail.com?subject=Kayber%20privacy">alexpruteanu@hotmail.com</a>. Never email passwords, passphrases or license keys.</p>
+</main>
+</html>

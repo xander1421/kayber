@@ -75,6 +75,18 @@ mod web {
             }
             let incoming: Vec<TypingResult> =
                 serde_json::from_str(json).map_err(|_| "Invalid backup")?;
+            if incoming.iter().any(|r| {
+                !(0.0..=1.0).contains(&r.accuracy)
+                    || r.speed_cpm < 0.0
+                    || !(0..=253_402_300_799_999).contains(&r.timestamp_ms)
+                    || r.histogram.samples.iter().any(|s| {
+                        char::from_u32(s.code_point).is_none()
+                            || s.hit_count > 1_000_000
+                            || s.miss_count > 1_000_000
+                    })
+            }) {
+                return Err("Invalid lesson data".into());
+            }
             let mut app = self.runner.app_mut::<KeybrApp>().ok_or("App busy")?;
             let results = &mut app.profile.results;
             let before = results.len();
@@ -84,8 +96,11 @@ mod web {
             results.sort_by_key(|r| r.timestamp_ms);
             let added = results.len() - before;
             if added > 0 {
+                app.persist_web();
                 app.recompute_curriculum();
-                app.regenerate_practice_lesson();
+                if app.practice_input.pos() == 0 {
+                    app.regenerate_practice_lesson();
+                }
             }
             Ok(added)
         }

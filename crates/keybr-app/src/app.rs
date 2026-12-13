@@ -34,6 +34,22 @@ use crate::theme::{
 
 const STORAGE_KEY: &str = "keybr_rs_profile_v1";
 
+#[cfg(target_arch = "wasm32")]
+fn profile_key() -> String {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = kayberProfileKey)]
+        fn profile_key_js(base: &str) -> String;
+    }
+    profile_key_js(STORAGE_KEY)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn profile_key() -> &'static str {
+    STORAGE_KEY
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
     Practice,
@@ -293,7 +309,7 @@ impl KeybrApp {
         #[allow(unused_mut)]
         let mut profile: ProfileState = cc
             .storage
-            .and_then(|s| s.get_string(STORAGE_KEY))
+            .and_then(|s| s.get_string(&profile_key()))
             .and_then(|raw| ProfileState::from_json(&raw).ok())
             .unwrap_or_default();
 
@@ -577,6 +593,19 @@ impl KeybrApp {
             self.cached_habit_key = key;
         }
         self.cached_habit.clone()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn persist_web(&self) {
+        use wasm_bindgen::prelude::*;
+        #[wasm_bindgen]
+        extern "C" {
+            #[wasm_bindgen(js_name = kayberSaveProfile)]
+            fn save_profile(key: &str, data: &str);
+        }
+        if let Ok(json) = self.profile.to_json_compact() {
+            save_profile(&profile_key(), &json);
+        }
     }
 
     pub fn switch_layout(&mut self, id: LayoutId) {
@@ -1519,6 +1548,8 @@ impl eframe::App for KeybrApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(target_arch = "wasm32")]
+        let previous_count = self.profile.results.len();
         let frame_start = Instant::now();
         // Finalize real Key -> Display-Present turnaround measured across `SwapBuffers`!
         if let Some(k_start) = self.pending_key_present_start.take() {
@@ -2020,6 +2051,11 @@ impl eframe::App for KeybrApp {
             }
         }
 
+        #[cfg(target_arch = "wasm32")]
+        if self.profile.results.len() != previous_count {
+            self.persist_web();
+        }
+
         // Smart idle-wake pacing: full refresh while animating/typing, clean idle sleep when settled
         // so Wayland compositor frame callback is clear for instant `<1ms` first-keypress wakeup!
         let continuous = self.needs_continuous_repaint();
@@ -2037,6 +2073,12 @@ impl eframe::App for KeybrApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = storage;
+            self.persist_web();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Ok(json) = self.profile.to_json_compact() {
             storage.set_string(STORAGE_KEY, json);
         }
