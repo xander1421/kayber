@@ -873,18 +873,6 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
         ui.add_space(10.0);
 
         app.detector.controls(ui, &mut app.profile.settings.cyber_fx);
-        #[cfg(target_arch = "wasm32")]
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::Hyperlink::from_label_and_url(
-                    "Shop Keychron",
-                    "https://www.keychron.com/?ref=jemnoohz",
-                )
-                .open_in_new_tab(true),
-            );
-            ui.label(RichText::new("I may earn a commission on purchases through this link.")
-                .font(ui_font(11.5)).color(palette.text_secondary));
-        });
         ui.add_space(8.0);
         let cols_per_row = if ui.available_width() >= 510.0 { 3 } else { 2 };
         let mut decks = DeckModelId::ALL;

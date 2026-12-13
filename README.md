@@ -54,8 +54,6 @@ Open **Practice** and select the keyboard name to see **Auto-detect keyboard**. 
 
 ### Keychron layouts
 
-The web picker includes a separate “Shop Keychron” affiliate link. I may earn a commission on purchases through this link. Selecting a layout stays in Kayber. Desktop builds omit the link.
-
 New profiles start with the Keychron K2. A detected keyboard takes priority when auto-detection is enabled. Open the keyboard picker in Practice to preview each layout and pin a manual choice.
 
 Select the deck name in Practice to switch manually. All four ANSI layouts are available immediately.
