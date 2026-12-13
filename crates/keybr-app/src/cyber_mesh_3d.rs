@@ -1400,50 +1400,51 @@ void main() {
             metallic = 0.0;
             rough = 0.28;
         } else if (part > 2.5) {
-            // Recessed smoky switch housing + soft under-cap LED diffuser glow
+            // Recessed smoky switch housing + vibrant under-cap LED diffuser glow
             albedo = vec3(0.018, 0.020, 0.025);
             metallic = 0.0;
             rough = 0.62;
-            emissive = mix(ktint_lin, pri_lin, 0.22) * (0.04 + kglow * 1.10) * fx;
+            emissive = mix(ktint_lin, pri_lin, 0.25) * (0.05 + kglow * 1.45) * fx;
         } else if (part > 1.5) {
-            // Sculpted PBT keycap concave top dish with true 3D UV-mapped dye-sub/doubleshot legends!
+            // Sculpted PBT keycap concave top dish with razor-sharp 2048px 3D UV-mapped legends!
             float pbt = filtered_micro_grain(v_world_pos.xz, 48.0);
-            albedo = ktint_lin * (1.0 + pbt * 0.028);
+            albedo = ktint_lin * (1.0 + pbt * 0.024);
             metallic = 0.0;
-            rough = clamp(0.45 + pbt * 0.035, 0.36, 0.56);
+            rough = clamp(0.42 + pbt * 0.032, 0.34, 0.54);
 
             vec2 luv = v_uv_ao.xy;
-            if (luv.x > 0.03 && luv.x < 0.97 && luv.y > 0.03 && luv.y < 0.97) {
+            if (luv.x > 0.02 && luv.x < 0.98 && luv.y > 0.02 && luv.y < 0.98) {
                 vec2 cell = vec2(float(kid & 7), float(kid >> 3));
                 vec2 atlas_uv = (cell + luv) * 0.125;
                 vec2 cov = texture(u_legend_atlas, atlas_uv).rg;
                 vec4 lp = u_key_leg_pri[kid];
                 vec4 ls = u_key_leg_sub[kid];
-                float pri_c = clamp(cov.r * lp.a, 0.0, 1.0);
-                float sub_c = clamp(cov.g * ls.a, 0.0, 1.0);
+                // Crisp coverage curve counters mipmap thinning so thin strokes stay solid ink!
+                float pri_c = clamp(smoothstep(0.14, 0.72, cov.r) * lp.a, 0.0, 1.0);
+                float sub_c = clamp(smoothstep(0.16, 0.76, cov.g) * ls.a, 0.0, 1.0);
                 vec3 pri_ink = srgb_to_linear(lp.rgb);
                 vec3 sub_ink = srgb_to_linear(ls.rgb);
 
                 albedo = mix(albedo, sub_ink, sub_c);
                 albedo = mix(albedo, pri_ink, pri_c);
-                // Doubleshot legend ink has slightly smoother micro-sheen than textured PBT surround
-                rough = mix(rough, 0.26, max(pri_c, sub_c) * 0.65);
-                // Restrained backlit shine-through when targeted or struck
-                emissive += pri_ink * pri_c * kglow * 0.34 * fx;
+                rough = mix(rough, 0.24, max(pri_c, sub_c) * 0.65);
+                // Crisp legend legibility lift (keeps light ink razor-clear on dark caps & backlit on active target!)
+                float leg_lift = mix(0.08, 0.44 * fx, clamp(kglow, 0.0, 1.0));
+                emissive += pri_ink * pri_c * leg_lift + sub_ink * sub_c * (0.05 + 0.18 * kglow * fx);
             }
-            emissive += ktint_lin * (kglow * 0.14 * fx);
+            emissive += ktint_lin * (kglow * 0.26 * fx);
         } else if (part > 0.5) {
             // Filleted PBT shoulder rim — pure dielectric with tighter gloss catching studio softbox rim!
-            albedo = ktint_lin * 1.03;
+            albedo = ktint_lin * 1.04;
             metallic = 0.0;
-            rough = 0.28;
-            emissive += ktint_lin * (kglow * 0.18 * fx);
+            rough = 0.26;
+            emissive += ktint_lin * (kglow * 0.30 * fx);
         } else {
             // Tapered PBT keycap skirt darkened naturally by baked inter-key cavity AO
-            albedo = ktint_lin * 0.86;
+            albedo = ktint_lin * 0.88;
             metallic = 0.0;
-            rough = 0.52;
-            emissive += ktint_lin * (kglow * 0.26 * fx);
+            rough = 0.50;
+            emissive += ktint_lin * (kglow * 0.36 * fx);
         }
     }
 
@@ -1452,9 +1453,9 @@ void main() {
     float a2 = max(a * a, 0.0004);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
-    // 1. Primary Studio Key Light (soft overhead front-left)
-    vec3 L_key = normalize(vec3(-0.34, 0.88, 0.33));
-    vec3 C_key = (u_is_light > 0.5) ? vec3(1.15, 1.14, 1.12) : vec3(1.25, 1.24, 1.22);
+    // 1. Primary Studio Key Light (calibrated exposure compensating Lambertian / PI for true rich colors!)
+    vec3 L_key = normalize(vec3(-0.32, 0.90, 0.30));
+    vec3 C_key = (u_is_light > 0.5) ? vec3(2.35, 2.33, 2.28) : vec3(2.75, 2.72, 2.66);
     float NoL_key = max(dot(N, L_key), 0.0);
     vec3 H_key = normalize(L_key + V);
     float NoH_key = max(dot(N, H_key), 0.0);
@@ -1464,9 +1465,9 @@ void main() {
     vec3 diff_key = (vec3(1.0) - F_key) * (1.0 - metallic) * albedo / 3.14159265;
     vec3 direct = (diff_key * ao + spec_key) * C_key * NoL_key;
 
-    // 2. Back-Right Studio Rim Light (sculpts keycap silhouettes & CNC chamfer edges)
-    vec3 L_rim = normalize(vec3(0.58, 0.42, -0.70));
-    vec3 C_rim = (u_is_light > 0.5) ? vec3(0.42, 0.46, 0.52) : vec3(0.54, 0.64, 0.78);
+    // 2. Back-Right Studio Rim Light (gleams on 45-deg CNC chamfers, keycap shoulders & brass screws!)
+    vec3 L_rim = normalize(vec3(0.56, 0.44, -0.70));
+    vec3 C_rim = (u_is_light > 0.5) ? vec3(0.85, 0.90, 0.98) : vec3(1.12, 1.26, 1.50);
     float NoL_rim = max(dot(N, L_rim), 0.0);
     vec3 H_rim = normalize(L_rim + V);
     float NoH_rim = max(dot(N, H_rim), 0.0);
@@ -1483,23 +1484,23 @@ void main() {
     float spec_occ = clamp(pow(NoV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
     vec3 ibl_spec = env_spec * (F0 * brdf.x + brdf.y) * spec_occ;
 
-    vec3 hemi_sky = (u_is_light > 0.5) ? vec3(0.56, 0.58, 0.62) : vec3(0.16, 0.18, 0.22);
-    vec3 hemi_gnd = (u_is_light > 0.5) ? vec3(0.28, 0.29, 0.32) : vec3(0.055, 0.060, 0.072);
+    vec3 hemi_sky = (u_is_light > 0.5) ? vec3(0.62, 0.64, 0.68) : vec3(0.28, 0.31, 0.38);
+    vec3 hemi_gnd = (u_is_light > 0.5) ? vec3(0.32, 0.33, 0.36) : vec3(0.09, 0.10, 0.13);
     vec3 ibl_diff = mix(hemi_gnd, hemi_sky, N.y * 0.5 + 0.5) * albedo * (1.0 - metallic) * ao;
 
-    // 4. Restrained dynamic point light on strike/target (calibrated so target caps never wash out to white!)
+    // 4. Warm physical dynamic point light on strike/target (illuminates neighboring skirts without washing legend!)
     vec3 dyn_contrib = vec3(0.0);
     if (u_dyn_light_pos.w > 0.01) {
         vec3 to_l = u_dyn_light_pos.xyz - v_world_pos;
         float dist2 = dot(to_l, to_l);
         vec3 L_dyn = to_l * inversesqrt(max(dist2, 0.0001));
-        float atten = u_dyn_light_pos.w / (1.0 + 1.45 * dist2);
+        float atten = u_dyn_light_pos.w / (1.0 + 1.15 * dist2);
         float NoL_d = max(dot(N, L_dyn), 0.0);
         vec3 H_d = normalize(L_dyn + V);
         float NoH_d = max(dot(N, H_d), 0.0);
         vec3 spec_d = F0 * (d_ggx(NoH_d, a2) * v_smith_ggx(NoV, NoL_d, a2));
         vec3 dyn_col = srgb_to_linear(u_dyn_light_col);
-        dyn_contrib = dyn_col * ((albedo * (1.0 - metallic) / 3.14159265) * 0.72 + spec_d * 0.45) * NoL_d * atten;
+        dyn_contrib = dyn_col * ((albedo * (1.0 - metallic) / 3.14159265) * 1.15 + spec_d * 0.62) * NoL_d * atten;
     }
 
     if (u_shockwave.w > 0.01 && fx > 0.05) {
@@ -1568,8 +1569,8 @@ out vec2 v_chan;
 void main() {
     v_uv = a_uv;
     v_chan = a_chan;
-    // Map [0..1024] x [0..1024] -> [-1..1] with y=0 at texture v=0 (matches top -Z edge of keycap!)
-    vec2 ndc = (a_pos / 512.0) - 1.0;
+    // Map [0..2048] x [0..2048] -> [-1..1] with y=0 at texture v=0 (matches top -Z edge of keycap!)
+    vec2 ndc = (a_pos / 1024.0) - 1.0;
     gl_Position = vec4(ndc, 0.0, 1.0);
 }
 "#;
@@ -1620,7 +1621,7 @@ impl CyberMesh3DRenderer {
 
             let resolve_vao = gl.create_vertex_array().map_err(|e| format!("resolve vao: {e}"))?;
 
-            // Legend atlas FBO (1024×1024 RGBA8, 8×8 grid of 128×128 keycap top-face cells)
+            // Legend atlas FBO (2048×2048 RGBA8, 8×8 grid of 256×256 crisp keycap top-face cells)
             let atlas_vao = gl.create_vertex_array().map_err(|e| format!("atlas vao: {e}"))?;
             let atlas_vbo = gl.create_buffer().map_err(|e| format!("atlas vbo: {e}"))?;
             let atlas_ebo = gl.create_buffer().map_err(|e| format!("atlas ebo: {e}"))?;
@@ -1648,8 +1649,8 @@ impl CyberMesh3DRenderer {
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA8 as i32,
-                1024,
-                1024,
+                2048,
+                2048,
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
@@ -1748,7 +1749,7 @@ impl CyberMesh3DRenderer {
 
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.atlas_fbo));
-            gl.viewport(0, 0, 1024, 1024);
+            gl.viewport(0, 0, 2048, 2048);
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
@@ -2197,29 +2198,30 @@ fn build_slab60_chassis(verts: &mut Vec<MeshVertex>) {
     push_box(verts, 7.95, 8.02, -0.28, -0.18, -2.20, 2.20, [-3.0, 1.0, 0.1]);
 }
 
-/// Unified organic GEIGEIGEIST Totem Split 38 CNC Enclosure:
-/// Single continuous corner-filleted & 45-deg chamfered silhouette per split half (zero intersecting boxes!),
-/// circular countersunk brass screws, recessed jeweled LED pip, 16-sided stepped brushed-aluminum TRRS plugs,
-/// left-flank USB-C housing, and smooth 32-segment Bishop-frame braided cubic Bezier interconnect cable!
+/// Crisp Architectural GEIGEIGEIST Totem Split 38 CNC Enclosure:
+/// Preserves the iconic straight-rail & stepped-wing silhouette of the real Totem (zero blobby potato curves!),
+/// unified into a single watertight 45-deg CNC-chamfered extrusion per split half (zero z-fighting boxes!),
+/// recessed brushed-brass top screws & corner status LED seated cleanly INSIDE the straight top bezel,
+/// sleek non-clipping front accent diffuser rail, 16-sided revolved machined TRRS plugs,
+/// left-flank USB-C plug, and 32-segment Bishop-frame braided cubic Bezier interconnect cable!
 fn build_totem_split_chassis(verts: &mut Vec<MeshVertex>) {
     let half_gap_x = 4.35f32;
     let splay = 0.19f32;
 
-    // Clean CCW organic Totem left-half contour (in local half coords) wrapping main cols + pinky wing + thumb fan
-    let left_outline: [[f32; 2]; 13] = [
-        [-2.94, -0.92], // top-left Q
-        [-1.68, -1.52], // top-left W
-        [-0.64, -1.88], // top-left E (tallest column)
-        [0.66, -1.88],  // top-right E
-        [2.76, -1.46],  // top-right T / TRRS corner
-        [2.84, 1.56],   // inner right straight wall
-        [3.48, 2.74],   // outer corner of inner thumb
-        [2.68, 3.66],   // bottom apex of inner thumb
-        [0.10, 3.00],   // bottom of outer thumb
-        [-0.36, 1.98],  // inner thumb tuck below C/X
-        [-2.62, 2.34],  // bottom below Z
-        [-3.84, 2.16],  // outer bottom of splayed pinky wing
-        [-3.88, 0.82],  // outer top of splayed pinky wing
+    // Exact crisp architectural left-half Totem perimeter (matches real Totem photo & 1e7bafa silhouette!)
+    let left_outline: [[f32; 2]; 12] = [
+        [-2.90, -1.88], // top-left corner (cleanly houses corner status LED inside bezel)
+        [2.78, -1.88],  // straight top rail (cleanly houses both brass screws & perpendicular TRRS exit)
+        [2.78, 1.72],   // straight inner right wall
+        [3.48, 2.34],   // thumb wing outer-right bevel
+        [3.46, 3.60],   // thumb wing bottom-right
+        [0.02, 3.60],   // straight thumb wing bottom
+        [0.02, 2.04],   // crisp inner step into front wall
+        [-2.72, 2.04],  // straight front wall (hosts subtle glowing accent rail)
+        [-3.78, 2.18],  // splayed pinky wing bottom-left
+        [-3.94, 0.88],  // splayed pinky wing top-left
+        [-2.90, 0.72],  // crisp step back to outer left wall
+        [-2.90, -0.50], // straight outer left wall beside Q
     ];
 
     for side in [-1.0f32, 1.0f32] {
@@ -2235,80 +2237,91 @@ fn build_totem_split_chassis(verts: &mut Vec<MeshVertex>) {
         } else {
             left_outline.iter().rev().map(|&[x, z]| [-x, z]).collect()
         };
-        let rounded = fillet_polygon_2d(&outline, 0.24, 3);
+        // Tight machined 0.08 CNC corner micro-chamfer (crisp geometric edges, never blobby!)
+        let chamfered = fillet_polygon_2d(&outline, 0.08, 2);
         push_extruded_beveled_polygon(
             verts,
-            &rounded,
+            &chamfered,
             -0.26,
             0.02,
-            0.065,
             0.055,
+            0.048,
             to_world(0.0, 0.0, 0.0),
             yaw,
-            [-1.0, 0.0, 0.46],
-            [-1.0, 1.0, 0.26],
+            [-1.0, 0.0, 0.44],
+            [-1.0, 1.0, 0.22],
         );
 
-        // Countersunk circular brushed-brass top case screws (12-sided revolved cylinders)
+        // Sleek glowing front edge diffuser strip tucked cleanly on the recessed front wall (zero thumb clip!)
+        let (ax0, ax1) = if side < 0.0 { (-2.64, -0.06) } else { (0.06, 2.64) };
+        push_transformed_box(
+            verts,
+            ax0, ax1, -0.18, -0.11, 2.03, 2.085,
+            to_world(0.0, 0.0, 0.0), [0.0, yaw, 0.0],
+            [-3.0, 0.0, 0.10],
+        );
+
+        // Countersunk circular brushed-brass top case screws seated well inside straight top rail
         for sx in [-1.05f32, 2.02] {
             let screw_x = if side < 0.0 { sx } else { -sx };
-            let s_bot = to_world(screw_x, 0.015, -1.52);
-            let s_top = to_world(screw_x, 0.048, -1.52);
-            push_cylinder_revolved(verts, s_bot, s_top, 0.11, 0.095, 12, [-5.0, 0.0, 0.24]);
+            let s_bot = to_world(screw_x, 0.015, -1.62);
+            let s_top = to_world(screw_x, 0.048, -1.62);
+            push_cylinder_revolved(verts, s_bot, s_top, 0.11, 0.095, 12, [-5.0, 0.0, 0.22]);
         }
 
-        // Recessed circular dark bezel + small jeweled corner status LED lens
-        let led_pos = to_world(side * 2.26, 0.015, -1.24);
-        let led_bezel_top = to_world(side * 2.26, 0.038, -1.24);
-        let led_dome_top = to_world(side * 2.26, 0.052, -1.24);
-        push_cylinder_revolved(verts, led_pos, led_bezel_top, 0.115, 0.105, 14, [-2.0, 0.0, 0.45]);
-        push_cylinder_revolved(verts, led_bezel_top, led_dome_top, 0.078, 0.055, 14, [-3.0, 2.0, 0.14]);
+        // Recessed metallic bezel + glowing crimson corner status LED cleanly inside top outer corner
+        let led_x = side * 2.46;
+        let led_pos = to_world(led_x, 0.015, -1.44);
+        let led_bezel_top = to_world(led_x, 0.038, -1.44);
+        let led_dome_top = to_world(led_x, 0.055, -1.44);
+        push_cylinder_revolved(verts, led_pos, led_bezel_top, 0.125, 0.115, 14, [-2.0, 0.0, 0.42]);
+        push_cylinder_revolved(verts, led_bezel_top, led_dome_top, 0.088, 0.065, 14, [-3.0, 2.0, 0.12]);
 
-        // Stepped 16-sided revolved brushed-aluminum TRRS plug + brass collar + rubber boot
+        // Stepped 16-sided revolved brushed-aluminum TRRS plug exiting straight top rail
         let jack_x = -side * 1.92;
-        let j0 = to_world(jack_x, -0.12, -1.48);
-        let j1 = to_world(jack_x, -0.12, -1.62);
-        let j2 = to_world(jack_x, -0.12, -2.14);
-        let j3 = to_world(jack_x, -0.12, -2.42);
-        push_cylinder_revolved(verts, j0, j1, 0.135, 0.135, 16, [-5.0, 0.0, 0.22]); // subtle brass ring
+        let j0 = to_world(jack_x, -0.12, -1.86);
+        let j1 = to_world(jack_x, -0.12, -2.00);
+        let j2 = to_world(jack_x, -0.12, -2.52);
+        let j3 = to_world(jack_x, -0.12, -2.80);
+        push_cylinder_revolved(verts, j0, j1, 0.135, 0.135, 16, [-5.0, 0.0, 0.22]); // subtle brass collar
         push_cylinder_revolved(verts, j1, j2, 0.145, 0.138, 16, [-4.0, 0.0, 0.18]); // machined silver barrel
-        push_cylinder_revolved(verts, j2, j3, 0.112, 0.088, 14, [-2.0, 1.0, 0.68]); // tapered strain boot
+        push_cylinder_revolved(verts, j2, j3, 0.112, 0.088, 14, [-2.0, 1.0, 0.65]); // tapered strain boot
     }
 
-    // Sleek chamfered left-flank USB-C connector housing
+    // Sleek left-flank USB-C connector housing seated cleanly into straight left wall
     let left_usb_a = {
         let c = (-splay).cos();
         let s = (-splay).sin();
-        [-half_gap_x + (-2.88 * c - (-0.50) * s), -0.12, (-2.88 * s + (-0.50) * c) - 0.20]
+        [-half_gap_x + (-2.88 * c - (-1.05) * s), -0.12, (-2.88 * s + (-1.05) * c) - 0.20]
     };
     let left_usb_b = {
         let c = (-splay).cos();
         let s = (-splay).sin();
-        [-half_gap_x + (-3.65 * c - (-0.50) * s), -0.12, (-3.65 * s + (-0.50) * c) - 0.20]
+        [-half_gap_x + (-3.72 * c - (-1.05) * s), -0.12, (-3.72 * s + (-1.05) * c) - 0.20]
     };
-    push_cylinder_revolved(verts, left_usb_a, left_usb_b, 0.14, 0.11, 14, [-2.0, 1.0, 0.58]);
+    push_cylinder_revolved(verts, left_usb_a, left_usb_b, 0.14, 0.11, 14, [-2.0, 1.0, 0.56]);
 
     // Smooth 32-segment Bishop-frame cubic Bezier braided TRRS interconnect cable
-    // whose exit tangents match the rotated left/right plugs exactly (zero kink!).
+    // whose exit tangents match the rotated left/right plugs at z=-2.76 exactly (zero kink!).
     let p0 = {
         let c = (-splay).cos();
         let s = (-splay).sin();
-        [-half_gap_x + (1.92 * c - (-2.38) * s), -0.12, (1.92 * s + (-2.38) * c) - 0.20]
+        [-half_gap_x + (1.92 * c - (-2.76) * s), -0.12, (1.92 * s + (-2.76) * c) - 0.20]
     };
     let t0 = {
         let c = (-splay).cos();
         let s = (-splay).sin();
-        [s * 2.15, 0.06, -c * 2.15]
+        [s * 2.10, 0.06, -c * 2.10]
     };
     let p3 = {
         let c = splay.cos();
         let s = splay.sin();
-        [half_gap_x + (-1.92 * c - (-2.38) * s), -0.12, (-1.92 * s + (-2.38) * c) - 0.20]
+        [half_gap_x + (-1.92 * c - (-2.76) * s), -0.12, (-1.92 * s + (-2.76) * c) - 0.20]
     };
     let t3 = {
         let c = splay.cos();
         let s = splay.sin();
-        [s * 2.15, 0.06, -c * 2.15]
+        [s * 2.10, 0.06, -c * 2.10]
     };
     let p1 = [p0[0] + t0[0], p0[1] + t0[1], p0[2] + t0[2]];
     let p2 = [p3[0] + t3[0], p3[1] + t3[1], p3[2] + t3[2]];
@@ -2338,7 +2351,7 @@ fn build_corne42_chassis(verts: &mut Vec<MeshVertex>) {
         } else {
             left_outline.iter().rev().map(|&[x, z]| [-x, z]).collect()
         };
-        let rounded = fillet_polygon_2d(&outline, 0.22, 3);
+        let rounded = fillet_polygon_2d(&outline, 0.10, 2);
         push_extruded_beveled_polygon(
             verts, &rounded, -0.32, 0.02, 0.065, 0.055,
             to_world(0.0, 0.0, 0.0), yaw, [-1.0, 0.0, 0.34], [-1.0, 1.0, 0.20],
@@ -2384,7 +2397,7 @@ fn build_sweep34_chassis(verts: &mut Vec<MeshVertex>) {
         } else {
             left_outline.iter().rev().map(|&[x, z]| [-x, z]).collect()
         };
-        let rounded = fillet_polygon_2d(&outline, 0.24, 3);
+        let rounded = fillet_polygon_2d(&outline, 0.12, 2);
         push_extruded_beveled_polygon(
             verts, &rounded, -0.16, 0.02, 0.045, 0.04,
             to_world(0.0, 0.0, 0.0), yaw, [-1.0, 0.0, 0.38], [-1.0, 1.0, 0.22],
@@ -2418,7 +2431,7 @@ fn build_sofle58_chassis(verts: &mut Vec<MeshVertex>) {
         } else {
             left_outline.iter().rev().map(|&[x, z]| [-x, z]).collect()
         };
-        let rounded = fillet_polygon_2d(&outline, 0.22, 3);
+        let rounded = fillet_polygon_2d(&outline, 0.10, 2);
         push_extruded_beveled_polygon(
             verts, &rounded, -0.36, 0.02, 0.065, 0.055,
             to_world(0.0, 0.0, 0.0), yaw, [-1.0, 0.0, 0.32], [-1.0, 1.0, 0.20],

@@ -357,13 +357,13 @@ impl DeckColors {
         Self {
             preset_name: "Totem Teal & Coral".to_string(),
             use_custom_colors: true,
-            case_rgb: [30, 32, 37],          // Bead-blasted matte charcoal
-            alpha_rgb: [78, 152, 156],       // Calibrated slate-teal PBT
-            modifier_rgb: [72, 66, 88],      // Smoky plum-slate PBT
-            accent_key_rgb: [238, 72, 54],   // Signal coral-red primary thumb
+            case_rgb: [28, 30, 36],          // Bead-blasted matte charcoal
+            alpha_rgb: [90, 178, 182],       // Vibrant teal PBT alphas
+            modifier_rgb: [88, 72, 114],     // Smoky plum-slate PBT mods
+            accent_key_rgb: [236, 68, 48],   // Signal coral-red primary thumb
             alpha_legend_rgb: [14, 18, 22],  // Deep obsidian dye-sub legends
-            mod_legend_rgb: [242, 236, 248], // High-contrast alabaster legends on plum
-            led_rgb: [245, 72, 56],          // Warm crimson indicator LEDs
+            mod_legend_rgb: [244, 240, 250], // High-contrast alabaster legends on plum
+            led_rgb: [245, 58, 62],          // Warm crimson indicator LEDs
         }
     }
 

@@ -509,15 +509,14 @@ impl CyberKeyboard3D {
         let pitch = (self.pitch + hover_pitch).clamp(0.24, 1.44);
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.5);
 
-        // Telephoto 27-degree studio product lens + exact projected AABB framing fit
-        // (fills ~80% cleanly on both wide desktop and narrow Hyprland tiles without wide-angle distortion!)
-        let fov_y = 27.0f32.to_radians();
+        // Telephoto 29-degree hero studio lens + tight AABB fit so the keyboard commands the stage boldly!
+        let fov_y = 29.0f32.to_radians();
         let tan_half_y = (fov_y * 0.5).tan();
         let tan_half_x = tan_half_y * aspect;
         let (half_w, half_d) = self.geometry.world_half_extents();
-        let dist_for_w = (half_w / (tan_half_x * 0.84)).max(11.0);
-        let proj_h = half_d * pitch.sin().max(0.42) + 0.95;
-        let dist_for_h = (proj_h / (tan_half_y * 0.78)).max(11.0);
+        let dist_for_w = (half_w / (tan_half_x * 0.90)).max(9.5);
+        let proj_h = half_d * pitch.sin().max(0.42) + 0.45;
+        let dist_for_h = (proj_h / (tan_half_y * 0.88)).max(9.5);
         let base_dist = dist_for_w.max(dist_for_h) / self.zoom;
         let shake_x = if self.glitch_shake > 0.01 {
             (self.clock * 78.0).sin() * 0.10 * self.glitch_shake
@@ -627,20 +626,20 @@ impl CyberKeyboard3D {
             ..DeckMeshUniforms::default()
         };
 
-        // Restrained physical dynamic point light (calibrated so target caps stay rich & tactile, never blown out!)
+        // Physical dynamic point light casting warm glow onto active target & neighboring keycap skirts
         if self.last_strike_energy > 0.08 {
             uniforms.dyn_light_pos = [
                 self.last_strike_pos[0],
                 self.last_strike_pos[1],
                 self.last_strike_pos[2],
-                self.last_strike_energy * 0.45,
+                self.last_strike_energy * 0.72,
             ];
             uniforms.dyn_light_col = self.last_strike_col;
         } else if let Some(t_idx) = expected_idx {
             if let Some(pose) = self.geometry.key_pose(t_idx) {
                 let [kx, ky, kz] = pose.top_world(0.0);
-                let pulse = 0.90 + 0.18 * (self.clock * 4.5).sin();
-                uniforms.dyn_light_pos = [kx, ky + 0.72, kz, pulse * 0.34 * fx.fx_intensity];
+                let pulse = 0.92 + 0.22 * (self.clock * 4.8).sin();
+                uniforms.dyn_light_pos = [kx, ky + 0.85, kz, pulse * 0.68 * fx.fx_intensity];
                 uniforms.dyn_light_col = rgb_f32(palette.accent_primary);
             }
         }
@@ -748,14 +747,14 @@ impl CyberKeyboard3D {
                     if let Some(lk) = lk_map.find(ch as u32) {
                         let cc = palette.confidence_color(lk.confidence, lk.is_included);
                         if !lk.is_included {
-                            tint = blend(base_cap, palette.key_locked, 0.62);
+                            tint = blend(base_cap, palette.key_locked, 0.52);
                             glow = 0.0;
                         } else if lk.is_focused {
-                            tint = blend(base_cap, palette.accent_primary, 0.30);
-                            glow = 0.38;
+                            tint = blend(base_cap, palette.accent_primary, 0.34);
+                            glow = 0.42;
                         } else {
                             tint = blend(base_cap, cc, 0.28);
-                            glow = 0.16;
+                            glow = 0.18;
                         }
                     }
                 }
@@ -779,11 +778,16 @@ impl CyberKeyboard3D {
                 glow = glow.max(0.55 + 0.22 * pulse);
             }
             if is_tap_target {
-                let strength = 0.24 + 0.76 * scaffold;
-                let pulse = 0.55 + 0.45 * (self.clock * 4.5).sin();
-                // Restrained target tint keeps PBT cap deeply saturated & legible (no cream blowout!)
-                tint = blend(tint, palette.accent_primary, (0.34 + 0.14 * pulse) * strength);
-                glow = glow.max((0.55 + 0.24 * pulse) * strength);
+                // Active target key ALWAYS pops unmistakably in 0ms (never fades into background!)
+                let strength = 0.68 + 0.32 * scaffold;
+                let pulse = 0.58 + 0.42 * (self.clock * 4.8).sin();
+                let target_warm = lerp_color(
+                    palette.accent_primary,
+                    Color32::from_rgb(255, 240, 212),
+                    0.38,
+                );
+                tint = blend(tint, target_warm, (0.66 + 0.18 * pulse) * strength);
+                glow = glow.max((0.86 + 0.26 * pulse) * strength);
             }
 
             let (primary_text, sub_text, is_dim_trans) = if let Some(b) = slot_binding {
@@ -803,30 +807,32 @@ impl CyberKeyboard3D {
                 (compact_cap_label(&key.label), None, false)
             };
 
-            let mut pri_col = if is_expected && scaffold > 0.25 {
+            let mut pri_col = if is_expected {
                 contrast_legend_c32(tint)
             } else if is_dim_trans {
-                with_alpha(palette.text_muted, 110)
+                with_alpha(palette.text_muted, 130)
             } else if display_layer_idx > 0 {
                 contrast_legend_c32(tint)
             } else if use_custom {
-                match role {
+                let pref = match role {
                     KeyRole::Alpha => rgb_u8_c32(dc.alpha_legend_rgb),
                     KeyRole::Modifier => rgb_u8_c32(dc.mod_legend_rgb),
                     KeyRole::Accent => contrast_legend_c32(tint),
-                }
+                };
+                // Enforce >=4.2:1 legibility against ACTUAL shaded cap color (never black-on-dark-grey!)
+                pick_readable_legend(pref, tint)
             } else {
                 contrast_legend_c32(tint)
             };
 
-            let sub_col = if is_expected && scaffold > 0.25 {
-                with_alpha(contrast_legend_c32(tint), 220)
+            let sub_col = if is_expected {
+                with_alpha(contrast_legend_c32(tint), 235)
             } else if is_dim_trans {
-                with_alpha(palette.text_muted, 95)
+                with_alpha(palette.text_muted, 110)
             } else if use_custom && role == KeyRole::Alpha {
-                with_alpha(rgb_u8_c32(dc.alpha_legend_rgb), 195)
+                with_alpha(pick_readable_legend(rgb_u8_c32(dc.alpha_legend_rgb), tint), 215)
             } else {
-                with_alpha(contrast_legend_c32(tint), 195)
+                with_alpha(contrast_legend_c32(tint), 215)
             };
 
             let mut pri_alpha = (pri_col.a() as f32) / 255.0;
@@ -1185,8 +1191,8 @@ fn hash_legend_specs(
     h
 }
 
-/// Tessellate all 64 keycap primary & hold sub-legends into a single `1024×1024` 8×8 UV Legend Atlas mesh
-/// using `egui`'s own live font texture (`TextureId::default()`) — ZERO extra crates, 0.00ms/frame cached!
+/// Tessellate all 64 keycap primary & hold sub-legends into a crisp `2048×2048` (256×256/key)
+/// 8×8 UV Legend Atlas mesh using `egui`'s live font texture — ZERO extra crates, 0.00ms/frame cached!
 fn build_legend_atlas_mesh(
     ui: &mut egui::Ui,
     hash: u64,
@@ -1213,9 +1219,10 @@ fn build_legend_atlas_mesh(
             return;
         }
         let gcenter = grect.center();
+        // Fit boldly into the 256×256 cell (allowing upscale up to 2.2x so single chars fill ~62% of cap!)
         let fit = ((max_w * key_aspect) / grect.width())
             .min(max_h / grect.height())
-            .min(1.0);
+            .min(2.2);
         let sx = fit / key_aspect;
         let sy = fit;
 
@@ -1258,20 +1265,27 @@ fn build_legend_atlas_mesh(
         }
         let col = (*idx & 7) as f32;
         let row = (*idx >> 3) as f32;
-        let x0 = col * 128.0;
-        let y0 = row * 128.0;
-        let cx = x0 + 64.0;
-        let long_pri = pri.chars().count() > 2 || *is_mod;
+        let x0 = col * 256.0;
+        let y0 = row * 256.0;
+        let cx = x0 + 128.0;
+        let char_count = pri.chars().count();
+        let long_pri = char_count > 2 || *is_mod;
 
         if let Some(sub) = sub_opt {
-            let pri_fid = if long_pri { mono_semibold(30.0) } else { mono_semibold(40.0) };
-            let sub_fid = mono_medium(23.0);
-            // Primary sits cleanly in upper 34% of cap; sub sits at 65% (well above 3D homing bar at 84%!)
-            append_text(pri, pri_fid, cx, y0 + 42.0, 94.0, 44.0, *aspect, [1.0, 0.0]);
-            append_text(sub, sub_fid, cx, y0 + 82.0, 92.0, 28.0, *aspect, [0.0, 1.0]);
+            let pri_fid = if long_pri { mono_semibold(44.0) } else { mono_semibold(60.0) };
+            let sub_fid = mono_semibold(36.0);
+            // Primary sits boldly in upper dish; hold sub-legend sits cleanly below (above 3D homing bar!)
+            append_text(pri, pri_fid, cx, y0 + 78.0, 206.0, 106.0, *aspect, [1.0, 0.0]);
+            append_text(sub, sub_fid, cx, y0 + 166.0, 206.0, 68.0, *aspect, [0.0, 1.0]);
         } else {
-            let pri_fid = if long_pri { mono_semibold(32.0) } else { mono_semibold(46.0) };
-            append_text(pri, pri_fid, cx, y0 + 60.0, 96.0, 56.0, *aspect, [1.0, 0.0]);
+            let pri_fid = if char_count == 1 {
+                mono_semibold(74.0)
+            } else if long_pri {
+                mono_semibold(48.0)
+            } else {
+                mono_semibold(62.0)
+            };
+            append_text(pri, pri_fid, cx, y0 + 124.0, 214.0, 168.0, *aspect, [1.0, 0.0]);
         }
     }
 
@@ -1317,11 +1331,20 @@ fn rgb_u8_c32(rgb: [u8; 3]) -> Color32 {
 }
 
 fn contrast_legend_c32(bg: Color32) -> Color32 {
-    let luma = 0.299 * (bg.r() as f32) + 0.587 * (bg.g() as f32) + 0.114 * (bg.b() as f32);
-    if luma > 118.0 {
-        Color32::from_rgb(15, 18, 22)
+    let dark = Color32::from_rgb(13, 17, 23);
+    let light = Color32::from_rgb(238, 243, 250);
+    if crate::theme::contrast_ratio(dark, bg) >= crate::theme::contrast_ratio(light, bg) {
+        dark
     } else {
-        Color32::from_rgb(242, 245, 249)
+        light
+    }
+}
+
+fn pick_readable_legend(preferred: Color32, bg: Color32) -> Color32 {
+    if crate::theme::contrast_ratio(preferred, bg) >= 4.2 {
+        preferred
+    } else {
+        contrast_legend_c32(bg)
     }
 }
 
@@ -1366,5 +1389,30 @@ fn compact_cap_label(raw: &str) -> String {
         _ if s.starts_with("Sft+ AltGr+") => format!("SA{}", &s[11..].trim()),
         _ if s.chars().count() > 5 => s.chars().take(4).collect(),
         _ => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_readable_legend;
+    use crate::theme::contrast_ratio;
+    use egui::Color32;
+
+    #[test]
+    fn keycap_legend_ink_enforces_wcag_contrast_on_both_locked_and_active_caps() {
+        let dark_ink = Color32::from_rgb(14, 18, 22);
+        // Dark locked slate keycap must flip to bright legible ink instead of dark-on-dark
+        let locked_cap = Color32::from_rgb(48, 56, 62);
+        let chosen_locked = pick_readable_legend(dark_ink, locked_cap);
+        assert!(
+            contrast_ratio(chosen_locked, locked_cap) >= 7.0,
+            "locked cap legend contrast too low: {:.2}",
+            contrast_ratio(chosen_locked, locked_cap)
+        );
+        // Bright teal active keycap keeps crisp dark obsidian dye-sub ink
+        let teal_cap = Color32::from_rgb(90, 178, 182);
+        let chosen_teal = pick_readable_legend(dark_ink, teal_cap);
+        assert_eq!(chosen_teal, dark_ink);
+        assert!(contrast_ratio(chosen_teal, teal_cap) >= 7.0);
     }
 }

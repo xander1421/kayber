@@ -66,28 +66,57 @@ pub fn install_fonts(ctx: &egui::Context) {
         FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMonoNL-SemiBold.ttf")).into(),
     );
 
-    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-        prop.insert(0, "geist_regular".into());
-    }
-    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-        mono.insert(0, "jb_mono_regular".into());
-    }
-    fonts.families.insert(
-        FontFamily::Name(FONT_UI_MEDIUM.into()),
-        vec!["geist_medium".into(), "geist_regular".into()],
-    );
-    fonts.families.insert(
-        FontFamily::Name(FONT_UI_SEMIBOLD.into()),
-        vec!["geist_semibold".into(), "geist_medium".into(), "geist_regular".into()],
-    );
-    fonts.families.insert(
-        FontFamily::Name(FONT_MONO_MEDIUM.into()),
-        vec!["jb_mono_medium".into(), "jb_mono_regular".into()],
-    );
-    fonts.families.insert(
-        FontFamily::Name(FONT_MONO_SEMIBOLD.into()),
-        vec!["jb_mono_semibold".into(), "jb_mono_medium".into(), "jb_mono_regular".into()],
-    );
+    let default_prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let default_mono = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut prop_chain = vec!["geist_regular".into(), "jb_mono_regular".into()];
+    prop_chain.extend(default_prop.iter().cloned());
+    fonts.families.insert(FontFamily::Proportional, prop_chain);
+
+    let mut mono_chain = vec!["jb_mono_regular".into()];
+    mono_chain.extend(default_mono.iter().cloned());
+    fonts.families.insert(FontFamily::Monospace, mono_chain);
+
+    let mut ui_med = vec!["geist_medium".into(), "geist_regular".into(), "jb_mono_medium".into()];
+    ui_med.extend(default_prop.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name(FONT_UI_MEDIUM.into()), ui_med);
+
+    let mut ui_semi = vec![
+        "geist_semibold".into(),
+        "geist_medium".into(),
+        "geist_regular".into(),
+        "jb_mono_semibold".into(),
+    ];
+    ui_semi.extend(default_prop);
+    fonts
+        .families
+        .insert(FontFamily::Name(FONT_UI_SEMIBOLD.into()), ui_semi);
+
+    let mut mono_med = vec!["jb_mono_medium".into(), "jb_mono_regular".into()];
+    mono_med.extend(default_mono.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name(FONT_MONO_MEDIUM.into()), mono_med);
+
+    let mut mono_semi = vec![
+        "jb_mono_semibold".into(),
+        "jb_mono_medium".into(),
+        "jb_mono_regular".into(),
+    ];
+    mono_semi.extend(default_mono);
+    fonts
+        .families
+        .insert(FontFamily::Name(FONT_MONO_SEMIBOLD.into()), mono_semi);
     ctx.set_fonts(fonts);
 }
 

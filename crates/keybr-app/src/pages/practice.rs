@@ -426,26 +426,41 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
             ui.add_space(12.0);
 
-            // ZONE 2C: Borderless Floating Editorial Typing Stage (28px JetBrains Mono NL, ZERO <textarea> box!)
-            let ribbon_h = 164.0;
-            let ribbon_rect = paint_typing_ribbon_cached(
-                ui,
-                &app.practice_input,
-                &mut app.practice_ribbon_cache,
-                app.clock,
-                app.focus_dim,
-                app.session_streak,
-                palette,
-                ribbon_h,
-            );
+            // ZONE 2C: Sleek Recessed Typing Stage (28px JetBrains Mono NL, subtle graphite surface!)
+            let ribbon_h = 158.0;
+            let frame_resp = egui::Frame::new()
+                .fill(with_alpha(
+                    palette.panel_bg,
+                    if palette.is_light { 235 } else { 215 },
+                ))
+                .stroke(Stroke::new(
+                    1.0,
+                    scale_alpha(palette.border_default(), 0.75 + 0.25 * focus_alpha),
+                ))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    paint_typing_ribbon_cached(
+                        ui,
+                        &app.practice_input,
+                        &mut app.practice_ribbon_cache,
+                        app.clock,
+                        app.focus_dim,
+                        app.session_streak,
+                        palette,
+                        ribbon_h,
+                    )
+                });
+            let ribbon_rect = frame_resp.inner;
+            let card_rect = frame_resp.response.rect;
 
             // Optional Rest Overlay directly over typing text so keystrokes are NEVER silently dropped!
             if app.rest_remaining_sec > 0.0 {
-                let p = ui.painter_at(ribbon_rect);
+                let p = ui.painter_at(card_rect);
                 p.rect_filled(
-                    ribbon_rect,
-                    8.0,
-                    with_alpha(palette.bg_void, if palette.is_light { 225 } else { 220 }),
+                    card_rect,
+                    10.0,
+                    with_alpha(palette.bg_void, if palette.is_light { 230 } else { 225 }),
                 );
                 let secs = app.rest_remaining_sec.ceil() as i32;
                 let msg = if app.rest_guard_sec <= 0.0 {
@@ -454,7 +469,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     format!("Consolidating · {secs}s")
                 };
                 p.text(
-                    ribbon_rect.center(),
+                    card_rect.center(),
                     Align2::CENTER_CENTER,
                     msg,
                     ui_medium(14.0),
@@ -462,28 +477,28 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                 );
             }
 
-            // Razor-thin progress hairline beneath text (strictly hidden at 0% — zero stray bottom-left dot!)
+            // Razor-thin progress hairline along bottom edge of card (strictly hidden at 0% — zero stray dot!)
             let prog = app.practice_input.progress_ratio();
-            let bar_y = ribbon_rect.bottom() + 4.0;
-            ui.painter().line_segment(
-                [Pos2::new(ribbon_rect.left(), bar_y), Pos2::new(ribbon_rect.right(), bar_y)],
-                Stroke::new(1.5, scale_alpha(palette.border_subtle(), 0.75)),
-            );
             if prog > 0.002 {
+                let bar_y = card_rect.bottom() - 1.5;
                 ui.painter().line_segment(
                     [
-                        Pos2::new(ribbon_rect.left(), bar_y),
-                        Pos2::new(ribbon_rect.left() + ribbon_rect.width() * prog, bar_y),
+                        Pos2::new(card_rect.left() + 8.0, bar_y),
+                        Pos2::new(
+                            card_rect.left() + 8.0 + (card_rect.width() - 16.0) * prog,
+                            bar_y,
+                        ),
                     ],
                     Stroke::new(2.0, palette.accent_primary),
                 );
             }
+            let _ = ribbon_rect;
         });
 
         ui.add_space(10.0);
 
         // ZONE 3: Anchored Studio-Lit 3D Hardware Keyboard Stage + Unified Quiet Control Bar
-        let deck_h = (ui.available_height() - 36.0).clamp(240.0, 440.0);
+        let deck_h = (ui.available_height() - 52.0).clamp(240.0, 440.0);
         let expected = if app.rest_remaining_sec > 0.0 {
             None
         } else {
