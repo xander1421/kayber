@@ -1,0 +1,6 @@
+{
+  "monthly": { "id": "pdt_monthly", "cents": 299 },
+  "annual": { "id": "pdt_annual", "cents": 2400 },
+  "founder": { "id": "pdt_founder", "cents": 3900 },
+  "colors": { "id": "pdt_colors", "cents": 400 }
+}

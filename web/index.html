@@ -212,6 +212,8 @@
     dialog button {cursor:pointer}
     dialog button:hover {border-color:#ff9957}
     #support input {max-width:100%;display:block}
+    #support .support-pref {display:flex;align-items:center;gap:8px;min-height:32px;font-size:14px;color:#c2c8d0;cursor:pointer}
+    #support #hideSupport {margin:0;width:16px;height:16px;accent-color:#7cddd5;cursor:pointer}
     dialog button[aria-label="Close"] {float:right;margin:0;font-size:13px}
     #notice,#fileStatus {color:#ffaf77;font-size:14px}
     #support #plans button {width:100%;display:flex;justify-content:space-between;align-items:center;text-align:left;gap:8px}
@@ -331,6 +333,7 @@
   <dialog id="support" aria-labelledby="supportTitle">
     <button id="close" aria-label="Close" autofocus>Close</button>
     <h2 id="supportTitle">Support Kayber</h2>
+    <label class="support-pref"><input type="checkbox" id="hideSupport">Don’t show again automatically</label>
     <p>Practice, races and every keyboard layout are free. Desktop builds run locally without ads.</p>
     <section id="purchase" hidden>
       <div id="offer">

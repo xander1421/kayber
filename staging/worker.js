@@ -1,3 +1,4 @@
+import plans from "./values.json";
 import accounts from "../accounts/worker.js";
 import support from "../support/worker.js";
 import rooms from "../rooms/worker.js";
@@ -12,10 +13,12 @@ const config = {
   DODO_PAYMENTS_ENVIRONMENT: "test_mode",
   DODO_PAYMENTS_API_KEY: "dodo_test_simulation",
   LICENSE_WRAP_KEY: "local-only",
-  MONTHLY_ID: "pdt_monthly",
-  ANNUAL_ID: "pdt_annual",
-  FOUNDER_ID: "pdt_founder",
-  COLORS_ID: "pdt_colors",
+  ...Object.fromEntries(
+    Object.entries(plans).map(([plan, value]) => [
+      plan.toUpperCase() + "_ID",
+      value.id,
+    ]),
+  ),
 };
 
 async function checkout(req, env, id) {
@@ -27,12 +30,14 @@ async function checkout(req, env, id) {
     await env.ORDERS.put(id, JSON.stringify(order));
     if (!paid) return Response.redirect(origin + app, 303);
   }
+  const plan = Object.values(plans).find((value) => value.id === order.product);
+  if (!plan) return new Response("Unknown product", { status: 400 });
   const receipt = order.status === "succeeded";
   return new Response(
     `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Kayber · Local checkout</title><style>body{background:#101316;color:#e8ecef;font:17px/1.6 system-ui;margin:12vh auto;width:min(90%,480px)}small,a{color:#7cddd5}button{background:#ff8255;padding:12px 18px;border:0;border-radius:7px;font:inherit;cursor:pointer;margin-right:12px}button+button{background:#c4cacf}code{overflow-wrap:anywhere}</style>
     <small>KAYBER / LOCAL STAGING</small><h1>${receipt ? "Test purchase complete" : "Simulate checkout"}</h1>
-    <p>${order.product.slice(4)} · No card required. No money moves.</p>
+    <p>${order.product.slice(4)} · USD ${(plan.cents / 100).toFixed(2)} · No card required. No money moves.</p>
     ${
       receipt
         ? `<p>Test license for guest recovery<br><code>${id}</code></p><a href="/kayber/#support">Return to Kayber</a>`
@@ -57,6 +62,10 @@ export default {
       return new Response("Use " + origin + app, { status: 403 });
     const env = {
       ...config,
+      GOOGLE_ID: bindings.STAGING_GOOGLE_ID,
+      GOOGLE_SECRET: bindings.STAGING_GOOGLE_SECRET,
+      GITHUB_ID: bindings.STAGING_GITHUB_ID,
+      GITHUB_SECRET: bindings.STAGING_GITHUB_SECRET,
       DIRECTORY: bindings.DIRECTORY,
       HISTORY: bindings.HISTORY,
       LIMIT: bindings.LIMIT,
@@ -91,6 +100,12 @@ export default {
     const res = await bindings.ASSETS.fetch(origin + "/" + asset);
     if (asset !== "index.html") return res;
     const page = new HTMLRewriter()
+      .on("html", {
+        element(e) {
+          if (bindings.RACE_PIN)
+            e.setAttribute("data-race-pin", bindings.RACE_PIN);
+        },
+      })
       .on("title", { element: (e) => e.prepend("[Staging] ") })
       .on("footer", {
         element: (e) =>
@@ -102,7 +117,7 @@ export default {
       .transform(res);
     page.headers.set(
       "Content-Security-Policy",
-      "connect-src 'self' ws://localhost:18793; form-action 'self'",
+      "connect-src 'self' ws://localhost:18793 https://127.0.0.1:4433; form-action 'self'",
     );
     return page;
   },

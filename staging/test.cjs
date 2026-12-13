@@ -10,6 +10,13 @@ const origin = "http://localhost:18793";
     const page = await browser.newPage();
     page.setDefaultTimeout(13000);
     const external = [];
+    await page
+      .context()
+      .route("**/*", (route) =>
+        new URL(route.request().url()).origin === origin
+          ? route.continue()
+          : route.abort(),
+      );
     page.on("request", (r) => {
       if (/^https?:/.test(r.url()) && new URL(r.url()).origin !== origin)
         external.push(r.url());
@@ -29,6 +36,25 @@ const origin = "http://localhost:18793";
       },
     });
     await page.goto(origin + "/kayber/#support");
+    await page.waitForSelector("#support[open]");
+    assert.equal(new URL(page.url()).hash, "");
+    await page.reload();
+    await page.waitForSelector("#boot-overlay", { state: "detached" });
+    assert.equal(await page.isVisible("#support"), false);
+    await page.click("#pro");
+    await page.check("#hideSupport");
+    await page.click("#close");
+    await page.reload();
+    await page.waitForSelector("#boot-overlay", { state: "detached" });
+    await page.evaluate(() => (location.hash = "support"));
+    await page.waitForFunction(() => location.hash === "");
+    assert.equal(await page.isVisible("#support"), false);
+    await page.click("#pro");
+    assert(await page.isChecked("#hideSupport"));
+    await page.uncheck("#hideSupport");
+    console.log(
+      "Support link consumed, reload stayed closed and opt-out persisted",
+    );
     await page.click("#plans button:first-child");
     await page.click('button[value="cancel"]');
     await page.waitForSelector("#boot-overlay", { state: "detached" });
@@ -57,6 +83,9 @@ const origin = "http://localhost:18793";
         document.querySelector("#notice").textContent.includes("backup saved"),
       );
       await page.reload();
+      await page.waitForSelector("#boot-overlay", { state: "detached" });
+      assert.equal(await page.isVisible("#support"), false);
+      await page.click("#pro");
       await page.waitForSelector("#support[open] #backup");
       await page.fill("#password", "wrong-passphrase");
       await page.click("#load");

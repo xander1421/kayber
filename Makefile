@@ -58,6 +58,12 @@ arch: native
 	cp ../../packaging/arch/PKGBUILD.worktree PKGBUILD && \
 	makepkg --force --clean && makepkg --packagelist > package-path
 
-.PHONY: staging
+.PHONY: staging staging-check promote
 staging: web
-	WRANGLER_SEND_METRICS=false wrangler dev --local --config staging/wrangler.toml --ip 127.0.0.1 --port 18793
+	bash staging/run.sh
+
+staging-check: web
+	bash staging/run.sh check
+
+promote:
+	bash staging/promote.sh

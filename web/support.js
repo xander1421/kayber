@@ -141,7 +141,7 @@ export function installSupport(handle, uid) {
   const start = run(async () => {
     catalogChecked = true;
     const config = await api("plans");
-    el("signInForPurchase").hidden = !!uid || config.test;
+    el("signInForPurchase").hidden = !!uid || (config.test && !staging);
     el("plans").replaceChildren();
     for (const id of config.products) {
       if (!Object.hasOwn(plans,id)) continue;
@@ -183,7 +183,18 @@ export function installSupport(handle, uid) {
     document.getElementById("accountButton").click();
   };
   el("retryPurchase").onclick = start;
-  if (uid && endpoint && location.hash !== "#support") {
+  const preference = "kayber_hide_support";
+  const hide = el("hideSupport");
+  try { hide.checked = localStorage.getItem(preference) === "1"; } catch {}
+  hide.onchange = () => {
+    try {
+      if (hide.checked) localStorage.setItem(preference, "1");
+      else localStorage.removeItem(preference);
+    } catch {
+      status.textContent = "Browser storage unavailable. This choice lasts until reload.";
+    }
+  };
+  if (uid && endpoint && (hide.checked || location.hash !== "#support")) {
     run(async () => {
       const result = await api("restore");
       if (!result.plan) return "";
@@ -208,6 +219,11 @@ export function installSupport(handle, uid) {
     else if (endpoint && !catalogChecked) queueMicrotask(start);
     return !collectionForSale || !!plan;
   };
-  if (location.hash === "#support") open();
-  window.addEventListener("hashchange", () => { if (location.hash === "#support") open(); });
+  function route() {
+    if (location.hash !== "#support") return;
+    history.replaceState(history.state, "", location.pathname + location.search);
+    if (!hide.checked) open();
+  }
+  route();
+  window.addEventListener("hashchange", route);
 }

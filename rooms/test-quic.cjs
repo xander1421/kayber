@@ -9,7 +9,9 @@ const assert = require("node:assert/strict");
   try {
     const pin = process.env.KAYBER_PIN;
     assert(pin, "Set KAYBER_PIN to the JSON array printed by the local server");
-    const root = "http://127.0.0.1:8080/";
+    const root = process.env.KAYBER_STAGING
+      ? "http://localhost:18793/kayber/"
+      : "http://127.0.0.1:8080/";
     async function page(id) {
       const p = await b.newPage();
       p.on("pageerror", (e) => console.error(e));

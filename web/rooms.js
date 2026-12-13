@@ -13,7 +13,7 @@
   // A configured HTTPS endpoint uses WebTransport only. Development pins are loopback-only.
   const pin =
     ["127.0.0.1", "localhost"].includes(location.hostname) &&
-    sessionStorage.getItem("kayber-local-pin");
+    (document.documentElement.dataset.racePin || sessionStorage.getItem("kayber-local-pin"));
   const quic = pin
     ? "https://127.0.0.1:4433/"
     : document.documentElement.dataset.raceH3;
