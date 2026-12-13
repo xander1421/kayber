@@ -13,10 +13,11 @@ use keybr_engine::keyboard::{Finger, KeyboardLayout};
 use keybr_engine::keymap::{BindingKind, CustomKeymap, ResolvedChord};
 use keybr_engine::lesson::LessonKeys;
 use keybr_engine::settings::{CameraPreset, CyberFxSettings, DeckModelId};
+use web_time::Instant;
 
 use crate::cyber_mesh_3d::{
-    CyberMesh3DRenderer, DeckGeometry, DeckMeshUniforms, KeyRole, mat4_look_at, mat4_mul,
-    mat4_perspective, paint_cyber_mesh_3d, project_world_to_rect,
+    CyberMesh3DRenderer, DeckGeometry, DeckMeshUniforms, KbRenderTiming, KeyRole, mat4_look_at,
+    mat4_mul, mat4_perspective, paint_cyber_mesh_3d, project_world_to_rect,
 };
 use crate::theme::{
     CyberPalette, blend, contrast_ratio, lerp_color, mono_medium, mono_semibold, scale_alpha,
@@ -64,6 +65,16 @@ struct ShockwaveRing {
     alpha: f32,
 }
 
+#[derive(Clone, Default)]
+struct CachedCapLabel {
+    primary: String,
+    sub: Option<String>,
+    is_dim_trans: bool,
+    is_held_binding: bool,
+}
+
+type LegendDrawEntry = (f32, Pos2, usize, bool, bool, FontId, Color32, Color32, bool);
+
 pub struct CyberKeyboard3D {
     mesh_renderer: Arc<Mutex<Option<CyberMesh3DRenderer>>>,
     geometry: Arc<DeckGeometry>,
@@ -89,6 +100,15 @@ pub struct CyberKeyboard3D {
     pub studio_selected_pos: Option<usize>,
     /// Key index clicked on the last frame (clean click without orbit drag).
     pub last_clicked_key: Option<usize>,
+    /// Lock-free GPU render timing updated directly inside the 3D keyboard OpenGL draw callback.
+    render_timing: Arc<KbRenderTiming>,
+    frame_start: Instant,
+    had_key_event: bool,
+    /// Cached per-key static legend strings (eliminates ~60 heap `String` allocations per frame!).
+    cached_labels: Vec<CachedCapLabel>,
+    cached_labels_hash: u64,
+    /// Reusable legend draw queue (zero per-frame `Vec` allocation).
+    legend_queue: Vec<LegendDrawEntry>,
 }
 
 impl CyberKeyboard3D {
@@ -127,7 +147,45 @@ impl CyberKeyboard3D {
             focus_dim: 0.0,
             studio_selected_pos: None,
             last_clicked_key: None,
+            render_timing: Arc::new(KbRenderTiming::default()),
+            frame_start: Instant::now(),
+            had_key_event: false,
+            cached_labels: Vec::new(),
+            cached_labels_hash: 0,
+            legend_queue: Vec::with_capacity(64),
         }
+    }
+
+    pub fn begin_frame(&mut self, frame_start: Instant, had_key_event: bool) {
+        self.frame_start = frame_start;
+        self.had_key_event = had_key_event;
+    }
+
+    pub fn render_timing(&self) -> &KbRenderTiming {
+        &self.render_timing
+    }
+
+    /// True while any 3D key spring, glow, particle, shockwave, recoil, or camera motion is active.
+    /// Allows the app to idle-sleep when settled so Wayland delivers `<1ms` immediate wakeup on keypress!
+    pub fn has_active_animation(&self) -> bool {
+        if !self.particles.is_empty()
+            || !self.shockwaves.is_empty()
+            || self.last_strike_energy > 0.005
+            || self.glitch_shake > 0.002
+            || self.recoil_y.abs() > 0.001
+            || self.recoil_vel.abs() > 0.015
+            || (self.yaw - self.target_yaw).abs() > 0.001
+            || (self.pitch - self.target_pitch).abs() > 0.001
+        {
+            return true;
+        }
+        self.springs.iter().any(|s| {
+            s.depth.abs() > 0.002
+                || s.velocity.abs() > 0.015
+                || s.hit_glow > 0.005
+                || s.err_glow > 0.005
+                || s.ripple_glow > 0.005
+        })
     }
 
     pub fn ensure_geometry(&mut self, deck_model: DeckModelId, layout: &KeyboardLayout) {
@@ -677,6 +735,38 @@ impl CyberKeyboard3D {
 
         let default_spring = KeySpring::default();
         let mut cap_tints = [palette.key_top; 64];
+        let mut key_scaffolds = [1.0f32; 64];
+
+        // Refresh static per-key legend cache ONLY when deck, layout, layer, or keymap bindings change (0 allocs/frame!)
+        let label_hash = hash_layer_labels(fx.deck_model, layout, active_km, display_layer_idx);
+        if self.cached_labels_hash != label_hash || self.cached_labels.len() != layout.keys.len() {
+            self.cached_labels_hash = label_hash;
+            self.cached_labels.clear();
+            self.cached_labels.reserve(layout.keys.len());
+            for (idx, key) in layout.keys.iter().enumerate() {
+                let slot_binding = active_km.and_then(|km| {
+                    let pos = self.geometry.pos_for_key_index(idx)?;
+                    km.layers.get(display_layer_idx)?.keys.get(pos)
+                });
+                let entry = if let Some(b) = slot_binding {
+                    CachedCapLabel {
+                        primary: compact_cap_label(b.primary_label()),
+                        sub: b.secondary_hold_label().map(compact_cap_label),
+                        is_dim_trans: matches!(b.kind, BindingKind::Trans | BindingKind::None),
+                        is_held_binding: b.kind == BindingKind::Held,
+                    }
+                } else {
+                    CachedCapLabel {
+                        primary: key.label.clone(),
+                        sub: None,
+                        is_dim_trans: false,
+                        is_held_binding: false,
+                    }
+                };
+                self.cached_labels.push(entry);
+            }
+        }
+
         for (idx, key) in layout.keys.iter().enumerate() {
             if idx >= 64 {
                 break;
@@ -698,6 +788,7 @@ impl CyberKeyboard3D {
             } else {
                 key_scaffold(eff_char, is_expected)
             };
+            key_scaffolds[idx] = scaffold;
             let role = self
                 .geometry
                 .key_pose(idx)
@@ -813,11 +904,20 @@ impl CyberKeyboard3D {
 
         let painter = ui.painter_at(rect);
 
-        // 1. REAL GPU 3D DEPTH-BUFFERED POLYHEDRAL MESH DRAW PASS (hot-swaps deck VBO on demand!)
-        paint_cyber_mesh_3d(&painter, rect, &self.mesh_renderer, Arc::clone(&self.geometry), uniforms);
+        // 1. REAL GPU 3D DEPTH-BUFFERED POLYHEDRAL MESH DRAW PASS (with lock-free GL render timing!)
+        paint_cyber_mesh_3d(
+            &painter,
+            rect,
+            &self.mesh_renderer,
+            Arc::clone(&self.geometry),
+            uniforms,
+            Arc::clone(&self.render_timing),
+            self.frame_start,
+            self.had_key_event,
+        );
 
         // 2. Peripheral-grade bold floating legends (`JetBrains Mono SemiBold`), unobstructed F/J homing bars,
-        //    and 3D Holo Finger Guide Arcs!
+        //    and 3D Holo Finger Guide Arcs — zero per-frame String/Vec allocations!
         let est_key_px = (rect.width() / 22.0).clamp(24.0, 42.0);
         let base_font = (est_key_px * 0.46).round().clamp(13.0, 18.0);
         let mod_font = (base_font * 0.58).round().clamp(9.0, 11.5);
@@ -833,8 +933,7 @@ impl CyberKeyboard3D {
         };
         let mut hovered_key: Option<usize> = None;
         let mut hovered_z = f32::INFINITY;
-        let mut legend_queue: Vec<(f32, Pos2, String, Option<String>, FontId, Color32, Color32, bool)> =
-            Vec::with_capacity(layout.keys.len());
+        self.legend_queue.clear();
 
         for (idx, key) in layout.keys.iter().enumerate() {
             let Some(pose) = self.geometry.key_pose(idx) else {
@@ -842,21 +941,10 @@ impl CyberKeyboard3D {
             };
             let sp = self.springs.get(idx).unwrap_or(&default_spring);
             let top_world = pose.top_world(sp.depth);
-            let slot_binding = active_km.and_then(|km| {
-                let pos = self.geometry.pos_for_key_index(idx)?;
-                km.layers.get(display_layer_idx)?.keys.get(pos)
-            });
-            let eff_char = slot_binding
-                .map(|b| b.output_char())
-                .unwrap_or(key.normal);
             let is_tap_target = expected_idx == Some(idx);
             let is_hold_target = hold_indices.contains(&idx);
             let is_expected = is_tap_target || is_hold_target;
-            let scaffold = if display_layer_idx > 0 || is_hold_target {
-                1.0
-            } else {
-                key_scaffold(eff_char, is_expected)
-            };
+            let scaffold = key_scaffolds.get(idx).copied().unwrap_or(1.0);
             let eff_finger = pose.finger_override.unwrap_or(key.finger);
             let cap_tint = cap_tints.get(idx).copied().unwrap_or(palette.key_top);
 
@@ -877,21 +965,14 @@ impl CyberKeyboard3D {
                     false
                 };
 
-                let (primary_text, sub_text, is_dim_trans) = if let Some(b) = slot_binding {
-                    let dim_t = matches!(b.kind, BindingKind::Trans | BindingKind::None);
-                    let pri = if is_hold_target && b.kind == BindingKind::Held {
-                        "HOLD".to_string()
-                    } else {
-                        compact_cap_label(b.primary_label())
-                    };
-                    let sub = if is_hold_target && display_layer_idx > 0 && b.kind != BindingKind::Held {
-                        Some("HOLD".to_string())
-                    } else {
-                        b.secondary_hold_label().map(compact_cap_label)
-                    };
-                    (pri, sub, dim_t)
+                let cached = &self.cached_labels[idx];
+                let pri_override_hold = is_hold_target && cached.is_held_binding;
+                let sub_override_hold = is_hold_target && display_layer_idx > 0 && !cached.is_held_binding;
+                let is_dim_trans = cached.is_dim_trans;
+                let pri_char_count = if pri_override_hold {
+                    4
                 } else {
-                    (key.label.clone(), None, false)
+                    cached.primary.chars().count()
                 };
 
                 // Enforce eye-safe WCAG >= 4.5:1 contrast against the ACTUAL shaded cap tint:
@@ -938,18 +1019,19 @@ impl CyberKeyboard3D {
                     label_color = scale_alpha(label_color, 0.12 + 0.88 * scaffold);
                 }
 
-                let is_long = primary_text.chars().count() > 2;
+                let is_long = pri_char_count > 2;
                 let fid = if key.is_modifier || is_long {
                     font_mod.clone()
                 } else {
                     font_main.clone()
                 };
                 let needs_shadow = is_light_ink(label_color);
-                legend_queue.push((
+                self.legend_queue.push((
                     ndc_z,
                     center_2d,
-                    primary_text,
-                    sub_text,
+                    idx,
+                    pri_override_hold,
+                    sub_override_hold,
                     fid,
                     label_color,
                     sub_color,
@@ -1059,8 +1141,18 @@ impl CyberKeyboard3D {
 
         // Paint keycap legends back-to-front by NDC depth with crisp shadow backing on light ink
         let shadow_col = Color32::from_rgba_unmultiplied(8, 10, 14, 145);
-        legend_queue.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, pos, text, sub_opt, fid, col, sub_col, needs_shadow) in legend_queue {
+        self.legend_queue
+            .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        for &(_, pos, idx, pri_hold, sub_hold, ref fid, col, sub_col, needs_shadow) in
+            &self.legend_queue
+        {
+            let cached = &self.cached_labels[idx];
+            let text: &str = if pri_hold { "HOLD" } else { &cached.primary };
+            let sub_opt: Option<&str> = if sub_hold {
+                Some("HOLD")
+            } else {
+                cached.sub.as_deref()
+            };
             if let Some(sub) = sub_opt {
                 let pri_p = Pos2::new(pos.x, pos.y - 5.0);
                 let sub_p = Pos2::new(pos.x, pos.y + 4.2);
@@ -1068,24 +1160,24 @@ impl CyberKeyboard3D {
                     painter.text(
                         Pos2::new(pri_p.x, pri_p.y + 1.0),
                         Align2::CENTER_CENTER,
-                        &text,
+                        text,
                         fid.clone(),
                         shadow_col,
                     );
                 }
-                painter.text(pri_p, Align2::CENTER_CENTER, &text, fid, col);
-                painter.text(sub_p, Align2::CENTER_CENTER, &sub, font_sub.clone(), sub_col);
+                painter.text(pri_p, Align2::CENTER_CENTER, text, fid.clone(), col);
+                painter.text(sub_p, Align2::CENTER_CENTER, sub, font_sub.clone(), sub_col);
             } else {
                 if needs_shadow {
                     painter.text(
                         Pos2::new(pos.x, pos.y + 1.0),
                         Align2::CENTER_CENTER,
-                        &text,
+                        text,
                         fid.clone(),
                         shadow_col,
                     );
                 }
-                painter.text(pos, Align2::CENTER_CENTER, &text, fid, col);
+                painter.text(pos, Align2::CENTER_CENTER, text, fid.clone(), col);
             }
         }
 
@@ -1247,6 +1339,42 @@ impl CyberKeyboard3D {
         }
         hovered_key
     }
+}
+
+fn hash_layer_labels(
+    model: DeckModelId,
+    layout: &KeyboardLayout,
+    active_km: Option<&CustomKeymap>,
+    layer_idx: usize,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, model as u64 + 1);
+    mix(&mut h, layout.id as u64 + 31);
+    mix(&mut h, layer_idx as u64 + 73);
+    if let Some(km) = active_km {
+        mix(&mut h, km.layers.len() as u64);
+        if let Some(layer) = km.layers.get(layer_idx) {
+            mix(&mut h, layer.keys.len() as u64);
+            for b in &layer.keys {
+                mix(&mut h, b.kind as u64);
+                for &byte in b.primary_label().as_bytes() {
+                    mix(&mut h, byte as u64);
+                }
+                mix(&mut h, 0xff);
+                if let Some(sub) = b.secondary_hold_label() {
+                    for &byte in sub.as_bytes() {
+                        mix(&mut h, byte as u64);
+                    }
+                }
+                mix(&mut h, 0xfe);
+            }
+        }
+    }
+    h
 }
 
 fn home_anchor_code(finger: Finger) -> Option<&'static str> {

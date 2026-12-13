@@ -263,6 +263,11 @@ impl ProfileState {
         serde_json::to_string_pretty(self).map_err(|e| e.to_string())
     }
 
+    /// Compact single-line JSON for fast low-overhead background/exit persistence.
+    pub fn to_json_compact(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| e.to_string())
+    }
+
     pub fn from_json(data: &str) -> Result<Self, String> {
         let mut p: Self = serde_json::from_str(data).map_err(|e| e.to_string())?;
         p.migrate();

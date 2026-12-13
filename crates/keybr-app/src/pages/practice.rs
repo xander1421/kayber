@@ -64,7 +64,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
         format!("{raw_speed:04.1}")
     };
 
-    let habit = app.profile.habit_summary(now_unix, app.tz_offset_ms);
+    let habit = app.cached_habit(now_unix);
     let daily_str = format_daily_progress(
         habit.today_ms,
         app.profile.settings.lesson.daily_goal_minutes,
@@ -629,10 +629,25 @@ fn show_stage_footer_bar(
         .map(|km| km.layers.iter().map(|l| l.short_name.clone()).collect())
         .unwrap_or_default();
 
+    let app_s = crate::app::format_latency_us(app.display_cpu_us);
+    let kb_us = app.display_key_to_kb_us.unwrap_or(app.display_kb_gpu_us);
+    let kb_s = if kb_us > 0.0 {
+        crate::app::format_latency_us(kb_us)
+    } else {
+        "—".to_string()
+    };
+    let lat_text = if let Some(pres_ms) = app.display_key_to_present_ms {
+        format!("app {app_s} · kb {kb_s} · show {pres_ms:.1}ms")
+    } else {
+        format!("app {app_s} · kb {kb_s}")
+    };
+
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let has_layers = !layer_names.is_empty();
         let est_w = 110.0
+            + (lat_text.len() as f32) * 6.5
+            + 20.0
             + if has_layers {
                 58.0 + layer_names.iter().map(|n| (n.len() as f32) * 7.5 + 20.0).sum::<f32>()
             } else {
@@ -687,6 +702,27 @@ fn show_stage_footer_bar(
                 }
             },
         );
+
+        ui.add_space(8.0);
+        let tip = format!(
+            "Measured live monotonic timings:\n\
+             • App CPU (input + physics + UI): {app_s}\n\
+             • Key -> 3D KB GL draw: {kb_s} (GL draw: {})\n\
+             • Key -> Display present (SwapBuffers): {}\n\
+             • Active refresh: {:.0} Hz · Audio buffer: 128 frames (2.7ms @ 48kHz)\n\
+             Note: Wireless BLE poll (7.5–15ms) & monitor scanout occur outside OS app clock.",
+            crate::app::format_latency_us(app.display_gl_draw_us),
+            app.display_key_to_present_ms
+                .map(|m| format!("{m:.2}ms"))
+                .unwrap_or_else(|| "type a key to measure".into()),
+            app.display_fps,
+        );
+        ui.label(
+            RichText::new(lat_text)
+                .font(mono_font(10.5))
+                .color(scale_alpha(palette.text_muted, focus_alpha)),
+        )
+        .on_hover_text(tip);
     });
 }
 

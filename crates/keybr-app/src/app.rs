@@ -1,7 +1,9 @@
 //! Main `eframe::App` state, zero-latency input dispatch, 60-120fps shader/3D orchestration,
 //! local persistence, and navigation across all 8 keybr.com pages.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use egui::{Key, Margin, Pos2, RichText, Stroke, Vec2};
 use keybr_engine::build_model_for_language;
@@ -14,7 +16,7 @@ use keybr_engine::lesson::{
 };
 use keybr_engine::phonetic::PhoneticModel;
 use keybr_engine::race::{CyberRace, GhostReplay, RacePhase};
-use keybr_engine::result::{BigramStatsMap, KeyStatsMap, TextKind, TypingResult};
+use keybr_engine::result::{BigramStatsMap, HabitSummary, KeyStatsMap, TextKind, TypingResult};
 use keybr_engine::rng::Rng;
 use keybr_engine::settings::{CustomThemeColors, DeckModelId, ThemeId};
 use keybr_engine::storage::ProfileState;
@@ -212,6 +214,16 @@ pub struct KeybrApp {
     pub cpu_frame_us: f32,
     pub display_cpu_us: f32,
     pub display_fps: f32,
+    pub display_kb_gpu_us: f32,
+    pub display_gl_draw_us: f32,
+    pub display_key_to_kb_us: Option<f32>,
+    pub display_key_to_present_ms: Option<f32>,
+    key_event_this_frame: bool,
+    pending_key_present_start: Option<Instant>,
+    ema_key_to_present_ms: f32,
+    was_continuous_repaint: bool,
+    cached_habit: HabitSummary,
+    cached_habit_key: (usize, u32, i64, i64),
     perf_display_timer: f32,
     last_applied_theme: Option<ThemeId>,
     last_applied_custom_theme: CustomThemeColors,
@@ -357,6 +369,20 @@ impl KeybrApp {
             &layout,
             profile.settings.cyber_fx.deck_model,
         );
+        let mut audio = CyberAudio::new();
+        audio.prewarm(profile.settings.cyber_fx.sound_enabled);
+        let now_unix_init = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_700_000_000_000);
+        let init_habit = profile.habit_summary(now_unix_init, tz_offset_ms);
+        let init_habit_key = (
+            profile.results.len(),
+            profile.settings.lesson.daily_goal_minutes,
+            (now_unix_init + tz_offset_ms).div_euclid(86_400_000),
+            profile.results.last().map_or(0, |r| r.timestamp_ms),
+        );
+
         let mut app = Self {
             page: Page::Practice,
             layout_preview_id: profile.settings.lesson.layout,
@@ -430,7 +456,7 @@ impl KeybrApp {
             io_status: String::new(),
             keyboard_3d,
             shader,
-            audio: CyberAudio::new(),
+            audio,
             rng,
             start_instant: Instant::now(),
             last_frame: Instant::now(),
@@ -442,6 +468,16 @@ impl KeybrApp {
             cpu_frame_us: 150.0,
             display_cpu_us: 150.0,
             display_fps: 60.0,
+            display_kb_gpu_us: 0.0,
+            display_gl_draw_us: 0.0,
+            display_key_to_kb_us: None,
+            display_key_to_present_ms: None,
+            key_event_this_frame: false,
+            pending_key_present_start: None,
+            ema_key_to_present_ms: 0.0,
+            was_continuous_repaint: true,
+            cached_habit: init_habit,
+            cached_habit_key: init_habit_key,
             perf_display_timer: 0.0,
             last_applied_theme: None,
             last_applied_custom_theme: CustomThemeColors::default(),
@@ -461,6 +497,21 @@ impl KeybrApp {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(1_700_000_000_000)
+    }
+
+    /// O(1) cached `HabitSummary` — avoids scanning all recorded results & allocating a `BTreeMap` every frame.
+    pub fn cached_habit(&mut self, now_unix_ms: i64) -> HabitSummary {
+        let key = (
+            self.profile.results.len(),
+            self.profile.settings.lesson.daily_goal_minutes,
+            (now_unix_ms + self.tz_offset_ms).div_euclid(86_400_000),
+            self.profile.results.last().map_or(0, |r| r.timestamp_ms),
+        );
+        if self.cached_habit_key != key {
+            self.cached_habit = self.profile.habit_summary(now_unix_ms, self.tz_offset_ms);
+            self.cached_habit_key = key;
+        }
+        self.cached_habit.clone()
     }
 
     pub fn switch_layout(&mut self, id: LayoutId) {
@@ -725,7 +776,12 @@ impl KeybrApp {
             return;
         }
 
-        if ctx.input(|i| i.events.is_empty()) {
+        let has_key_or_text = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)))
+        });
+        if !has_key_or_text {
             return;
         }
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
@@ -781,6 +837,7 @@ impl KeybrApp {
                     if self.page == Page::Practice && self.rest_remaining_sec > 0.0 {
                         continue;
                     }
+                    self.key_event_this_frame = true;
                     self.last_input_clock = self.clock;
                     self.audio.play_backspace(self.profile.settings.cyber_fx.sound_enabled);
                     if let Some(bk_idx) = self
@@ -818,6 +875,7 @@ impl KeybrApp {
                             }
                             continue;
                         }
+                        self.key_event_this_frame = true;
                         self.handle_typed_char(now_ms, ch, palette);
                     }
                 }
@@ -828,7 +886,8 @@ impl KeybrApp {
 
     fn handle_typed_char(&mut self, now_ms: f64, ch: char, palette: CyberPalette) {
         let sound_on = self.profile.settings.cyber_fx.sound_enabled;
-        let fx_cfg = self.profile.settings.cyber_fx.clone();
+        let sound_profile = self.profile.settings.cyber_fx.sound_profile;
+        let err_glitch_on = self.profile.settings.cyber_fx.error_glitch;
 
         let (feedback, completed) = match self.page {
             Page::Practice => {
@@ -867,10 +926,15 @@ impl KeybrApp {
                 self.word_had_error = true;
                 self.session_streak = 0;
                 if let Some(k_idx) = key_idx_opt {
-                    self.keyboard_3d
-                        .trigger_key(&self.layout, k_idx, true, palette, &fx_cfg);
+                    self.keyboard_3d.trigger_key(
+                        &self.layout,
+                        k_idx,
+                        true,
+                        palette,
+                        &self.profile.settings.cyber_fx,
+                    );
                 }
-                if fx_cfg.error_glitch {
+                if err_glitch_on {
                     self.error_glitch = (self.error_glitch + 0.55).min(1.0);
                 }
                 self.audio.play_error(sound_on);
@@ -885,13 +949,18 @@ impl KeybrApp {
                 self.word_had_error = true;
                 self.session_streak = 0;
                 if let Some(k_idx) = key_idx_opt {
-                    self.keyboard_3d
-                        .trigger_key(&self.layout, k_idx, false, palette, &fx_cfg);
+                    self.keyboard_3d.trigger_key(
+                        &self.layout,
+                        k_idx,
+                        false,
+                        palette,
+                        &self.profile.settings.cyber_fx,
+                    );
                 }
                 self.keystroke_pulse = 0.75;
                 self.audio.play_hit(
                     key_idx_opt.unwrap_or(0),
-                    fx_cfg.sound_profile,
+                    sound_profile,
                     sound_on,
                 );
                 if ch == ' ' {
@@ -904,13 +973,18 @@ impl KeybrApp {
                     self.session_best_streak = self.session_streak;
                 }
                 if let Some(k_idx) = key_idx_opt {
-                    self.keyboard_3d
-                        .trigger_key(&self.layout, k_idx, false, palette, &fx_cfg);
+                    self.keyboard_3d.trigger_key(
+                        &self.layout,
+                        k_idx,
+                        false,
+                        palette,
+                        &self.profile.settings.cyber_fx,
+                    );
                 }
                 self.keystroke_pulse = 1.0;
                 self.audio.play_hit(
                     key_idx_opt.unwrap_or(0),
-                    fx_cfg.sound_profile,
+                    sound_profile,
                     sound_on,
                 );
                 if ch == ' ' {
@@ -1325,17 +1399,50 @@ impl KeybrApp {
             }
         }
     }
+
+    /// True while any 3D spring, particle, glow, transition, timer, or active typing session needs
+    /// full monitor refresh rate. When settled idle, sleeping lets Wayland clear its frame callback
+    /// so the next keypress wakes & renders immediately (`<1ms` instead of waiting for an idle vblank).
+    fn needs_continuous_repaint(&self) -> bool {
+        let recently_typed = (self.clock - self.last_input_clock) < 2.6;
+        let fx_active = self.keystroke_pulse > 0.005
+            || self.error_glitch > 0.005
+            || (self.focus_dim > 0.005 && self.focus_dim < 0.995)
+            || self.wpm_energy > 0.01
+            || self.rest_remaining_sec > 0.0
+            || self.unlock_banner.is_some()
+            || self.last_deleted_result.is_some()
+            || self.replay_playing
+            || (self.page == Page::Multiplayer && self.race.phase == RacePhase::Racing)
+            || (self.page == Page::TypingTest
+                && !self.test_finished
+                && self.test_input.pos() > 0);
+        recently_typed || fx_active || self.keyboard_3d.has_active_animation()
+    }
 }
 
 impl eframe::App for KeybrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
-        let dt = frame_start
-            .duration_since(self.last_frame)
-            .as_secs_f32()
-            .clamp(0.0002, 0.05);
+        // Finalize real Key -> Display-Present turnaround measured across `SwapBuffers`!
+        if let Some(k_start) = self.pending_key_present_start.take() {
+            let present_ms = frame_start.duration_since(k_start).as_secs_f32() * 1000.0;
+            if present_ms < 250.0 {
+                self.ema_key_to_present_ms = if self.ema_key_to_present_ms <= 0.01 {
+                    present_ms
+                } else {
+                    self.ema_key_to_present_ms * 0.72 + present_ms * 0.28
+                };
+                self.display_key_to_present_ms = Some(self.ema_key_to_present_ms);
+            }
+        }
+
+        let raw_dt = frame_start.duration_since(self.last_frame).as_secs_f32();
+        let dt = raw_dt.clamp(0.0002, 0.05);
         self.last_frame = frame_start;
-        self.last_frame_ms = self.last_frame_ms * 0.90 + (dt * 1000.0) * 0.10;
+        if self.was_continuous_repaint && raw_dt < 0.05 {
+            self.last_frame_ms = self.last_frame_ms * 0.90 + (raw_dt * 1000.0) * 0.10;
+        }
 
         let palette = CyberPalette::for_settings(
             self.profile.settings.theme,
@@ -1350,7 +1457,13 @@ impl eframe::App for KeybrApp {
         }
 
         // 1. Capture raw keystrokes FIRST for minimum keystroke-to-pixel latency!
+        self.key_event_this_frame = false;
         self.process_raw_typing_events(ui.ctx(), palette);
+        if self.key_event_this_frame {
+            self.pending_key_present_start = Some(frame_start);
+        }
+        self.keyboard_3d
+            .begin_frame(frame_start, self.key_event_this_frame);
 
         // 1b. Non-blocking poll of live ZMK Studio BLE/USB events (<0.2µs when idle)
         pages::studio::poll_studio_events(self);
@@ -1739,22 +1852,51 @@ impl eframe::App for KeybrApp {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
 
-        // Measure true CPU ui+layout+physics frame time in microseconds; quantize HUD display to ~2Hz!
+        // Measure true CPU ui+layout+physics frame time & read lock-free 3D KB GL render timings
         let cpu_us = frame_start.elapsed().as_secs_f32() * 1_000_000.0;
         self.cpu_frame_us = self.cpu_frame_us * 0.90 + cpu_us * 0.10;
+        let rt = self.keyboard_3d.render_timing();
+        let kb_gpu_us = rt.last_frame_to_kb_us.load(Ordering::Relaxed) as f32;
+        let gl_draw_us = rt.last_gl_draw_us.load(Ordering::Relaxed) as f32;
+        let key_to_kb_raw = rt.last_key_to_kb_us.load(Ordering::Relaxed);
+        if key_to_kb_raw > 0 {
+            let k_us = key_to_kb_raw as f32;
+            self.display_key_to_kb_us = Some(match self.display_key_to_kb_us {
+                Some(prev) => prev * 0.72 + k_us * 0.28,
+                None => k_us,
+            });
+        }
         self.perf_display_timer += dt;
-        if self.perf_display_timer >= 0.5 {
+        if self.perf_display_timer >= 0.45 {
             self.perf_display_timer = 0.0;
             self.display_cpu_us = self.cpu_frame_us;
             self.display_fps = (1000.0 / self.last_frame_ms.max(0.1)).round();
+            if kb_gpu_us > 0.0 {
+                self.display_kb_gpu_us = kb_gpu_us;
+            }
+            if gl_draw_us > 0.0 {
+                self.display_gl_draw_us = gl_draw_us;
+            }
         }
 
-        // Continuous low-latency animation loop for GPU shader & 3D cyberdeck springs
-        ui.ctx().request_repaint();
+        // Smart idle-wake pacing: full refresh while animating/typing, clean idle sleep when settled
+        // so Wayland compositor frame callback is clear for instant `<1ms` first-keypress wakeup!
+        let continuous = self.needs_continuous_repaint();
+        self.was_continuous_repaint = continuous;
+        if continuous {
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn auto_save_interval(&self) -> Duration {
+        // Avoid periodic 30s UI-thread JSON serialization micro-stutters; still persists on exit.
+        Duration::from_secs(120)
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if let Ok(json) = self.profile.to_json_pretty() {
+        if let Ok(json) = self.profile.to_json_compact() {
             storage.set_string(STORAGE_KEY, json);
         }
     }
@@ -1799,6 +1941,15 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
+/// Format measured latency cleanly (`120us` under 1ms, `1.4ms` at or above 1ms).
+pub fn format_latency_us(us: f32) -> String {
+    if us < 1000.0 {
+        format!("{:.0}us", us.max(0.0))
+    } else {
+        format!("{:.2}ms", us / 1000.0)
+    }
+}
+
 const CURSOR_IDLE_HIDE_SEC: f32 = 1.5;
 
 fn should_auto_hide_cursor(
@@ -1840,5 +1991,12 @@ mod tests {
         assert!(!should_auto_hide_cursor(true, false, false, false, 10.0, 0.0, 9.0));
         assert!(!should_auto_hide_cursor(true, true, true, false, 10.0, 0.0, 9.0));
         assert!(!should_auto_hide_cursor(true, true, false, true, 10.0, 0.0, 9.0));
+    }
+
+    #[test]
+    fn latency_formatter_uses_microseconds_sub_ms_and_milliseconds_above() {
+        assert_eq!(format_latency_us(115.4), "115us");
+        assert_eq!(format_latency_us(999.0), "999us");
+        assert_eq!(format_latency_us(1450.0), "1.45ms");
     }
 }

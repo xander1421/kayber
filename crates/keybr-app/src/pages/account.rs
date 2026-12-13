@@ -240,24 +240,53 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 16.0;
                         ui.label(
-                            RichText::new(format!("CPU UI frame: {:.0} us", app.display_cpu_us))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.text_primary),
+                            RichText::new(format!(
+                                "App CPU: {}",
+                                crate::app::format_latency_us(app.display_cpu_us)
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.text_primary),
                         );
                         ui.label(
-                            RichText::new(format!("Frame rate: {:.0} fps", app.display_fps))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.text_secondary),
+                            RichText::new(format!(
+                                "Key->KB GL: {}",
+                                crate::app::format_latency_us(
+                                    app.display_key_to_kb_us.unwrap_or(app.display_kb_gpu_us)
+                                )
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.text_primary),
                         );
                         ui.label(
-                            RichText::new(format!("Recorded runs: {}", app.profile.results.len()))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.text_secondary),
+                            RichText::new(format!(
+                                "Key->Show: {}",
+                                app.display_key_to_present_ms
+                                    .map(|m| format!("{m:.2}ms"))
+                                    .unwrap_or_else(|| "—".into())
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.accent_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "GL draw: {} · {:.0} fps · Audio: 128f (2.7ms)",
+                                crate::app::format_latency_us(app.display_gl_draw_us),
+                                app.display_fps
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.text_secondary),
                         );
                     });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Measures OS event -> app CPU -> 3D KB GL draw -> SwapBuffers present. Wireless BLE interval (7.5–15ms) & display scanout occur outside app clock.")
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
                 });
             });
         });

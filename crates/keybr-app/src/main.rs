@@ -11,6 +11,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([720.0, 560.0]),
         depth_buffer: 24,
         multisampling: 4,
+        // Fonts are bundled in-binary; disable system fontconfig fallback scans on hot path.
+        system_font_fallback: false,
         ..Default::default()
     };
 

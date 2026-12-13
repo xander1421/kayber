@@ -202,6 +202,17 @@ impl CyberAudio {
         }
     }
 
+    /// Pre-open the native audio stream at startup so the first keystroke never stalls 10–40ms on ALSA/PipeWire init.
+    pub fn prewarm(&mut self, enabled: bool) {
+        if !enabled {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.ensure_native_device();
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_native_device(&mut self) -> bool {
         if self.device.is_some() {
@@ -215,7 +226,8 @@ impl CyberAudio {
         let params = tinyaudio::OutputDeviceParameters {
             channels_count: 2,
             sample_rate: SAMPLE_RATE as usize,
-            channel_sample_count: 256,
+            // 128 frames @ 48 kHz = 2.67 ms period (matches PipeWire native low-latency quantum)
+            channel_sample_count: 128,
         };
         match tinyaudio::run_output_device(params, move |data| {
             if let Ok(mut guard) = eng.try_lock() {

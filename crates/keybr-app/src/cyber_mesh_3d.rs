@@ -12,11 +12,24 @@
 //! 7. `AliceErgo`    — Angled gull-wing ergonomic unibody with split alpha clusters & LED spine
 //! 8. `Dactyl2077`   — 3D tented concave curved keywell cyberdeck with sculpted suspended thumb pods
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glow::HasContext;
 use keybr_engine::keyboard::{Finger, KeyboardLayout};
 use keybr_engine::settings::DeckModelId;
+use web_time::Instant;
+
+/// Lock-free hardware-clocked GPU render latency telemetry updated inside the 3D keyboard OpenGL draw callback.
+#[derive(Default)]
+pub struct KbRenderTiming {
+    /// Microseconds spent purely inside `CyberMesh3DRenderer::paint` (uniforms + VAO bind + `glDrawArrays`).
+    pub last_gl_draw_us: AtomicU64,
+    /// Microseconds from app frame start (`Instant::now()`) until 3D keyboard OpenGL draw completed.
+    pub last_frame_to_kb_us: AtomicU64,
+    /// Latched `frame_start -> 3D keyboard GL draw complete` specifically on frames that processed a keystroke.
+    pub last_key_to_kb_us: AtomicU64,
+}
 
 /// Packed GPU vertex (`9 floats = 36 bytes`).
 /// `meta.x`: key_index (`0..63`), `-1` chassis, `-2` carbon plate/cable, `-3` optical LED/lightpipe, `-4` brushed silver metal.
@@ -1187,12 +1200,23 @@ pub fn paint_cyber_mesh_3d(
     renderer: &Arc<Mutex<Option<CyberMesh3DRenderer>>>,
     geom: Arc<DeckGeometry>,
     uniforms: DeckMeshUniforms,
+    timing: Arc<KbRenderTiming>,
+    frame_start: Instant,
+    had_key_event: bool,
 ) {
     let renderer_ref = Arc::clone(renderer);
     let callback = egui_glow::CallbackFn::new(move |_info, painter| {
         if let Ok(mut guard) = renderer_ref.lock() {
             if let Some(ref mut mesh) = *guard {
+                let gl_t0 = Instant::now();
                 mesh.paint(painter.gl(), &geom, &uniforms);
+                let gl_us = gl_t0.elapsed().as_micros() as u64;
+                let total_us = frame_start.elapsed().as_micros() as u64;
+                timing.last_gl_draw_us.store(gl_us, Ordering::Relaxed);
+                timing.last_frame_to_kb_us.store(total_us, Ordering::Relaxed);
+                if had_key_event {
+                    timing.last_key_to_kb_us.store(total_us, Ordering::Relaxed);
+                }
             }
         }
     });
