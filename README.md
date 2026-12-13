@@ -133,7 +133,10 @@ make rebuild    # Build desktop and web for release
 make native     # Build only target/release/keybr-rs
 make web        # Compile Rust to WebAssembly and generate dist/
 make serve      # Build web and serve http://127.0.0.1:8080 with Python 3
+make staging    # Local Workers, passkeys and simulated payments at http://localhost:18793/kayber/
 ```
+
+For local staging, install Wrangler, then run `npm ci --prefix accounts` and `npm ci --prefix support` once. See [staging checks](staging/README.md).
 
 Use `make serve PORT=8081` to change ports. After Rust edits, run `make web` in another terminal and refresh the page. To deploy, publish the contents of `dist/` together on a static HTTP server that serves `.wasm` as `application/wasm`.
 

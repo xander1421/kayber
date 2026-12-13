@@ -1,5 +1,6 @@
 // Only official hosts contact the billing service, on explicit user request.
-const endpoint = ["www.alexpruteanu.cloud", "kayber.vercel.app"].includes(globalThis.location?.hostname)
+const staging = globalThis.location?.origin === "http://localhost:18793";
+const endpoint = staging ? "/support" : ["www.alexpruteanu.cloud", "kayber.vercel.app"].includes(globalThis.location?.hostname)
   ? "https://kayber-support-production.alexpruteanu.workers.dev" : "";
 const plans = {
   monthly: ["Pro monthly", "$2.99 / month"],
@@ -151,7 +152,7 @@ export function installSupport(handle, uid) {
       button.append(price);
       button.onclick = run(async () => {
         const {url, receiptRequired} = await api("checkout", {plan:id});
-        if (new URL(url).origin !== (config.test ? "https://test.checkout.dodopayments.com" : "https://checkout.dodopayments.com")) {
+        if (new URL(url).origin !== (staging ? location.origin : config.test ? "https://test.checkout.dodopayments.com" : "https://checkout.dodopayments.com")) {
           throw Error("Invalid checkout address.");
         }
         if (receiptRequired && !confirm("Automatic activation is unavailable. Continue with checkout and link the key from your receipt?")) {
@@ -165,7 +166,7 @@ export function installSupport(handle, uid) {
     collectionForSale = config.products.includes("colors");
     el("purchase").hidden = !el("plans").childElementCount;
     if (el("purchase").hidden) return "";
-    if (config.test) return "Test checkout only. No real purchases.";
+    if (config.test && !staging) return "Test checkout only. No real purchases.";
     if (!uid) return "Sign in to keep purchases across devices. Guests unlock with the key in their receipt.";
     const result = await api("restore");
     el("retryPurchase").hidden = !result.pending;

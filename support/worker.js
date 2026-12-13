@@ -4,6 +4,7 @@ const plans = ["monthly", "annual", "founder", "colors"];
 const sites = ["https://www.alexpruteanu.cloud", "https://kayber.vercel.app"];
 const limit = 1100000;
 function checkoutOrigin(env) {
+  if (env.DODO_PAYMENTS_ENVIRONMENT === "test_mode" && env.ORIGIN === "http://localhost:18793") return env.ORIGIN;
   return env.DODO_PAYMENTS_ENVIRONMENT === "live_mode"
     ? "https://checkout.dodopayments.com" : "https://test.checkout.dodopayments.com";
 }
@@ -49,7 +50,7 @@ export default {
   async fetch(req, env) {
     const origin = req.headers.get("Origin");
     const live = env.DODO_PAYMENTS_ENVIRONMENT === "live_mode";
-    if (!sites.includes(origin) && (live || origin !== "http://127.0.0.1:8080")) return new Response(null,{status:403});
+    if (!sites.includes(origin) && (live || !["http://127.0.0.1:8080", "http://localhost:18793"].includes(origin))) return new Response(null,{status:403});
     const headers = { "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Methods":"POST",
       "Access-Control-Allow-Headers":"Content-Type", "Cache-Control":"no-store", Vary:"Origin" };
     const reply = (body, status = 200) => Response.json(body, { status, headers });
@@ -67,7 +68,7 @@ export default {
       timeout: 8000, environment: live ? "live_mode" : "test_mode" });
     try {
       const result = await dispatch(new URL(req.url).pathname.slice(1), input, env, client,
-        origin + (origin === sites[0] ? "/kayber/" : "/"));
+        origin + (origin === sites[0] || origin === "http://localhost:18793" ? "/kayber/" : "/"));
       return reply(result, result.error || (result.conflict ? 409 : 200));
     } catch (err) {
       return reply({}, [400,404,422].includes(err.status) ? 403 : 502);

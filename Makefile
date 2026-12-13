@@ -57,3 +57,7 @@ arch: native
 	cd target/arch && \
 	cp ../../packaging/arch/PKGBUILD.worktree PKGBUILD && \
 	makepkg --force --clean && makepkg --packagelist > package-path
+
+.PHONY: staging
+staging: web
+	WRANGLER_SEND_METRICS=false wrangler dev --local --config staging/wrangler.toml --ip 127.0.0.1 --port 18793

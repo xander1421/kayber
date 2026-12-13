@@ -1,6 +1,6 @@
 // Invites live in URL fragments, outside HTTP request paths.
 (() => {
-  const endpoint = "wss://kayber-rooms.alexpruteanu.workers.dev/";
+  const endpoint = location.origin === "http://localhost:18793" ? "ws://localhost:18793/" : "wss://kayber-rooms.alexpruteanu.workers.dev/";
   let socket,
     snapshot,
     pending,

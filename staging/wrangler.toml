@@ -1,0 +1,37 @@
+name = "kayber-local-staging"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+[vars]
+DAILY_CONNECTIONS = "64"
+
+[alias]
+dodopayments = "./dodo.js"
+
+[assets]
+directory = "../dist"
+binding = "ASSETS"
+run_worker_first = true
+html_handling = "none"
+
+[[kv_namespaces]]
+binding = "ORDERS"
+id = "local"
+
+[durable_objects]
+bindings = [
+  { name = "DIRECTORY", class_name = "Directory" },
+  { name = "HISTORY", class_name = "History" },
+  { name = "BACKUPS", class_name = "ProfileBackup" },
+  { name = "ROOMS", class_name = "RaceRoom" }
+]
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Directory", "History", "ProfileBackup", "RaceRoom"]
+[[ratelimits]]
+name = "LIMIT"
+namespace_id = "1032"
+simple = { limit = 60, period = 60 }
