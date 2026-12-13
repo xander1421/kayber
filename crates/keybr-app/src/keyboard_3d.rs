@@ -18,7 +18,10 @@ use crate::cyber_mesh_3d::{
     CyberMesh3DRenderer, DeckGeometry, DeckMeshUniforms, KeyRole, mat4_look_at, mat4_mul,
     mat4_perspective, paint_cyber_mesh_3d, project_world_to_rect,
 };
-use crate::theme::{CyberPalette, blend, lerp_color, scale_alpha, with_alpha};
+use crate::theme::{
+    CyberPalette, blend, contrast_ratio, lerp_color, mono_medium, mono_semibold, scale_alpha,
+    with_alpha,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct Vec3 {
@@ -618,34 +621,8 @@ impl CyberKeyboard3D {
             ..DeckMeshUniforms::default()
         };
 
-        if self.last_strike_energy > 0.08 {
-            uniforms.dyn_light_pos = [
-                self.last_strike_pos[0],
-                self.last_strike_pos[1],
-                self.last_strike_pos[2],
-                self.last_strike_energy,
-            ];
-            uniforms.dyn_light_col = self.last_strike_col;
-        } else if let Some(t_idx) = expected_idx {
-            if let Some(pose) = self.geometry.key_pose(t_idx) {
-                let [kx, ky, kz] = pose.top_world(0.0);
-                let pulse = 1.05 + 0.25 * (self.clock * 5.0).sin();
-                uniforms.dyn_light_pos = [kx, ky + 0.90, kz, pulse * fx.fx_intensity];
-                uniforms.dyn_light_col = rgb_f32(palette.accent_primary);
-            }
-        }
-
-        if let Some(last_wave) = self.shockwaves.last() {
-            uniforms.shockwave = [
-                last_wave.origin_x,
-                last_wave.origin_z,
-                last_wave.radius,
-                last_wave.alpha,
-            ];
-        }
-
         // Confidence-adaptive visual scaffolding helper (Schmidt's Guidance Hypothesis):
-        // High-confidence mastered keys smoothly withdraw visual beacon unless errored!
+        // High-confidence mastered keys smoothly withdraw extra visual crutches unless errored!
         let key_scaffold = |key_normal: Option<char>, is_exp: bool| -> f32 {
             if !fx.adaptive_scaffolding || heat_override.is_some() {
                 return 1.0;
@@ -666,7 +643,40 @@ impl CyberKeyboard3D {
             (1.0 - ((conf - 0.35) / 0.55).clamp(0.0, 1.0)) as f32
         };
 
+        if self.last_strike_energy > 0.08 {
+            uniforms.dyn_light_pos = [
+                self.last_strike_pos[0],
+                self.last_strike_pos[1],
+                self.last_strike_pos[2],
+                self.last_strike_energy * 0.72,
+            ];
+            uniforms.dyn_light_col = self.last_strike_col;
+        } else if let Some(t_idx) = expected_idx {
+            if let Some(pose) = self.geometry.key_pose(t_idx) {
+                let target_scaf = if display_layer_idx > 0 {
+                    1.0
+                } else {
+                    key_scaffold(expected_char, true)
+                };
+                let [kx, ky, kz] = pose.top_world(0.0);
+                let pulse = 0.92 + 0.18 * (self.clock * 4.5).sin();
+                let light_power = (0.48 + 0.52 * target_scaf) * pulse * fx.fx_intensity;
+                uniforms.dyn_light_pos = [kx, ky + 0.85, kz, light_power];
+                uniforms.dyn_light_col = rgb_f32(palette.accent_primary);
+            }
+        }
+
+        if let Some(last_wave) = self.shockwaves.last() {
+            uniforms.shockwave = [
+                last_wave.origin_x,
+                last_wave.origin_z,
+                last_wave.radius,
+                last_wave.alpha,
+            ];
+        }
+
         let default_spring = KeySpring::default();
+        let mut cap_tints = [palette.key_top; 64];
         for (idx, key) in layout.keys.iter().enumerate() {
             if idx >= 64 {
                 break;
@@ -705,20 +715,30 @@ impl CyberKeyboard3D {
             };
 
             let mut tint = base_cap;
-            let mut glow = if use_custom && role == KeyRole::Accent { 0.36 } else { 0.04f32 };
+            // Calm resting accent thumbs during practice so coral keys never steal single-target pop-out
+            let mut glow = if use_custom && role == KeyRole::Accent {
+                if lesson_keys.is_some() && display_layer_idx == 0 && !is_expected {
+                    tint = blend(base_cap, palette.key_locked, 0.24);
+                    0.05
+                } else {
+                    0.18
+                }
+            } else {
+                0.02f32
+            };
 
             // On non-base layers, dim transparent/none keys so real layer bindings stand out cleanly
             if display_layer_idx > 0 {
                 if let Some(b) = slot_binding {
                     if matches!(b.kind, BindingKind::Trans | BindingKind::None) {
-                        tint = blend(base_cap, palette.key_locked, 0.56);
-                        glow = 0.01;
+                        tint = blend(base_cap, palette.key_locked, 0.64);
+                        glow = 0.0;
                     } else if b.kind == BindingKind::Held {
                         tint = blend(base_cap, palette.accent_secondary, 0.45);
                         glow = 0.55;
                     } else {
                         tint = blend(base_cap, palette.accent_secondary, 0.16);
-                        glow = 0.14;
+                        glow = 0.12;
                     }
                 }
             } else if let Some(heat_map) = heat_override {
@@ -728,47 +748,63 @@ impl CyberKeyboard3D {
                     glow = 0.10 + (h as f32) * 0.60;
                 }
             } else if fx.show_heatmap_on_deck {
-                if let (Some(lk_map), Some(ch)) = (lesson_keys, eff_char) {
-                    if let Some(lk) = lk_map.find(ch as u32) {
+                if let Some(lk_map) = lesson_keys {
+                    if let Some(lk) = eff_char.and_then(|ch| lk_map.find(ch as u32)) {
                         let cc = palette.confidence_color(lk.confidence, lk.is_included);
                         if !lk.is_included {
-                            tint = blend(base_cap, palette.key_locked, 0.62);
-                            glow = 0.01;
+                            tint = blend(base_cap, palette.key_locked, 0.68);
+                            glow = 0.0;
                         } else if lk.is_focused {
-                            tint = blend(base_cap, palette.accent_primary, 0.34);
-                            glow = 0.44;
+                            // Subtle focus warmth — NEVER out-glows the actual next target key!
+                            tint = blend(base_cap, palette.accent_primary, 0.14);
+                            glow = 0.08;
                         } else {
-                            tint = blend(base_cap, cc, 0.30);
-                            glow = 0.18;
+                            tint = blend(base_cap, cc, 0.20);
+                            glow = 0.05;
                         }
+                    } else if role == KeyRole::Alpha {
+                        // Dim unused punctuation (`, . / ;`) during alpha drills so they never steal pop-out!
+                        tint = blend(base_cap, palette.key_locked, 0.66);
+                        glow = 0.0;
                     }
                 }
             }
 
             if sp.ripple_glow > 0.02 {
-                tint = blend(tint, palette.accent_secondary, sp.ripple_glow * 0.28);
-                glow = glow.max(sp.ripple_glow * 0.65);
+                tint = blend(tint, palette.accent_secondary, sp.ripple_glow * 0.22);
+                glow = glow.max(sp.ripple_glow * 0.48);
             }
             if sp.hit_glow > 0.02 {
-                tint = blend(tint, palette.success, sp.hit_glow * 0.48);
-                glow = glow.max(sp.hit_glow * 0.95);
+                tint = blend(tint, palette.success, sp.hit_glow * 0.42);
+                glow = glow.max(sp.hit_glow * 0.85);
             }
             if sp.err_glow > 0.02 {
-                tint = blend(tint, palette.danger, sp.err_glow * 0.68);
-                glow = glow.max(sp.err_glow * 0.95);
+                tint = blend(tint, palette.danger, sp.err_glow * 0.62);
+                glow = glow.max(sp.err_glow * 0.90);
             }
             if is_hold_target {
                 let pulse = 0.65 + 0.35 * (self.clock * 4.5).sin();
-                tint = blend(tint, palette.accent_secondary, 0.52 + 0.18 * pulse);
-                glow = glow.max(0.72 + 0.26 * pulse);
+                tint = blend(tint, palette.accent_secondary, 0.55 + 0.16 * pulse);
+                glow = glow.max(0.74 + 0.24 * pulse);
             }
             if is_tap_target {
-                let strength = 0.20 + 0.80 * scaffold;
-                let pulse = 0.65 + 0.35 * (self.clock * 5.0).sin();
-                tint = blend(tint, palette.accent_primary, (0.48 + 0.18 * pulse) * strength);
-                glow = glow.max((0.75 + 0.28 * pulse) * strength);
+                // Single-feature peripheral pop-out: target key is ALWAYS unmistakably #1 on the board!
+                let strength = if fx.adaptive_scaffolding {
+                    0.46 + 0.54 * scaffold
+                } else {
+                    1.0
+                };
+                let pulse = 0.62 + 0.38 * (self.clock * 4.8).sin();
+                let beacon_col = lerp_color(
+                    palette.accent_primary,
+                    Color32::from_rgb(255, 242, 218),
+                    0.34,
+                );
+                tint = blend(tint, beacon_col, (0.64 + 0.16 * pulse) * strength);
+                glow = glow.max((0.82 + 0.24 * pulse) * strength);
             }
 
+            cap_tints[idx] = tint;
             let rgb = rgb_f32(tint);
             uniforms.key_depth[idx] = sp.depth;
             uniforms.key_glow[idx] = glow;
@@ -780,14 +816,15 @@ impl CyberKeyboard3D {
         // 1. REAL GPU 3D DEPTH-BUFFERED POLYHEDRAL MESH DRAW PASS (hot-swaps deck VBO on demand!)
         paint_cyber_mesh_3d(&painter, rect, &self.mesh_renderer, Arc::clone(&self.geometry), uniforms);
 
-        // 2. Depth-sorted keycap legends (with tap + hold sub-legends!), homing bars, and 3D Holo Finger Arcs
-        let est_key_px = (rect.width() / 22.0).clamp(24.0, 40.0);
-        let base_font = (est_key_px * 0.39).round().clamp(11.0, 15.0);
-        let mod_font = (base_font * 0.62).round().clamp(8.0, 10.5);
-        let sub_font = (base_font * 0.48).round().clamp(7.0, 8.5);
-        let font_main = FontId::monospace(base_font);
-        let font_mod = FontId::monospace(mod_font);
-        let font_sub = FontId::monospace(sub_font);
+        // 2. Peripheral-grade bold floating legends (`JetBrains Mono SemiBold`), unobstructed F/J homing bars,
+        //    and 3D Holo Finger Guide Arcs!
+        let est_key_px = (rect.width() / 22.0).clamp(24.0, 42.0);
+        let base_font = (est_key_px * 0.46).round().clamp(13.0, 18.0);
+        let mod_font = (base_font * 0.58).round().clamp(9.0, 11.5);
+        let sub_font = (base_font * 0.44).round().clamp(7.5, 9.5);
+        let font_main = mono_semibold(base_font);
+        let font_mod = mono_semibold(mod_font);
+        let font_sub = mono_medium(sub_font);
 
         let hover_pos = if focus_dim < 0.30 {
             response.hover_pos().or_else(|| response.interact_pointer_pos())
@@ -795,7 +832,8 @@ impl CyberKeyboard3D {
             None
         };
         let mut hovered_key: Option<usize> = None;
-        let mut legend_queue: Vec<(f32, Pos2, String, Option<String>, FontId, Color32, Color32)> =
+        let mut hovered_z = f32::INFINITY;
+        let mut legend_queue: Vec<(f32, Pos2, String, Option<String>, FontId, Color32, Color32, bool)> =
             Vec::with_capacity(layout.keys.len());
 
         for (idx, key) in layout.keys.iter().enumerate() {
@@ -820,14 +858,24 @@ impl CyberKeyboard3D {
                 key_scaffold(eff_char, is_expected)
             };
             let eff_finger = pose.finger_override.unwrap_or(key.finger);
+            let cap_tint = cap_tints.get(idx).copied().unwrap_or(palette.key_top);
 
             if let Some((center_2d, ndc_z)) = project_world_to_rect(&mvp, top_world, rect) {
-                if let Some(hp) = hover_pos {
+                let is_hovered_here = if let Some(hp) = hover_pos {
                     let hit_w = est_key_px * pose.width * 0.48;
-                    if (hp.x - center_2d.x).abs() < hit_w && (hp.y - center_2d.y).abs() < est_key_px * 0.46 {
+                    if (hp.x - center_2d.x).abs() < hit_w
+                        && (hp.y - center_2d.y).abs() < est_key_px * 0.46
+                        && ndc_z < hovered_z
+                    {
                         hovered_key = Some(idx);
+                        hovered_z = ndc_z;
+                        true
+                    } else {
+                        false
                     }
-                }
+                } else {
+                    false
+                };
 
                 let (primary_text, sub_text, is_dim_trans) = if let Some(b) = slot_binding {
                     let dim_t = matches!(b.kind, BindingKind::Trans | BindingKind::None);
@@ -846,33 +894,39 @@ impl CyberKeyboard3D {
                     (key.label.clone(), None, false)
                 };
 
-                let mut label_color = if is_expected && scaffold > 0.25 {
-                    Color32::from_rgb(8, 10, 14)
+                // Enforce eye-safe WCAG >= 4.5:1 contrast against the ACTUAL shaded cap tint:
+                // - Dark locked keys auto-flip to calm soft off-white (never dark-on-dark squinting!)
+                // - Purple modifiers auto-flip away from vibrating red-on-purple chromostereopsis!
+                let mut label_color = if is_expected {
+                    high_contrast_ink(cap_tint)
                 } else if is_dim_trans {
-                    with_alpha(palette.text_muted, 95)
+                    with_alpha(palette.text_muted, 110)
                 } else if display_layer_idx > 0 {
-                    palette.text_primary
+                    high_contrast_ink(cap_tint)
                 } else if use_custom {
-                    match pose.role {
+                    let pref = match pose.role {
                         KeyRole::Alpha => rgb_u8_c32(dc.alpha_legend_rgb),
                         KeyRole::Modifier => rgb_u8_c32(dc.mod_legend_rgb),
-                        KeyRole::Accent => with_alpha(contrast_legend(dc.accent_key_rgb), 205),
-                    }
-                } else if key.is_modifier {
-                    palette.text_secondary
+                        KeyRole::Accent => high_contrast_ink(cap_tint),
+                    };
+                    pick_readable_legend(pref, cap_tint, 4.5)
                 } else {
-                    with_alpha(palette.text_primary, 232)
+                    high_contrast_ink(cap_tint)
                 };
 
-                let sub_color = if is_expected && scaffold > 0.25 {
-                    Color32::from_rgb(16, 22, 30)
-                } else if is_hold_target {
-                    Color32::from_rgb(8, 12, 18)
-                } else if use_custom && pose.role == KeyRole::Alpha {
-                    with_alpha(palette.bg_void, 175)
+                // Quiet home-row hold sub-legends (`Alt/Ctrl/SHFT/AltGr`) during alpha typing so
+                // primary letters stay visually dominant; brighten cleanly on hover / hold / layer view!
+                let sub_base = high_contrast_ink(cap_tint);
+                let sub_alpha = if is_expected || is_hold_target || is_hovered_here {
+                    225u8
+                } else if display_layer_idx > 0 {
+                    190u8
+                } else if pose.role == KeyRole::Alpha {
+                    118u8
                 } else {
-                    with_alpha(palette.accent_secondary, 210)
+                    175u8
                 };
+                let sub_color = with_alpha(sub_base, sub_alpha);
 
                 // Optional Mastery Blank Caps: fade mastered alpha legends cleanly into stealth blank caps
                 if fx.mastery_blank_caps
@@ -890,25 +944,34 @@ impl CyberKeyboard3D {
                 } else {
                     font_main.clone()
                 };
-                legend_queue.push((ndc_z, center_2d, primary_text, sub_text, fid, label_color, sub_color));
+                let needs_shadow = is_light_ink(label_color);
+                legend_queue.push((
+                    ndc_z,
+                    center_2d,
+                    primary_text,
+                    sub_text,
+                    fid,
+                    label_color,
+                    sub_color,
+                    needs_shadow,
+                ));
 
-                // High-contrast tactile homing bars on F and J transformed in key-local 3D space!
+                // Clean unobstructed tactile homing bars seated on the LOWER lip of F and J
+                // (`z = 0.355`, safely below `SHFT` sub-legends — zero strikethrough collision!)
                 if key.is_home_bump {
                     let h_y = pose.cap_height + 0.012 - sp.depth.clamp(-0.05, 1.15) * 0.22;
-                    let p_l = pose.transform_point([-0.17, h_y, 0.23]);
-                    let p_r = pose.transform_point([0.17, h_y, 0.23]);
+                    let p_l = pose.transform_point([-0.16, h_y, 0.355]);
+                    let p_r = pose.transform_point([0.16, h_y, 0.355]);
                     if let (Some((hl, _)), Some((hr, _))) = (
                         project_world_to_rect(&mvp, p_l, rect),
                         project_world_to_rect(&mvp, p_r, rect),
                     ) {
                         let bar_col = if is_expected {
-                            Color32::from_rgb(10, 12, 16)
-                        } else if use_custom {
-                            blend(rgb_u8_c32(dc.alpha_legend_rgb), palette.accent_primary, 0.35)
+                            high_contrast_ink(cap_tint)
                         } else {
-                            palette.accent_primary
+                            pick_readable_legend(palette.accent_primary, cap_tint, 3.2)
                         };
-                        painter.line_segment([hl, hr], Stroke::new(2.0, bar_col));
+                        painter.line_segment([hl, hr], Stroke::new(2.2, bar_col));
                     }
                 }
 
@@ -994,25 +1057,34 @@ impl CyberKeyboard3D {
             }
         }
 
-        // Paint keycap legends back-to-front by NDC depth so front caps never lose legend legibility
+        // Paint keycap legends back-to-front by NDC depth with crisp shadow backing on light ink
+        let shadow_col = Color32::from_rgba_unmultiplied(8, 10, 14, 145);
         legend_queue.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, pos, text, sub_opt, fid, col, sub_col) in legend_queue {
+        for (_, pos, text, sub_opt, fid, col, sub_col, needs_shadow) in legend_queue {
             if let Some(sub) = sub_opt {
-                painter.text(
-                    Pos2::new(pos.x, pos.y - 3.6),
-                    Align2::CENTER_CENTER,
-                    &text,
-                    fid,
-                    col,
-                );
-                painter.text(
-                    Pos2::new(pos.x, pos.y + 5.8),
-                    Align2::CENTER_CENTER,
-                    &sub,
-                    font_sub.clone(),
-                    sub_col,
-                );
+                let pri_p = Pos2::new(pos.x, pos.y - 5.0);
+                let sub_p = Pos2::new(pos.x, pos.y + 4.2);
+                if needs_shadow {
+                    painter.text(
+                        Pos2::new(pri_p.x, pri_p.y + 1.0),
+                        Align2::CENTER_CENTER,
+                        &text,
+                        fid.clone(),
+                        shadow_col,
+                    );
+                }
+                painter.text(pri_p, Align2::CENTER_CENTER, &text, fid, col);
+                painter.text(sub_p, Align2::CENTER_CENTER, &sub, font_sub.clone(), sub_col);
             } else {
+                if needs_shadow {
+                    painter.text(
+                        Pos2::new(pos.x, pos.y + 1.0),
+                        Align2::CENTER_CENTER,
+                        &text,
+                        fid.clone(),
+                        shadow_col,
+                    );
+                }
                 painter.text(pos, Align2::CENTER_CENTER, &text, fid, col);
             }
         }
@@ -1074,18 +1146,18 @@ impl CyberKeyboard3D {
             }
         }
 
-        // 4. Clean centered hardware, layer-chord & anatomical finger callout pill
+        // 4. Minimal measured target & finger callout pill (orbit hint moved cleanly to hover tooltip!)
         if fx.finger_guides {
             let cap_alpha = 1.0 - 0.55 * focus_dim.clamp(0.0, 1.0);
-            let target_part = if let (Some(km), Some(ov)) =
+            let tag_opt: Option<String> = if let (Some(km), Some(ov)) =
                 (active_km, layer_override.filter(|&i| i < active_km.map_or(0, |k| k.layers.len())))
             {
                 let lname = km
                     .layers
                     .get(ov)
-                    .map(|l| l.name.to_uppercase())
-                    .unwrap_or_else(|| format!("LAYER {ov}"));
-                format!("INSPECTING [{lname}]  ·  ")
+                    .map(|l| l.name.as_str())
+                    .unwrap_or("Layer");
+                Some(format!("Layer {lname}  ·  {}", fx.deck_model.label()))
             } else if let Some(ref chord) = active_chord {
                 let finger_lbl = expected_idx
                     .and_then(|i| {
@@ -1094,30 +1166,30 @@ impl CyberKeyboard3D {
                             .and_then(|p| p.finger_override)
                             .or_else(|| layout.keys.get(i).map(|k| k.finger))
                     })
-                    .map(|f| f.label().to_uppercase())
+                    .map(|f| f.label())
                     .unwrap_or_default();
                 let target_ch = expected_char
                     .map(|c| {
                         if c == ' ' {
-                            "SPACE".to_string()
+                            "Space".to_string()
                         } else {
                             c.to_ascii_uppercase().to_string()
                         }
                     })
                     .unwrap_or_else(|| chord.tap_label.clone());
                 if chord.hold_labels.is_empty() {
-                    format!("TARGET [{target_ch}] · {finger_lbl}  ·  ")
+                    Some(format!("{target_ch}  ·  {finger_lbl}"))
                 } else {
                     let holds = chord.hold_labels.join(" + ");
                     let layer_prefix = if chord.layer_idx > 0 {
-                        format!("LAYER [{}] · ", chord.layer_name.to_uppercase())
+                        format!("{} · ", chord.layer_name)
                     } else {
                         String::new()
                     };
-                    format!(
-                        "{layer_prefix}HOLD [{holds}] + TAP [{}] -> [{target_ch}] · {finger_lbl}  ·  ",
+                    Some(format!(
+                        "{layer_prefix}Hold {holds} + {} → {target_ch}  ·  {finger_lbl}",
                         chord.tap_label.to_uppercase()
-                    )
+                    ))
                 }
             } else {
                 expected_idx
@@ -1128,33 +1200,46 @@ impl CyberKeyboard3D {
                             .key_pose(i)
                             .and_then(|p| p.finger_override)
                             .unwrap_or(k.finger);
-                        format!("TARGET [{}] · {}  ·  ", k.label, f.label().to_uppercase())
+                        format!("{}  ·  {}", k.label, f.label())
                     })
-                    .unwrap_or_default()
             };
-            let tag = format!(
-                "{target_part}{}  ·  DRAG TO ORBIT · DBL-CLICK RESET",
-                fx.deck_model.label().to_uppercase()
-            );
-            let pill_w = (tag.len() as f32 * 6.3 + 22.0).min(rect.width() - 16.0);
-            let pill = egui::Rect::from_center_size(
-                Pos2::new(rect.center().x, rect.bottom() - 14.0),
-                Vec2::new(pill_w, 20.0),
-            );
-            painter.rect_filled(pill, 4.0, scale_alpha(with_alpha(palette.bg_void, 185), cap_alpha));
-            painter.rect_stroke(
-                pill,
-                4.0,
-                Stroke::new(1.0, scale_alpha(palette.border_subtle(), cap_alpha)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                pill.center(),
-                Align2::CENTER_CENTER,
-                tag,
-                FontId::monospace(10.0),
-                scale_alpha(palette.text_secondary, cap_alpha),
-            );
+
+            if let Some(tag) = tag_opt {
+                let fid = mono_medium(11.0);
+                let measured_w = ui
+                    .fonts_mut(|f| f.layout_no_wrap(tag.clone(), fid.clone(), Color32::WHITE))
+                    .size()
+                    .x;
+                let pill_w = (measured_w + 24.0).min(rect.width() - 16.0);
+                let pill = egui::Rect::from_center_size(
+                    Pos2::new(rect.center().x, rect.bottom() - 14.0),
+                    Vec2::new(pill_w, 22.0),
+                );
+                painter.rect_filled(
+                    pill,
+                    6.0,
+                    scale_alpha(with_alpha(palette.panel_bg, 200), cap_alpha),
+                );
+                painter.rect_stroke(
+                    pill,
+                    6.0,
+                    Stroke::new(1.0, scale_alpha(palette.border_subtle(), cap_alpha)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    pill.center(),
+                    Align2::CENTER_CENTER,
+                    tag,
+                    fid,
+                    scale_alpha(palette.text_primary, cap_alpha),
+                );
+            }
+        }
+
+        if hovered_key.is_none() && focus_dim < 0.25 {
+            response
+                .clone()
+                .on_hover_text("Drag to orbit · Scroll to zoom · Double-click to reset");
         }
 
         if response.clicked() {
@@ -1198,13 +1283,26 @@ fn rgb_u8_c32(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-fn contrast_legend(bg: [u8; 3]) -> Color32 {
-    let luma = 0.299 * (bg[0] as f32) + 0.587 * (bg[1] as f32) + 0.114 * (bg[2] as f32);
-    if luma > 110.0 {
-        Color32::from_rgb(14, 16, 20)
+fn high_contrast_ink(bg: Color32) -> Color32 {
+    let dark = Color32::from_rgb(12, 16, 22);
+    let light = Color32::from_rgb(218, 228, 238);
+    if contrast_ratio(dark, bg) >= contrast_ratio(light, bg) {
+        dark
     } else {
-        Color32::from_rgb(240, 244, 248)
+        light
     }
+}
+
+fn pick_readable_legend(preferred: Color32, bg: Color32, min_ratio: f32) -> Color32 {
+    if contrast_ratio(preferred, bg) >= min_ratio {
+        preferred
+    } else {
+        high_contrast_ink(bg)
+    }
+}
+
+fn is_light_ink(c: Color32) -> bool {
+    (0.299 * (c.r() as f32) + 0.587 * (c.g() as f32) + 0.114 * (c.b() as f32)) > 145.0
 }
 
 pub fn finger_color(finger: Finger, palette: CyberPalette) -> Color32 {
@@ -1248,5 +1346,36 @@ fn compact_cap_label(raw: &str) -> String {
         _ if s.starts_with("Sft+ AltGr+") => format!("SA{}", &s[11..].trim()),
         _ if s.chars().count() > 5 => s.chars().take(4).collect(),
         _ => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_readable_legend;
+    use crate::theme::contrast_ratio;
+    use egui::Color32;
+
+    #[test]
+    fn peripheral_legends_prevent_dark_on_dark_and_red_on_purple_eye_strain() {
+        let dark_ink = Color32::from_rgb(14, 18, 22);
+        let locked_slate = Color32::from_rgb(44, 58, 64);
+        let locked_ink = pick_readable_legend(dark_ink, locked_slate, 4.5);
+        assert!(
+            contrast_ratio(locked_ink, locked_slate) >= 6.5,
+            "locked key ink contrast too low: {:.2}",
+            contrast_ratio(locked_ink, locked_slate)
+        );
+
+        let red_mod_ink = Color32::from_rgb(240, 80, 62);
+        let plum_mod = Color32::from_rgb(88, 72, 114);
+        let mod_ink = pick_readable_legend(red_mod_ink, plum_mod, 4.5);
+        assert!(
+            contrast_ratio(mod_ink, plum_mod) >= 5.5,
+            "modifier ink must avoid low-contrast red-on-purple: {:.2}",
+            contrast_ratio(mod_ink, plum_mod)
+        );
+
+        let bright_teal = Color32::from_rgb(90, 178, 182);
+        assert_eq!(pick_readable_legend(dark_ink, bright_teal, 4.5), dark_ink);
     }
 }

@@ -876,15 +876,15 @@ void main() {
             emissive += u_accent_sec * trace * 0.055 * fx;
         }
     } else if (kid == -3) {
-        // Optical lightpipe & hardware status LED indicators (live customizable RGB!)
-        float breath = 0.82 + 0.18 * sin(u_time * (2.6 + u_wpm_energy * 4.5) + v_world_pos.x * 0.35);
+        // Tasteful hardware status LED & front accent diffuser (calm enough never to compete with target key!)
+        float breath = 0.86 + 0.14 * sin(u_time * (2.2 + u_wpm_energy * 3.5) + v_world_pos.x * 0.35);
         vec3 pipe;
         if (part > 1.5) {
-            pipe = u_accent_ter * (1.10 + 0.30 * sin(u_time * 3.5));
+            pipe = u_accent_ter * (0.58 + 0.14 * sin(u_time * 3.2));
         } else if (part > 0.5) {
-            pipe = u_accent_pri * (0.90 + 0.35 * breath);
+            pipe = u_accent_pri * (0.46 + 0.16 * breath);
         } else {
-            pipe = mix(u_accent_sec, u_accent_pri, u_wpm_energy) * (0.90 + 0.35 * breath);
+            pipe = mix(u_accent_sec, u_accent_pri, u_wpm_energy) * (0.46 + 0.16 * breath);
         }
         frag_color = vec4(clamp(pipe, 0.0, 1.0), 1.0);
         return;
@@ -955,7 +955,7 @@ void main() {
         vec3 to_l = u_dyn_light_pos.xyz - v_world_pos;
         float dist2 = dot(to_l, to_l);
         vec3 L_dyn = to_l * inversesqrt(max(dist2, 0.0001));
-        float atten = u_dyn_light_pos.w / (1.0 + 0.36 * dist2);
+        float atten = u_dyn_light_pos.w / (1.0 + 1.15 * dist2);
         float d_dyn = max(dot(N, L_dyn), 0.0);
         float s_dyn = ggx_spec(N, V, L_dyn, max(rough, 0.20)) * 0.22;
         dyn_contrib = u_dyn_light_col * (albedo * d_dyn * 1.25 + vec3(s_dyn)) * atten;
