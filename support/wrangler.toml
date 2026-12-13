@@ -16,3 +16,23 @@ class_name = "ProfileBackup"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ProfileBackup"]
+
+[env.production]
+name = "kayber-support-production"
+workers_dev = true
+preview_urls = false
+[env.production.limits]
+cpu_ms = 10
+
+[env.production.vars]
+DODO_PAYMENTS_ENVIRONMENT = "live_mode"
+HOSTED_LINKS = "true"
+
+[[env.production.durable_objects.bindings]]
+name = "BACKUPS"
+class_name = "ProfileBackup"
+
+[[env.production.ratelimits]]
+name = "REQUESTS"
+namespace_id = "1031"
+simple = { limit = 30, period = 60 }

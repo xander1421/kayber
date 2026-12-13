@@ -1,6 +1,6 @@
 # Optional web checkout and progress backups
 
-Public builds leave the endpoint empty. This keeps the app offline-capable, renders all presets and makes no billing requests. The native clients use no payment SDK. The Worker needs no access to the race service. Never configure the checkout origin to run external ad scripts.
+Official web hosts load the catalog when Settings or Support opens. An empty catalog keeps all presets free and hides checkout. Local builds and static mirrors skip billing requests. The native clients use no payment SDK. The Worker needs no access to the race service. Never configure the checkout origin to run external ad scripts.
 
 ## Test setup
 
@@ -14,3 +14,9 @@ Public builds leave the endpoint empty. This keeps the app offline-capable, rend
 Manual backups contain lesson results including timing, errors and key pairs. They exclude settings, file contents and local code drills. The browser compresses history and encrypts it with AES-GCM using a separate passphrase. Losing that passphrase makes the backup unreadable. Merge keeps the local result for duplicate timestamps. Each license ID has one versioned snapshot, less than 1 MB encoded and 16 MB before compression. Delete before a license expires. Plan changes may issue a different key, so merge first. Use Settings to export a local copy.
 
 Before any live rollout confirm final price and benefits, merchant verification, customer terms, privacy, retention and support process. Use separate test and live Worker names and storage. Configure provider and Cloudflare request limits, watch spend and verify backup deletion. The CPU setting limits individual requests only. Set Worker secrets with wrangler secret put. Set DODO_PAYMENTS_ENVIRONMENT to live_mode only for the separately verified live deployment. No real checkout or spending cap was tested here.
+
+### Hosted links without merchant secrets
+
+Use `HOSTED_LINKS = "true"` in Worker variables to use Dodo's hosted product links instead of creating dynamic checkout sessions. The Worker selects the correct checkout hostname from the environment and product ID from the allowlist. This path uses the [public license endpoints](https://docs.dodopayments.com/features/license-keys) and does not need a merchant API key or a webhook. An emailed license is required even after checkout. No purchase can be inferred from the return URL. Keep product IDs, Worker names and backup storage separate between live and test configurations. Check the return URL and price on each hosted checkout before enabling it in the web client.
+
+Production uses `wrangler deploy --env production` in this directory. Set only confirmed product IDs under `env.production.vars` and use a separate staging Worker for tests. When the catalog is empty all purchase and license operations fail closed. The production Worker has a 30 requests per minute per IP rate limit and a 10 ms CPU limit per invocation. Neither is an account spending cap. Web color access is a convenience control in an open-source client. Backup authorization is enforced independently on the Worker.

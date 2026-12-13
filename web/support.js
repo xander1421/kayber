@@ -1,5 +1,6 @@
-// Leave empty on static mirrors and until merchant setup is complete.
-const endpoint = "";
+// Only official hosts contact the billing service, on explicit user request.
+const endpoint = ["www.alexpruteanu.cloud", "kayber.vercel.app"].includes(globalThis.location?.hostname)
+  ? "https://kayber-support-production.alexpruteanu.workers.dev" : "";
 const plans = {
   monthly: ["Pro monthly", "$2.99 / month"],
   annual: ["Pro annual", "$24 / year"],
@@ -60,6 +61,8 @@ export function installSupport(handle) {
     return res.json();
   };
   let busy = false;
+  let collectionForSale = false;
+  let catalogChecked = false;
   function run(fn) {
     return async () => {
       if (busy) return;
@@ -120,6 +123,7 @@ export function installSupport(handle) {
     return "Cloud backup deleted.";
   });
   const start = run(async () => {
+    catalogChecked = true;
     const config = await api("plans");
     el("plans").replaceChildren();
     for (const id of config.products) {
@@ -133,7 +137,9 @@ export function installSupport(handle) {
       });
       el("plans").append(button);
     }
-    el("purchase").hidden = false;
+    collectionForSale = config.products.includes("colors");
+    el("purchase").hidden = !el("plans").childElementCount;
+    if (el("purchase").hidden) return "";
     return config.test ? "Test checkout only. No real purchases." : "Manage renewal through your purchase email.";
   });
   function open() {
@@ -148,7 +154,9 @@ export function installSupport(handle) {
   el("close").onclick = () => dialog.close();
   window.kayberSupport = show => {
     if (show) queueMicrotask(open);
-    return !endpoint || !!plan;
+    else if (endpoint && !catalogChecked) queueMicrotask(start);
+    return !collectionForSale || !!plan;
   };
   if (location.hash === "#support") open();
+  window.addEventListener("hashchange", () => { if (location.hash === "#support") open(); });
 }

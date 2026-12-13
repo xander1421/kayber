@@ -10,10 +10,10 @@ test('checkout only uses server-side IDs and never returns an entitlement', asyn
   const client = { checkoutSessions: { create: async args => {
     assert.deepEqual(args.product_cart, [{ product_id:env.MONTHLY_ID, quantity:1 }]);
     assert.equal(args.return_url, home + '#support');
-    return {checkout_url: 'https://example.org/test'};
+    return {checkout_url: 'https://test.checkout.dodopayments.com/test'};
   }}};
   assert.deepEqual(await dispatch('checkout',{plan:'monthly', product_id:'another'},env,client,home),
-    {url:'https://example.org/test'});
+    {url:'https://test.checkout.dodopayments.com/test'});
   assert.equal((await dispatch('checkout',{plan:'annual'},env,client,home)).error,400);
 });
 test('product scope, invalid keys, cloud isolation and seat release', async () => {
@@ -46,4 +46,26 @@ test('encrypted history roundtrip, wrong passphrase and tampering', async () => 
   assert.equal(await unseal(data,key),text);
   await assert.rejects(unseal(data,'other'));
   await assert.rejects(unseal((data[0]==='A'?'B':'A')+data.slice(1),key));
+});
+
+test('hosted links use the configured product and merchant environment only', async () => {
+  for (const [mode, host] of [['test_mode','test.checkout.dodopayments.com'],['live_mode','checkout.dodopayments.com']]) {
+    const config = {...env, HOSTED_LINKS:'true', DODO_PAYMENTS_ENVIRONMENT:mode};
+    const {url} = await dispatch('checkout',{plan:'monthly',price:1},config,null,home);
+    const link = new URL(url);
+    assert.equal(link.host,host);
+    assert.equal(link.pathname,'/buy/pdt_monthly');
+    assert.equal(link.searchParams.get('redirect_url'),home+'#support');
+    assert.equal(link.searchParams.get('quantity'),'1');
+    assert.equal(link.searchParams.has('price'),false);
+    assert.equal((await dispatch('checkout',{plan:'other'},config,null,home)).error,400);
+  }
+});
+
+test('empty production catalog never contacts the payment provider', async () => {
+  const env = {HOSTED_LINKS:'true', DODO_PAYMENTS_ENVIRONMENT:'live_mode'};
+  assert.deepEqual(await dispatch('plans',{},env,null,home), {products:[],test:false});
+  for (const action of ['checkout','unlock','save','load','remove']) {
+    assert.equal((await dispatch(action,{key},env,null,home)).error,503);
+  }
 });
