@@ -1,3 +1,4 @@
+import { billing } from "./billing.js";
 import { DurableObject } from "cloudflare:workers";
 import {
   generateRegistrationOptions,
@@ -27,6 +28,13 @@ const redirect = (path) =>
       "Referrer-Policy": "no-referrer",
     },
   });
+function loginError(reason) {
+  // Fixed categories only. Never log callback parameters, headers or provider bodies.
+  console.warn("Kayber sign-in", reason);
+  const res = redirect("/kayber/#login-error");
+  res.headers.set("X-Kayber-Login", reason);
+  return res;
+}
 function cookie(res, name, value, seconds) {
   res.headers.append(
     "Set-Cookie",
@@ -185,6 +193,16 @@ export class History extends DurableObject {
       };
     });
   }
+  async purchase() {
+    return (await this.ctx.storage.get("purchase")) ?? {};
+  }
+  async replacePurchase(revision, value) {
+    return this.ctx.storage.transaction(async (tx) => {
+      if ((await tx.get("purchase"))?.revision !== revision) return false;
+      await tx.put("purchase", { ...value, revision: crypto.randomUUID() });
+      return true;
+    });
+  }
   async remove() {
     await this.ctx.storage.deleteAll();
   }
@@ -235,6 +253,19 @@ async function handle(req, env) {
   if (action === "logout") {
     if (session) await directory.logout(session);
     return cookie(json({}), "session", "", 0);
+  }
+  if (action === "billing") {
+    if (!account || body.uid !== account.uid) return json({}, 401);
+    try {
+      const result = await billing(
+        env,
+        env.HISTORY.getByName(account.uid),
+        body,
+      );
+      return json(result, result.error || 200);
+    } catch {
+      return json({}, 502);
+    }
   }
   if (action === "sync" || action === "delete") {
     if (!account || body.uid !== account.uid) return json({}, 401);
@@ -297,7 +328,7 @@ async function handle(req, env) {
   const flow = readCookie("flow");
   const saved = flow && (await directory.consume(await hash(flow)));
   if (!saved)
-    return callback ? redirect("/kayber/#login-error") : json({}, 401);
+    return callback ? loginError(flow ? "expired" : "cookie") : json({}, 401);
   const { kind, challenge, verifier } = saved;
   let provider = "passkey",
     identity,
@@ -310,7 +341,7 @@ async function handle(req, env) {
       challenge !== url.searchParams.get("state") ||
       !url.searchParams.get("code")
     )
-      return redirect("/kayber/#login-error");
+      return loginError(url.searchParams.has("error") ? "declined" : "state");
     provider = kind;
     identity = await hash(
       kind +
@@ -369,10 +400,14 @@ export default {
   async fetch(req, env) {
     try {
       return await handle(req, env);
-    } catch {
-      return new URL(req.url).pathname.startsWith(base + "callback/")
-        ? redirect("/kayber/#login-error")
-        : json({}, 400);
+    } catch (error) {
+      if (!new URL(req.url).pathname.startsWith(base + "callback/"))
+        return json({}, 400);
+      return loginError(
+        /^(token|profile)-(\d{3}|missing|code|id)$/.test(error.message)
+          ? error.message
+          : "service",
+      );
     }
   },
 };

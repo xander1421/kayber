@@ -51,27 +51,33 @@ export async function identify(kind, env, code, verifier) {
   const headers = { Accept: "application/json", "User-Agent": "Kayber" };
   const grant = await fetch(token, {
     method: "POST",
-    headers,
-    redirect: "error",
+    headers: {
+      ...headers,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    redirect: "manual",
     body: new URLSearchParams({
       ...common(kind, env),
       code,
       grant_type: "authorization_code",
       code_verifier: verifier,
       client_secret: env[kind.toUpperCase() + "_SECRET"],
-    }),
+    }).toString(),
   });
-  if (!grant.ok) throw Error("Authorization failed");
-  const { access_token } = await grant.json();
-  if (!access_token) throw Error("Missing token");
+  if (!grant.ok) throw Error("token-" + grant.status);
+  const { access_token, error } = await grant.json();
+  if (!access_token)
+    throw Error(
+      error === "bad_verification_code" ? "token-code" : "token-missing",
+    );
   const result = await fetch(profile, {
     headers: { ...headers, Authorization: "Bearer " + access_token },
-    redirect: "error",
+    redirect: "manual",
   });
-  if (!result.ok) throw Error("Profile unavailable");
+  if (!result.ok) throw Error("profile-" + result.status);
   const data = await result.json();
   const id = kind === "google" ? data.sub : data.id;
   if (!(typeof id === "string" && id.length > 0) && !Number.isSafeInteger(id))
-    throw Error("No provider identity");
+    throw Error("profile-id");
   return String(id);
 }

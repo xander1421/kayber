@@ -84,7 +84,7 @@ export async function prepareAccount() {
     if (uid) queueMicrotask(schedule);
   };
   if (offline) setStatus("Offline guest");
-  return (handle) => {
+  const ready = (handle) => {
     const status = $("accountStatus");
     const dialog = $("account");
     const fileDialog = $("history");
@@ -369,4 +369,5 @@ export async function prepareAccount() {
       window.addEventListener("hashchange", route);
     }
   };
+  return { ready, uid };
 }

@@ -9,6 +9,14 @@ routes = [{ pattern = "www.alexpruteanu.cloud/kayber/api/*", zone_name = "alexpr
 cpu_ms = 30
 [vars]
 ORIGIN = "https://www.alexpruteanu.cloud"
+DODO_PAYMENTS_ENVIRONMENT = "live_mode"
+MONTHLY_ID = "pdt_0Nu1Oy4gFbfoy96QmAtEI"
+ANNUAL_ID = "pdt_0Nu1OyDA2dxcAhVskIJR2"
+FOUNDER_ID = "pdt_0Nu1OyL6bjm1GtLTAkFFQ"
+COLORS_ID = "pdt_0Nu1OyTGlTw6WobqWzMDG"
+[[services]]
+binding = "SUPPORT"
+service = "kayber-support-production"
 [[durable_objects.bindings]]
 name = "DIRECTORY"
 class_name = "Directory"

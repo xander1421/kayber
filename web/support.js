@@ -45,7 +45,7 @@ export async function unseal(encoded, password) {
   }
 }
 
-export function installSupport(handle) {
+export function installSupport(handle, uid) {
   // Never load user-configured third-party JavaScript on the checkout origin.
   if (endpoint) window.kayberBilling = true;
   const dialog = document.querySelector("#support");
@@ -53,8 +53,11 @@ export function installSupport(handle) {
   const status = el("notice");
   let key = "", plan = "", version = null;
   const api = async (action, body = {}) => {
-    const res = await fetch(endpoint + "/" + action, {method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify(body), credentials:"omit", redirect:"error", signal:AbortSignal.timeout(20000)});
+    const linked = uid && action !== "plans";
+    const res = await fetch(linked ? "/kayber/api/billing" : endpoint + "/" + action, {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(linked ? {...body,uid,action} : body), credentials:linked ? "same-origin" : "omit", redirect:"error", signal:AbortSignal.timeout(20000)});
+    if (res.status === 400 && action === "unlock") throw Error("Check the license key in your receipt and try again.");
+    if (res.status === 401) throw Error("Sign in again to access this purchase.");
     if (res.status === 409) throw Error("Another backup exists. Merge it before saving.");
     if (res.status === 403) throw Error("License unavailable. Check your purchase email.");
     if (!res.ok) throw Error("Service unavailable. Your local progress is unchanged.");
@@ -87,16 +90,26 @@ export function installSupport(handle) {
     if (!candidate) throw Error("Enter the license key from Dodo Payments.");
     const verified = await api("unlock", {key:candidate});
     input.value = "";
-    key = candidate;
+    key = uid ? "" : candidate;
     plan = verified.plan;
     display();
-    return plans[plan][0] + " unlocked for this session.";
+    el("retryPurchase").hidden = true;
+    return plans[plan][0] + (uid ? " linked to your account." : " unlocked for this session.");
   });
-  el("forget").onclick = run(() => {
+  if (uid) {
+    el("forget").textContent = "Unlink purchase";
+    el("enter").textContent = "Link to account";
+  }
+  el("forget").onclick = run(async () => {
+    if (uid) {
+      if (!confirm("Unlink this purchase on all devices? Keep your emailed key to restore it. This does not cancel billing.")) return "Purchase still linked.";
+      await api("unlink");
+    }
     key = plan = el("password").value = "";
     version = null;
     display();
-    return "Signed out on this device.";
+    if (uid) setTimeout(start,0);
+    return uid ? "Purchase unlinked." : "Locked on this device.";
   });
   function password() {
     if (el("password").value.length < 12) throw Error("Choose at least 12 characters.");
@@ -127,6 +140,7 @@ export function installSupport(handle) {
   const start = run(async () => {
     catalogChecked = true;
     const config = await api("plans");
+    el("signInForPurchase").hidden = !!uid || config.test;
     el("plans").replaceChildren();
     for (const id of config.products) {
       if (!Object.hasOwn(plans,id)) continue;
@@ -148,8 +162,33 @@ export function installSupport(handle) {
     collectionForSale = config.products.includes("colors");
     el("purchase").hidden = !el("plans").childElementCount;
     if (el("purchase").hidden) return "";
-    return config.test ? "Test checkout only. No real purchases." : "Dodo Payments handles checkout and emails your license key.";
+    if (config.test) return "Test checkout only. No real purchases.";
+    if (!uid) return "Sign in to keep purchases across devices. Guests unlock with the key in their receipt.";
+    const result = await api("restore");
+    el("retryPurchase").hidden = !result.pending;
+    if (result.plan) {
+      plan = result.plan;
+      display();
+      return plans[plan][0] + " active on your account.";
+    }
+    if (result.pending) return "Payment not confirmed yet. Check again after checkout or restore with your receipt.";
+    return result.automatic ? "Your purchase activates here after checkout." : "Link your receipt key once to unlock on all your devices.";
   });
+  el("signInForPurchase").onclick = () => {
+    dialog.close();
+    document.getElementById("accountButton").click();
+  };
+  el("retryPurchase").onclick = start;
+  if (uid && endpoint && location.hash !== "#support") {
+    run(async () => {
+      const result = await api("restore");
+      if (!result.plan) return "";
+      plan = result.plan;
+      el("purchase").hidden = false;
+      display();
+      return plans[plan][0] + " active on your account.";
+    })().then(() => { if (dialog.open && !plan && !catalogChecked) start(); });
+  }
   function open() {
     if (dialog.open) return;
     dialog.showModal();

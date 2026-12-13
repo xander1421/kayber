@@ -217,6 +217,7 @@
     #support #plans button {width:100%;display:flex;justify-content:space-between;align-items:center;text-align:left;gap:8px}
     #support #plans button span {color:#7cddd5;white-space:nowrap}
     #support #unlock {border-top:1px solid #43464a;padding-top:14px;margin-top:14px}
+    #support summary {cursor:pointer;color:#7cddd5}
     #support #unlock input {width:100%}
     #support #offer small {display:block;color:#c2c8d0;margin:6px 0}
     @media (max-width:430px) {dialog {padding:16px} #support #plans button {flex-wrap:wrap;font-size:14px}}
@@ -334,13 +335,15 @@
     <section id="purchase" hidden>
       <div id="offer">
         <h3>Kayber Pro</h3>
-        <p>Back up your progress across browsers, practice ad-free and unlock the Tidepool and Cinder color and sound sets. Lifetime includes the same benefits.</p>
+        <p>Save encrypted backups, practice ad-free and unlock the Tidepool and Cinder color and sound sets. Lifetime includes the same benefits.</p>
+        <button id="signInForPurchase" hidden>Sign in before checkout</button>
         <div id="plans"></div>
         <small>Monthly and annual plans renew automatically. Lifetime and the web color pack are one-time purchases. The pack includes only the two sets, both free on desktop. Prices in USD. Taxes may apply at checkout.</small>
       </div>
-      <p id="unlock"><label>Already paid? Enter your emailed license key.<input id="license" type="password" autocomplete="off" maxlength="160"></label>
-        <button id="enter">Unlock</button></p>
-      <button id="forget" hidden>Sign out</button>
+      <details id="unlock"><summary>Already paid? Restore a purchase</summary><label>License key from your receipt<input id="license" type="password" autocomplete="off" maxlength="160"></label>
+        <button id="enter">Unlock</button></details>
+      <button id="retryPurchase" hidden>Check payment</button>
+      <button id="forget" hidden>Lock on this device</button>
       <section id="backup" hidden>
         <h3>Progress backup</h3>
         <p>Only lesson results, including key timing and errors, are encrypted and saved. Keep your passphrase safe. It cannot be recovered. Merge before saving on another device.</p>
@@ -369,10 +372,10 @@
     async function boot() {
       try {
         const { default: init, WebHandle } = await import("./pkg/keybr_app.js");
-        const ready = await prepareAccount();
+        const { ready, uid } = await prepareAccount();
         await init();
         const handle = new WebHandle();
-        installSupport(handle);
+        installSupport(handle, uid);
         await handle.start(canvas);
         ready(handle);
         overlayEl.classList.add("done");
