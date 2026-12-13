@@ -1151,6 +1151,13 @@ fn show_lesson_settings_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: Cy
                         }
                         ui.end_row();
                     }
+                    if lesson.lesson_type == LessonType::WordList {
+                        let size = keybr_engine::corpus::word_lexicon(lesson.language).len();
+                        ui.label("Word pool");
+                        dirty_lesson |= ui.add(egui::Slider::new(&mut lesson.wordlist_size, 50..=size)
+                            .suffix(" words")).changed();
+                        ui.end_row();
+                    }
                     ui.label("Daily goal");
                     ui.add(egui::Slider::new(&mut lesson.daily_goal_minutes, 5..=60).suffix(" min"));
                     ui.end_row();

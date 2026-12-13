@@ -11,7 +11,7 @@ use keybr_engine::corpus::{LanguageId, typing_quotes};
 use keybr_engine::keyboard::{Finger, KeyboardLayout, LayoutId};
 use keybr_engine::keymap::CustomKeymap;
 use keybr_engine::lesson::{
-    LessonKeys, LessonType, TypingTestSource, compute_lesson_keys, effective_target_wpm,
+    LessonKeys, LessonType, TypingTestSource, WordHistory, compute_lesson_keys, effective_target_wpm,
     generate_lesson_text_for_keymap, generate_typing_test_text_from_source,
 };
 use keybr_engine::phonetic::PhoneticModel;
@@ -258,6 +258,7 @@ pub struct KeybrApp {
     pub keyboard_3d: CyberKeyboard3D,
     shader: Arc<Mutex<Option<CyberShaderRenderer>>>,
     audio: CyberAudio,
+    word_history: WordHistory,
     rng: Rng,
     start_instant: Instant,
     last_frame: Instant,
@@ -375,6 +376,7 @@ impl KeybrApp {
             .unwrap_or(profile.settings.lesson.target_wpm * 5.0);
         let mut book_cursor = profile.book_word_cursor;
         let mut custom_cursor = profile.custom_word_cursor;
+        let mut word_history = WordHistory::default();
         let practice_text = generate_lesson_text_for_keymap(
             &model,
             &lesson_keys,
@@ -387,6 +389,7 @@ impl KeybrApp {
             &profile.settings.lesson,
             &mut book_cursor,
             &mut custom_cursor,
+            &mut word_history,
             &mut rng,
         );
         let practice_input = TextInput::new(&practice_text, profile.settings.input);
@@ -515,6 +518,7 @@ impl KeybrApp {
             keyboard_3d,
             shader,
             audio,
+            word_history,
             rng,
             start_instant: Instant::now(),
             last_frame: Instant::now(),
@@ -645,6 +649,7 @@ impl KeybrApp {
             &self.profile.settings.lesson,
             &mut self.profile.book_word_cursor,
             &mut self.profile.custom_word_cursor,
+            &mut self.word_history,
             &mut self.rng,
         );
         self.remediation_words.clear();

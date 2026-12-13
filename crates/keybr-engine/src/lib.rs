@@ -48,7 +48,10 @@ pub fn build_model_for_language(
             alphabet.push(ch);
         }
     }
-    let lexicon = word_lexicon(lang);
+    let lexicon = match lang {
+        LanguageId::English => corpus::english_training_words(),
+        _ => word_lexicon(lang),
+    };
     let filtered = lexicon
         .iter()
         .enumerate()

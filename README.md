@@ -96,7 +96,7 @@ The model combines two 16-dimensional word embeddings in a hidden layer. It pred
 
 ### Adding words
 
-Edit the lowercase lists in [corpus.rs](crates/keybr-engine/src/corpus.rs) and rebuild. Rust embeds the lists in the binary. At startup, [build_model_for_language](crates/keybr-engine/src/lib.rs) filters for the layout and gives earlier entries more weight when training the letter model. Reordering entries can change the unlock sequence. [lesson.rs](crates/keybr-engine/src/lesson.rs) samples practice words at runtime. Word List uses its configured pool size, Books reads consecutive words from a separate excerpt, and Custom uses pasted text.
+For English practice, add unique lowercase words to [practice-words.txt](crates/keybr-engine/practice-words.txt) and rebuild. These words expand the practice dictionary without changing letter unlock order. The original training lists live in [corpus.rs](crates/keybr-engine/src/corpus.rs). Rust embeds the lists in the binary. At startup, [build_model_for_language](crates/keybr-engine/src/lib.rs) filters for the layout and gives earlier entries more weight when training the letter model. Reordering entries can change the unlock sequence. [lesson.rs](crates/keybr-engine/src/lesson.rs) samples practice words at runtime. Guided practice remembers up to 128 recently generated words during the session. A targeted drill, a missed word, an explicit repeat setting or a small pool can still produce repeats. Test → Words shuffles the full available dictionary. Practice → Config → Word List has a Word pool slider. Books reads consecutive words from a separate excerpt, and Custom uses pasted text.
 
 Run `cargo test --locked -p keybr-engine lesson::tests` after corpus edits to check progression and dictionary coverage.
 

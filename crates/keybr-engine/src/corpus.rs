@@ -176,10 +176,20 @@ pub fn spanish_word_lexicon() -> &'static [&'static str] {
     ]
 }
 
+/// Extra practice words must not change the learned letter order in existing profiles.
+pub fn english_word_lexicon() -> &'static [&'static str] {
+    static WORDS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        let mut words = english_training_words().to_vec();
+        words.extend(include_str!("../practice-words.txt").split_whitespace());
+        words
+    })
+}
+
 /// High-frequency, phonetically balanced English words covering all 26 letters
 /// (including dense coverage of rare letters j, k, q, v, w, x, y, z) used to train
 /// the cleanroom order-3 phonetic Markov model and power Word List & Typing Test modes.
-pub fn english_word_lexicon() -> &'static [&'static str] {
+pub(crate) fn english_training_words() -> &'static [&'static str] {
     &[
         "the", "and", "that", "have", "for", "not", "with", "you", "this", "but", "his", "from",
         "they", "say", "her", "she", "will", "one", "all", "would", "there", "their", "what", "out",

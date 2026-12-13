@@ -481,8 +481,58 @@ pub fn generate_lesson_text_adaptive(
         settings,
         book_word_cursor,
         custom_word_cursor,
+        &mut WordHistory::default(),
         rng,
     )
+}
+
+/// Session-only cooldown for practice. Stores generated words, never typed input.
+#[derive(Default)]
+pub struct WordHistory(VecDeque<String>);
+
+impl WordHistory {
+    fn remember(&mut self, word: &str, limit: usize) {
+        while self.0.len() >= limit {
+            self.0.pop_front();
+        }
+        self.0.push_back(word.to_owned());
+    }
+
+    fn contains(&self, word: &str) -> bool {
+        self.0.iter().any(|seen| seen == word)
+    }
+
+    fn draw(
+        &self,
+        pick: &mut impl FnMut(&mut Rng) -> String,
+        preferred: &[(&str, f64)],
+        unlocked: &[(&str, f64)],
+        reserved: &VecDeque<String>,
+        rng: &mut Rng,
+    ) -> String {
+        let mut chosen = pick(rng);
+        let fresh = |w: &str| !self.contains(w) && !reserved.iter().any(|r| r == w);
+        // Keep weighted draws on the fast path. When a focus pool runs
+        // dry, use another unlocked word instead of accepting a repeat.
+        for _ in 1..8 {
+            if fresh(&chosen) {
+                break;
+            }
+            chosen = pick(rng);
+        }
+        if !fresh(&chosen) && !unlocked.is_empty() {
+            let mut find = |pool: &[(&str, f64)]| {
+                let start = rng.next_usize(pool.len());
+                pool[start..].iter().chain(&pool[..start])
+                    .find(|(word, _)| fresh(word))
+                    .map(|(word, _)| word.to_string())
+            };
+            if let Some(word) = find(preferred).or_else(|| find(unlocked)) {
+                chosen = word;
+            }
+        }
+        chosen
+    }
 }
 
 /// Adaptive lesson generator with optional multi-layer `CustomKeymap` support for `LessonType::Symbols`.
@@ -499,6 +549,7 @@ pub fn generate_lesson_text_for_keymap(
     settings: &LessonSettings,
     book_word_cursor: &mut usize,
     custom_word_cursor: &mut usize,
+    history: &mut WordHistory,
     rng: &mut Rng,
 ) -> String {
     let base_target_chars = settings.lesson_chars();
@@ -607,18 +658,12 @@ pub fn generate_lesson_text_for_keymap(
 
             let mut words: Vec<String> = Vec::new();
             let mut chars_acc = 0usize;
-            let recent_cap = if anchor_dict.is_empty() {
-                6 // Phonetic mode has no fixed dictionary size.
-            } else {
-                (anchor_dict.len() / 2).clamp(1, 6)
-            };
-            let mut recent: VecDeque<String> = VecDeque::with_capacity(recent_cap + 1);
-            let push_recent = |recent: &mut VecDeque<String>, w: &str| {
-                if recent.len() >= recent_cap {
-                    recent.pop_front();
-                }
-                recent.push_back(w.to_string());
-            };
+            // Leave enough choices for random sampling even with only six letters.
+            let pool_size = if drill_chars.is_empty() { anchor_dict.len() } else { focus_pool.len() };
+            let cooldown = if pool_size == 0 { 6 } else { (pool_size * 4 / 5).clamp(1, 128) };
+            while history.0.len() > cooldown {
+                history.0.pop_front();
+            }
 
             // Filter missed words for spaced corrective re-encoding: when `natural_words` is active,
             // only accept real dictionary words so leftover Markov pseudo-words never leak back in.
@@ -641,6 +686,8 @@ pub fn generate_lesson_text_for_keymap(
                 })
                 .collect();
 
+            let mut unique = std::collections::HashSet::new();
+            queued_remediation.retain(|word| unique.insert(word.clone()));
             let mut words_since_remed = 2usize;
             while chars_acc < target_chars {
                 let raw_word = if words_since_remed >= 4 && !queued_remediation.is_empty() {
@@ -649,29 +696,26 @@ pub fn generate_lesson_text_for_keymap(
                 } else {
                     words_since_remed += 1;
                     let roll = rng.next_f64();
-                    let mut chosen = String::new();
-                    for _ in 0..8 {
-                        let candidate = if roll < acq_prob {
-                            pick_focus(rng)
-                        } else if roll < acq_prob + review_prob {
-                            pick_review(rng)
-                        } else {
-                            pick_anchor(rng)
-                        };
-                        chosen = candidate;
-                        if !recent.iter().any(|r| r == &chosen) {
-                            break;
-                        }
-                    }
-                    chosen
+                    let (pick, preferred) = if roll < acq_prob {
+                        (&mut pick_focus, focus_pool)
+                    } else if roll < acq_prob + review_prob {
+                        (&mut pick_review, review_pool)
+                    } else {
+                        (&mut pick_anchor, &anchor_dict)
+                    };
+                    history.draw(pick, preferred, &anchor_dict, &queued_remediation, rng)
                 };
-                push_recent(&mut recent, &raw_word);
+                history.remember(&raw_word, cooldown);
                 let mangled = mangle_word(
                     &raw_word,
                     settings.capitals_ratio,
                     settings.punctuation_ratio,
                     rng,
-                    &mut pick_anchor,
+                    |r| {
+                        let extra = history.draw(&mut pick_anchor, &anchor_dict, &anchor_dict, &queued_remediation, r);
+                        history.remember(&extra, cooldown);
+                        extra
+                    },
                 );
                 let repeat = settings.repeat_words.clamp(1, 5);
                 for _ in 0..repeat {
@@ -692,36 +736,26 @@ pub fn generate_lesson_text_for_keymap(
             rng,
         ),
         LessonType::WordList => {
-            let lexicon = word_lexicon(settings.language);
-            let allowed: Vec<&str> = lexicon
-                .iter()
-                .copied()
-                .filter(|w| w.chars().all(|c| model.table.chain.index_of(c as u32).is_some()))
-                .collect();
-            let top_n = settings.wordlist_size.clamp(50, allowed.len().max(1));
-            let pool = &allowed[..top_n.min(allowed.len())];
-            let fallback = pool.first().copied().unwrap_or("the");
+            let mut pool = common_words(settings.language, Some(model), settings.wordlist_size.max(50), rng);
+            // Pop unseen words first while preserving the shuffled order of each group.
+            let blocked: std::collections::HashSet<_> = history.0.iter().map(String::as_str).collect();
+            pool.sort_by_key(|w| !blocked.contains(w));
+            let mut draw = shuffled_draw(pool);
+            let mut next_word = |rng: &mut Rng| {
+                let word = draw(rng);
+                history.remember(&word, 128);
+                word
+            };
             let mut words = Vec::new();
             let mut chars_acc = 0usize;
-            let mut recent: VecDeque<&str> = VecDeque::with_capacity(7);
             while chars_acc < target_chars {
-                let mut pick = *rng.choose(pool).unwrap_or(&fallback);
-                for _ in 0..8 {
-                    if !recent.contains(&pick) {
-                        break;
-                    }
-                    pick = *rng.choose(pool).unwrap_or(&fallback);
-                }
-                if recent.len() >= 6 {
-                    recent.pop_front();
-                }
-                recent.push_back(pick);
+                let word = next_word(rng);
                 let mangled = mangle_word(
-                    pick,
+                    &word,
                     settings.capitals_ratio,
                     settings.punctuation_ratio,
                     rng,
-                    |r| (*r.choose(pool).unwrap_or(&fallback)).to_string(),
+                    &mut next_word,
                 );
                 chars_acc += mangled.chars().count() + 1;
                 words.push(mangled);
@@ -918,6 +952,36 @@ fn generate_numbers_lesson(benford: bool, rng: &mut Rng) -> String {
     words.join(" ")
 }
 
+fn common_words(language: LanguageId, model: Option<&PhoneticModel>, limit: usize, rng: &mut Rng) -> Vec<&'static str> {
+    let mut seen = std::collections::HashSet::new();
+    let mut words: Vec<_> = word_lexicon(language).iter().copied()
+        .filter(|word| model.is_none_or(|m| word.chars().all(|c| m.table.chain.index_of(c as u32).is_some())))
+        .filter(|word| seen.insert(*word))
+        .take(limit)
+        .collect();
+    if words.is_empty() {
+        words.push("time");
+    }
+    rng.shuffle(&mut words);
+    words
+}
+
+fn shuffled_draw(mut pool: Vec<&'static str>) -> impl FnMut(&mut Rng) -> String {
+    let mut remaining = pool.len();
+    move |rng| {
+        if remaining == 0 {
+            let last = pool[0];
+            rng.shuffle(&mut pool);
+            remaining = pool.len();
+            if pool[remaining - 1] == last {
+                pool.swap(0, remaining - 1);
+            }
+        }
+        remaining -= 1;
+        pool[remaining].to_owned()
+    }
+}
+
 fn lesson_picker(
     model: &PhoneticModel,
     filter: &LetterFilter,
@@ -1089,35 +1153,17 @@ pub fn generate_typing_test_text_from_source(
             )
         }
         TypingTestSource::CommonWords => {
-            let lexicon = word_lexicon(language);
-            let allowed: Vec<&str> = match model {
-                Some(m) => lexicon
-                    .iter()
-                    .copied()
-                    .filter(|w| w.chars().all(|c| m.table.chain.index_of(c as u32).is_some()))
-                    .take(600)
-                    .collect(),
-                None => lexicon.iter().copied().take(600).collect(),
-            };
-            let fallback = allowed.first().copied().unwrap_or("time");
+            let mut draw = shuffled_draw(common_words(language, model, usize::MAX, rng));
             let mut words = Vec::with_capacity(word_count);
-            let mut last = "";
             for i in 0..word_count {
                 if numbers && i > 0 && rng.next_f64() < 0.12 {
                     words.push(format!("{}", 10 + rng.next_usize(9990)));
                     continue;
                 }
-                let mut w = *rng.choose(&allowed).unwrap_or(&fallback);
-                for _ in 0..3 {
-                    if w != last {
-                        break;
-                    }
-                    w = *rng.choose(&allowed).unwrap_or(&fallback);
-                }
-                last = w;
+                let w = draw(rng);
                 let cap = if punctuation && (i == 0 || rng.next_f64() < 0.14) { 1.0 } else { 0.0 };
                 let p = if punctuation { 0.18 } else { 0.0 };
-                words.push(mangle_word(w, cap, p, rng, |r| (*r.choose(&allowed).unwrap_or(&fallback)).to_string()));
+                words.push(mangle_word(&w, cap, p, rng, &mut draw));
             }
             words.join(" ")
         }
@@ -1372,6 +1418,7 @@ mod tests {
             &cfg,
             &mut bc,
             &mut cc,
+            &mut WordHistory::default(),
             &mut rng,
         );
         assert!(text.len() > 40);
