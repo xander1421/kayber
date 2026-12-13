@@ -317,6 +317,17 @@ mod tests {
     }
 
     #[test]
+    fn default_keyboard_and_manual_override() {
+        let mut profile = ProfileState::default();
+        let fx = &mut profile.settings.cyber_fx;
+        assert_eq!(fx.active_deck(), DeckModelId::KeychronK2);
+        fx.detected_deck = Some(DeckModelId::KeychronK10);
+        assert_eq!(fx.active_deck(), DeckModelId::KeychronK10);
+        fx.select_deck(DeckModelId::TotemSplit38);
+        assert_eq!(fx.active_deck(), DeckModelId::TotemSplit38);
+    }
+
+    #[test]
     fn deck_unlocks_progress_from_real_typing_milestones() {
         let mut p = ProfileState::default();
         assert!(p.is_deck_unlocked(DeckModelId::TotemSplit38, 6));

@@ -208,10 +208,10 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
             let key_count = app.lesson_keys.keys.len();
             let avail_w = ui.available_width();
-            let single_row_min_w = (key_count as f32) * 24.0 + (key_count.saturating_sub(1) as f32) * 3.0;
-            let two_rows = key_count > 14 && avail_w < single_row_min_w;
-            let per_row = if two_rows { key_count.div_ceil(2) } else { key_count.max(1) };
-            let tile_gap = if !two_rows && avail_w < 800.0 { 3.0f32 } else { 4.5f32 };
+            let tile_gap = if avail_w < 800.0 { 3.0f32 } else { 4.5f32 };
+            let capacity = ((avail_w + tile_gap) / (24.0 + tile_gap)).floor().max(1.0) as usize;
+            let rows = key_count.max(1).div_ceil(capacity);
+            let per_row = key_count.max(1).div_ceil(rows);
             let tile_sz = ((avail_w - (per_row.saturating_sub(1) as f32) * tile_gap) / (per_row as f32))
                 .clamp(24.0, 28.0);
 
@@ -306,7 +306,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                         }
                     }
                 });
-                if two_rows {
+                if rows > 1 {
                     ui.add_space(4.0);
                 }
             }
@@ -320,8 +320,9 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
             // Fixed-height quiet status / debrief / hint slot (ZERO vertical shift on lesson completion!)
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 22.0),
-                egui::Layout::left_to_right(egui::Align::Center),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                 |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     if let Some(cp) = app.inspected_key_cp {
                         if let Some(ks) = app.key_stats.get(cp) {
                             let target = Target::from_wpm(mastery_wpm);
@@ -430,7 +431,11 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     } else if app.profile.results.len() < 3 && app.focus_dim < 0.3 {
                         ui.label(
                             RichText::new(
-                                "Reach mastery speed with ≥92% accuracy on each active key to unlock the next letter",
+                                if ui.available_width() < 480.0 {
+                                    "Reach target speed and ≥92% accuracy per key"
+                                } else {
+                                    "Reach mastery speed with ≥92% accuracy on each active key to unlock the next letter"
+                                },
                             )
                             .font(ui_font(11.5))
                             .color(scale_alpha(palette.text_muted, focus_alpha)),
@@ -806,6 +811,45 @@ pub fn telemetry_divider(ui: &mut egui::Ui, palette: CyberPalette) {
     );
 }
 
+/// Project the same keycaps used on stage onto the card, viewed from above.
+fn deck_preview(ui: &mut egui::Ui, app: &KeybrApp, deck: DeckModelId, palette: CyberPalette) {
+    use crate::cyber_mesh_3d::{DeckGeometry, KeyRole};
+    use std::sync::Arc;
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let id = ui.scope_id().with(("preview", deck, app.layout.id));
+    let caps = ui.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(id, || {
+            let geometry = DeckGeometry::build(deck, &app.layout);
+            let mut bounds = Rect::NOTHING;
+            let keys = geometry.keys.iter().flatten().map(|key| {
+                let points = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, z]| {
+                    let [x, _, z] = key.transform_point([x * key.width * 0.45, 0., z * key.depth * 0.45]);
+                    let point = Pos2::new(x, z);
+                    bounds.extend_with(point);
+                    point
+                });
+                (points, key.role)
+            }).collect::<Vec<_>>();
+            Arc::new((bounds, keys))
+        }).clone()
+    });
+    let (bounds, keys) = caps.as_ref();
+    let scale = (rect.width() / bounds.width()).min(rect.height() / bounds.height());
+    for (points, role) in keys {
+        let color = match role {
+            KeyRole::Alpha => palette.text_secondary,
+            KeyRole::Modifier => palette.accent_secondary,
+            KeyRole::Accent => palette.accent_primary,
+        };
+        let corners = points.map(|p| rect.center() + (p - bounds.center()) * scale);
+        ui.painter().add(egui::Shape::convex_polygon(corners.to_vec(), color, Stroke::NONE));
+    }
+}
+
 fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let unlocked_keys = app.lesson_keys.unlocked_count();
     let (clean_lessons, best_clean_wpm, active_days) = app.profile.clean_milestone_stats();
@@ -860,6 +904,7 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
                             ui.style_mut().interaction.selectable_labels = false;
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
+                                deck_preview(ui, app, deck, palette);
                                 ui.label(
                                     RichText::new(deck.label())
                                         .font(ui_semibold(12.5))

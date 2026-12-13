@@ -271,8 +271,8 @@ pub enum DeckModelId {
 
 impl DeckModelId {
     pub const ALL: [Self; 14] = [
-        Self::TotemSplit38,
         Self::KeychronK2,
+        Self::TotemSplit38,
         Self::KeychronK6,
         Self::KeychronK8,
         Self::KeychronK10,
@@ -528,7 +528,7 @@ pub struct CyberFxSettings {
 }
 
 fn default_deck_model() -> DeckModelId {
-    DeckModelId::TotemSplit38
+    DeckModelId::KeychronK2
 }
 
 impl CyberFxSettings {
@@ -560,7 +560,7 @@ impl Default for CyberFxSettings {
             sound_enabled: true,
             sound_profile: SoundProfile::PbtThock,
             camera_preset: CameraPreset::CyberdeckIso,
-            deck_model: DeckModelId::TotemSplit38,
+            deck_model: default_deck_model(),
             auto_detect_keyboard: true,
             detected_deck: None,
             deck_colors: DeckColors::totem_teal_coral(),
