@@ -21,7 +21,7 @@ Run `npm ci` here with a recent Node.js and an authenticated Wrangler CLI. Confi
 
 Deploy with `wrangler deploy` and set each secret with `wrangler secret put NAME`. Providers only appear once both values exist. GitHub needs no repository permissions. Google uses openid. Passkeys use the site hostname. Build frontend with `make web` from the repository root and serve dist/ at /kayber/ with the API route taking precedence.
 
-Set COUNT_TOKEN to a random secret and store the same value in ~/.config/kayber/count-key with mode 0600. Run `node accounts/count.mjs` from the repository root for registered accounts by provider. This measures accounts, not unique people or active players. The 30 ms CPU limit and 60 requests per minute per IP at each Cloudflare location do not cap total spend.
+Set COUNT_TOKEN to a random secret and store the same value via Linux Secret Service with `secret-tool store --label="Kayber Production count" application kayber environment production purpose count`. Paste the value at the prompt. Run `node accounts/count.mjs` from the repository root for registered accounts by provider. This measures accounts, not unique people or active players. The 30 ms CPU limit and 60 requests per minute per IP at each Cloudflare location do not cap total spend.
 
 ## Local passkey test
 
