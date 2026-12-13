@@ -145,3 +145,7 @@ cargo test --workspace
 ## Licenses
 
 Kayber source is [MIT licensed](LICENSE). The bundled [Geist](crates/keybr-app/assets/fonts/Geist-OFL.txt) and [JetBrains Mono](crates/keybr-app/assets/fonts/JetBrainsMono-OFL.txt) fonts have their own SIL Open Font Licenses.
+
+### Publishing a desktop release
+
+A version tag such as `v0.1.2` triggers the desktop release workflow. Match the workspace version in Cargo.toml and include `packaging/releases/v0.1.2.md` for that version before tagging. The publish job runs after all three platforms pass tests and packaging. It attaches the builds, license notices and checksums to the GitHub release.

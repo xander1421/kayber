@@ -1,0 +1,53 @@
+name: Desktop release
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    uses: ./.github/workflows/macos.yml
+  windows:
+    uses: ./.github/workflows/windows.yml
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y libasound2-dev libdbus-1-dev librsvg2-bin
+      - run: cargo test --locked --workspace
+      - run: make appimage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kayber-Linux
+          path: target/Kayber-x86_64.AppImage
+          if-no-files-found: error
+  publish:
+    needs: [mac, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Kayber-*
+          path: assets
+          merge-multiple: true
+      - name: Check package names, version and licenses
+        shell: bash
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+          mv assets/keybr-rs.exe assets/Kayber-Windows-x64.exe
+          cat LICENSE crates/keybr-app/assets/fonts/*-OFL.txt > assets/LICENSES.txt
+          cd assets
+          sha256sum Kayber-arm64.dmg Kayber-Windows-x64.exe Kayber-x86_64.AppImage LICENSES.txt > SHA256SUMS.txt
+      - name: Publish tested packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Kayber ${GITHUB_REF_NAME#v}" \
+            --notes-file "packaging/releases/$GITHUB_REF_NAME.md" assets/*
