@@ -2,7 +2,7 @@
 
 Kayber is an independent Rust typing trainer for native desktop and WebAssembly. It uses adaptive lessons and renders 3D keyboards with OpenGL or WebGL2.
 
-**The Linux, macOS and Windows clients are free and ad-free.** No subscription is needed to practise on your own machine. Lessons, keyboard rendering and progress tracking run locally. Advertising support is compiled only for the web version and is off by default.
+**The Linux, macOS and Windows clients are free and have no display ads.** No subscription is needed to practise on your own machine. Lessons, keyboard rendering and progress tracking run locally. Display ad support is compiled only for the web version and is off by default.
 
 [Race online](https://www.alexpruteanu.cloud/kayber/#race) or choose **Race** in the navigation. Create a private room, copy the invitation and start when everyone has joined. See [room setup and load testing](rooms/README.md).
 
@@ -53,6 +53,8 @@ Open **Practice** and select the keyboard name to see **Auto-detect keyboard**. 
 - Detection changes the visualization only. It does not change the typing layout, pair devices, capture input reports or modify firmware. Linux Studio refreshes its list every five seconds while open and disconnected. Keyboards without a detected Studio interface appear as **Typing only**, even if their exact 3D model is unavailable. Choose **Connect** on a Studio device to start an editing session.
 
 ### Keychron layouts
+
+[Shop Keychron](https://www.keychron.com/?ref=jemnoohz) — I may earn a commission on purchases through this link. The same optional link appears in the keyboard picker and keyboard settings on all platforms. Only clicking the link opens the store. No purchase is needed to use any layout.
 
 New profiles start with the Keychron K2. A detected keyboard takes priority when auto-detection is enabled. Open the keyboard picker in Practice to preview each layout and pin a manual choice.
 

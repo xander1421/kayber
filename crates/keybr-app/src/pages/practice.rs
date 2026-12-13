@@ -850,6 +850,23 @@ fn deck_preview(ui: &mut egui::Ui, app: &KeybrApp, deck: DeckModelId, palette: C
     }
 }
 
+pub(super) fn keychron_link(ui: &mut egui::Ui, palette: CyberPalette) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::Hyperlink::from_label_and_url(
+                "Shop Keychron",
+                "https://www.keychron.com/?ref=jemnoohz",
+            )
+            .open_in_new_tab(true),
+        );
+        ui.label(
+            RichText::new("I may earn a commission on purchases through this link.")
+                .font(ui_font(11.5))
+                .color(palette.text_secondary),
+        );
+    });
+}
+
 fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let unlocked_keys = app.lesson_keys.unlocked_count();
     let (clean_lessons, best_clean_wpm, active_days) = app.profile.clean_milestone_stats();
@@ -873,6 +890,7 @@ fn show_deck_armory_panel(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberP
         ui.add_space(10.0);
 
         app.detector.controls(ui, &mut app.profile.settings.cyber_fx);
+        keychron_link(ui, palette);
         ui.add_space(8.0);
         let cols_per_row = if ui.available_width() >= 510.0 { 3 } else { 2 };
         let mut decks = DeckModelId::ALL;

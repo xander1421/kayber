@@ -136,6 +136,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
                     );
                     ui.add_space(6.0);
                     app.detector.controls(ui, &mut app.profile.settings.cyber_fx);
+                    super::practice::keychron_link(ui, palette);
                     ui.horizontal_wrapped(|ui| {
                         let fx = &mut app.profile.settings.cyber_fx;
                         for deck in DeckModelId::ALL {
