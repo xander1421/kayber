@@ -17,6 +17,7 @@ pub struct Event {
     boards: Box<[watch::Sender<Arc<Board>>]>,
 }
 struct Board {
+    positions: Box<[u8]>,
     packets: [[u8; 13]; 256],
     leader: u8,
     tick: u16,
@@ -25,11 +26,16 @@ impl Board {
     fn scan(slots: &[AtomicU8], tick: u16) -> Self {
         let mut counts = [0u32; 256];
         let mut leader = 0;
-        for slot in slots {
-            let pos = slot.load(Relaxed);
-            counts[pos as usize] += 1;
-            leader = leader.max(pos);
-        }
+        // Rank and position must refer to the same tick, even for the last cohort.
+        let positions = slots
+            .iter()
+            .map(|slot| {
+                let pos = slot.load(Relaxed);
+                counts[pos as usize] += 1;
+                leader = leader.max(pos);
+                pos
+            })
+            .collect();
         // Tied racers share a packet. Encode each possible position once per tick.
         let mut packets = [[0u8; 13]; 256];
         let mut rank = 1u32;
@@ -43,6 +49,7 @@ impl Board {
             rank += counts[pos];
         }
         Self {
+            positions,
             packets,
             leader,
             tick,
@@ -77,19 +84,34 @@ impl Event {
             slots: (0..cap).map(|_| AtomicU8::new(0)).collect(),
             joined: AtomicU32::new(0),
             finished: AtomicU32::new(0),
-            boards: (0..cap.div_ceil(512).clamp(1, 20))
+            boards: (0..cap.div_ceil(256).clamp(1, 80))
                 .map(|_| watch::channel(empty.clone()).0)
                 .collect(),
         });
         let event = e.clone();
         tokio::spawn(async move {
-            tokio::time::sleep_until((event.start - WINDOW).into()).await;
-            let mut cadence = tokio::time::interval(Duration::from_secs(1));
+            // Align snapshots to race seconds even when the server starts mid-lobby.
+            let remaining = event.start.saturating_duration_since(Instant::now());
+            let first = event.start - WINDOW.min(Duration::from_secs(remaining.as_secs()));
+            let mut cadence = tokio::time::interval_at(first.into(), Duration::from_secs(1));
+            let mut last_count = 0;
             cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             for tick in 1..=485 {
                 let now = cadence.tick().await;
                 let ended = event.start.elapsed() >= ROUND;
                 let n = event.joined.load(Relaxed) as usize;
+                // Clients count down locally. Only refresh changed attendance every
+                // five seconds in the lobby. QUIC keeps quiet connections alive.
+                if now.into_std() < event.start {
+                    let left = event.start.duration_since(now.into()).as_secs();
+                    if n == last_count || !left.is_multiple_of(5) {
+                        continue;
+                    }
+                    last_count = n;
+                }
+                if now.into_std() >= event.start && event.finished.load(Relaxed) as usize == n {
+                    break;
+                }
                 if n > 0 {
                     // One shared ranking. Pace fan-out to avoid a burst of simultaneous QUIC ACKs.
                     let board = Arc::new(Board::scan(&event.slots[..n], tick));
@@ -139,7 +161,10 @@ impl Event {
         let mut publish = true;
         loop {
             if publish {
-                let board = updates.borrow().clone();
+                let (tick, leader) = {
+                    let board = updates.borrow_and_update();
+                    (board.tick, board.leader)
+                };
                 let ended = self.start.elapsed() >= ROUND || finish > 0;
                 let elapsed = if self.start > Instant::now() {
                     -(self
@@ -149,8 +174,8 @@ impl Event {
                 } else {
                     self.start.elapsed().as_millis() as i64
                 };
-                let state = json!({"round":1,"me":1,"serial":board.tick,"crowd":self.joined.load(Relaxed),"place":place,"elapsed":elapsed,"text":self.text,"ended":ended,
-                    "players":[{"id":1,"pos":slot.load(Relaxed),"finish":finish},{"id":2,"pos":board.leader,"finish":0}]});
+                let state = json!({"round":1,"me":1,"serial":tick,"crowd":self.joined.load(Relaxed),"place":place,"elapsed":elapsed,"text":self.text,"ended":ended,
+                    "players":[{"id":1,"pos":slot.load(Relaxed),"finish":finish},{"id":2,"pos":leader,"finish":0}]});
                 tx.write_all(format!("{state}\n").as_bytes()).await?;
                 if ended {
                     tx.finish().await?;
@@ -163,8 +188,13 @@ impl Event {
                 changed=updates.changed()=>{
                     changed?;
                     if self.start.elapsed()>=ROUND {publish=true;continue}
-                    let packet=updates.borrow().packet(slot.load(Relaxed));
-                    conn.send_datagram(&packet)?;
+                    let packet = {
+                        let board = updates.borrow_and_update();
+                        // A connection can join after this snapshot was taken.
+                        let Some(&pos) = board.positions.get(index as usize) else { continue };
+                        board.packet(pos)
+                    };
+                    conn.send_datagram(packet)?;
                     continue
                 }
                 op=rx.read_u8()=>{
@@ -222,6 +252,17 @@ mod tests {
         assert_eq!([0, 1, 2, 3].map(|pos| b.packet(pos)[5]), [5, 4, 3, 1]);
         assert_eq!(b.packet(1), [1, 42, 0, 1, 3, 4, 0, 0, 0, 5, 0, 0, 0]);
     }
+    #[test]
+    fn delayed_sends_use_the_position_that_was_ranked() {
+        let slots = [3, 1].map(AtomicU8::new);
+        let board = Board::scan(&slots, 1);
+        slots[1].store(4, Relaxed);
+        assert_eq!(board.positions[1], 1);
+        assert_eq!(board.packet(board.positions[1])[5], 2);
+        let next = Board::scan(&slots, 2);
+        assert_eq!(next.packet(next.positions[1])[5], 1);
+    }
+
     #[test]
     fn cached_packets_match_naive_rank_for_every_position() {
         let slots = [0, 0, 13, 13, 180, 254, 255].map(AtomicU8::new);

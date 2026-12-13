@@ -269,7 +269,28 @@ fn race_socket(address: &str) -> Result<std::net::UdpSocket> {
     Ok(socket)
 }
 
-#[tokio::main]
+fn race_config(socket: std::net::UdpSocket, identity: Identity) -> ServerConfig {
+    // HTTP/3 control and QPACK, CONNECT and one game stream. Leave spare
+    // streams for browser setup. Our largest datagram is only 13 bytes.
+    let mut transport = wtransport::config::QuicTransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(4u32.into())
+        .max_concurrent_uni_streams(8u32.into())
+        .stream_receive_window(16_384u32.into())
+        .receive_window(65_536u32.into())
+        .send_window(65_536)
+        .datagram_receive_buffer_size(Some(4096))
+        .datagram_send_buffer_size(4096)
+        .mtu_discovery_config(None);
+    ServerConfig::builder()
+        .with_bind_socket(socket)
+        .with_custom_transport(identity, transport)
+        .keep_alive_interval(Some(Duration::from_secs(10)))
+        .build()
+}
+
+// Keep QUIC tasks near the shared socket instead of waking every CPU on the host.
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let local = env::var_os("KAYBER_CERT").is_none();
     let identity = if local {
@@ -285,13 +306,7 @@ async fn main() -> Result<()> {
     } else {
         "0.0.0.0:4433"
     };
-    let server = Endpoint::server(
-        ServerConfig::builder()
-            .with_bind_socket(race_socket(addr)?)
-            .with_identity(identity)
-            .keep_alive_interval(Some(Duration::from_secs(10)))
-            .build(),
-    )?;
+    let server = Endpoint::server(race_config(race_socket(addr)?, identity))?;
     let cap = env::var("KAYBER_MAX_CONNECTIONS")
         .unwrap_or_else(|_| "128".into())
         .parse::<usize>()?;

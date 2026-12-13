@@ -49,7 +49,7 @@ cargo run --release --locked --manifest-path rooms/quic/Cargo.toml
 
 Share the same event URL with everyone on a configured host. Entries open five minutes before the start and close at the start. KAYBER_MAX_CONNECTIONS defaults to 128 with a maximum setting of 100000. Each admission consumes one event slot, including a disconnect. Reconnecting does not recover a slot. Unfinished entries retain their last position. No automatic scaling, persistence or cross-host coordination is provided.
 
-One atomic byte stores each racer's position. Once per second a single scan computes the leader and the number ahead at each position. Equal progress shares a provisional rank. Finish order uses an atomic counter. Player updates are throttled to once per second plus the reliable finish message. Each racer sees personal rank and the leader. There is no broadcast of a complete player list.
+One atomic byte stores each racer's position. The lobby refreshes changed attendance at five-second intervals and the browser runs the countdown. Once per second during a race, a single scan records positions, the leader and the number ahead at each position. The server sends that snapshot in groups spaced 10 ms apart. At maximum group count the last group receives the same ranking up to 790 ms later, before network delay. Equal progress shares a provisional rank. Finish order uses an atomic counter. Player updates are throttled to once per second plus the reliable finish message. Each racer sees personal rank and the leader. There is no broadcast of a complete player list.
 
 ```sh
 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml -- --nocapture
@@ -63,16 +63,19 @@ For the ten-browser room check, start both local servers in private-room mode. W
 
 Run `RACERS=1000 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture` on a development host. Start with 128 on a smaller machine. The test binds both endpoints to ephemeral IPv4 loopback ports, pins a new certificate, and exercises the production session handler and scheduled audience protocol. It requires no credentials or remote deployment.
 
-The harness permits 1–20,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. Each participant sends eight progress updates at one-second intervals. The server sends the ordinary 13-byte leaderboard packets. Output reports admissions, active sessions at eight seconds, completed client checks, last progress, distinct positions echoed, join time from batch launch and Linux peak process memory for clients and server together. The pass threshold requires all sessions active and completed and at least 99% of distinct positions observed. Lost or coalesced snapshots can reduce that percentage.
+The harness permits 1–20,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. A separate process drives simulated clients. Each sends eight progress updates at one-second intervals. All clients attempt a reliable finish ten seconds after the start. The test requires every participant admitted and active at eight seconds, every finish acknowledged with a distinct place from 1 through N, and at least 99% of intermediate positions observed. A missing progress datagram can be superseded by the next update. A missing finish fails the run.
+
+Linux reports server peak resident memory through completion and server CPU seconds separately for the last ten lobby seconds (when available) and the first eight seconds of racing. Divide by the length of each sample to get average cores. The join percentile includes time spent waiting for the handshake gate.
 
 This is a short test of one audience event. Private rooms still hold ten. The default server limit remains 128. Test longer races, real network loss, distributed clients and host bandwidth before raising a public limit.
 
-Local release runs on 2026-12-14 with staggered leaderboard sends and eight runtime threads gave these results. All requested clients stayed active through the eight-second sample and completed the check.
+#### Local 20,000-player measurements
 
-| Concurrent racers | Distinct positions observed | p95 join from launch | Combined peak RSS |
-| ---: | ---: | ---: | ---: |
-| 5,000 | 39,983 / 40,000 | 4.29 s | 923 MiB |
-| 10,000 | 80,000 / 80,000 | 8.55 s | 1,851 MiB |
-| 20,000 | 158,504 / 160,000 | 20.96 s | 3,693 MiB |
+Release build on a Ryzen 7 5800X, 2026-12-14. Each row uses separate server and client processes. The baseline ran eight server workers and stopped after progress checks. The tuned build ran two server workers and checked a synchronized finish. CPU figures are averages in equivalent logical cores. The baseline lobby sample spans 29 seconds and the tuned sample spans the last ten seconds. Both active samples span the first eight race seconds.
 
-The 20,000-client run cleared the 99% threshold by only 0.065 percentage points. These single runs measure local loopback capacity. Public capacity remains unverified.
+| Server | Lobby CPU | Racing CPU | Peak RSS | Observed positions | Confirmed finishes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 0.464 | 1.029 | 1,652 MiB | 159,856 / 160,000 | Unmeasured |
+| Tuned | 0.030 | 0.699 | 1,461 MiB | 160,000 / 160,000 | 20,000 / 20,000 |
+
+The tuned run admitted 95% of clients within 16.69 seconds of batch launch. The test counts distinct positions seen by each client and checks reliable finish messages. QUIC can retransmit lost stream data. These results do not establish zero packet loss or guarantee future reliability.
