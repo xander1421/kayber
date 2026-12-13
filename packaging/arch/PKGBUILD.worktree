@@ -3,7 +3,7 @@ source "$KEYBR_ROOT/packaging/arch/PKGBUILD"
 source=()
 sha256sums=()
 unset -f pkgver build check
-pkgver=$(cd "$KEYBR_ROOT" && printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)")
+pkgver=$(cd "$KEYBR_ROOT" && printf '0.1.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)")
 pkgrel=1.$(stat -c %Y "$KEYBR_ROOT/target/release/keybr-rs")
 
 prepare() {

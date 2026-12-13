@@ -264,12 +264,18 @@ pub enum DeckModelId {
     KeychronK2,
     HyperXOriginsCore,
     MacBookPro,
+    KeychronK6,
+    KeychronK8,
+    KeychronK10,
 }
 
 impl DeckModelId {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::TotemSplit38,
         Self::KeychronK2,
+        Self::KeychronK6,
+        Self::KeychronK8,
+        Self::KeychronK10,
         Self::HyperXOriginsCore,
         Self::MacBookPro,
         Self::Corne42,
@@ -286,6 +292,9 @@ impl DeckModelId {
             Self::TotemSplit38 => "Totem Split 38",
             Self::Corne42 => "Corne CRKBD 42",
             Self::KeychronK2 => "Keychron K2",
+            Self::KeychronK6 => "Keychron K6",
+            Self::KeychronK8 => "Keychron K8",
+            Self::KeychronK10 => "Keychron K10",
             Self::HyperXOriginsCore => "HyperX Alloy Origins Core",
             Self::MacBookPro => "MacBook Pro",
             Self::Slab60 => "MK-IV Slab 60%",
@@ -302,6 +311,9 @@ impl DeckModelId {
             Self::TotemSplit38 => "38-Key Splayed Split + Thumb Arc + TRRS",
             Self::Corne42 => "42-Key Split + Dual OLED Screens",
             Self::KeychronK2 => "84 keys · 75% ANSI",
+            Self::KeychronK6 => "68 keys · 65% ANSI",
+            Self::KeychronK8 => "87 keys · Tenkeyless ANSI",
+            Self::KeychronK10 => "104 keys · Full-size ANSI",
             Self::HyperXOriginsCore => "87 keys · Tenkeyless ANSI",
             Self::MacBookPro => "Built-in · Low profile",
             Self::Slab60 => "CNC Anodized Titanium 60% Monolith",
@@ -315,12 +327,12 @@ impl DeckModelId {
 
     pub const fn unlock_requirement_text(self) -> &'static str {
         match self {
-            Self::TotemSplit38 | Self::Corne42 | Self::Slab60 | Self::KeychronK2 | Self::HyperXOriginsCore | Self::MacBookPro => "Starter Deck (Unlocked)",
             Self::Sweep34 => "4 clean lessons (>=94%) or 40+ WPM x2",
             Self::Ortho48 => "10 clean lessons, 52+ WPM x4, or 9 keys",
             Self::Sofle58 => "20 clean lessons, 60+ WPM (2d), or 13 keys",
             Self::AliceErgo => "35 clean lessons, 70+ WPM (4d), or 18 keys",
             Self::Dactyl2077 => "60 clean lessons, 82+ WPM (7d), or 24 keys",
+            _ => "Starter Deck (Unlocked)",
         }
     }
 
@@ -332,7 +344,6 @@ impl DeckModelId {
         active_days: usize,
     ) -> bool {
         match self {
-            Self::TotemSplit38 | Self::Corne42 | Self::Slab60 | Self::KeychronK2 | Self::HyperXOriginsCore | Self::MacBookPro => true,
             Self::Sweep34 => clean_lessons >= 4 || (clean_lessons >= 2 && best_clean_wpm >= 40.0),
             Self::Ortho48 => {
                 clean_lessons >= 10
@@ -354,6 +365,7 @@ impl DeckModelId {
                     || (active_days >= 7 && best_clean_wpm >= 82.0)
                     || unlocked_keys >= 24
             }
+            _ => true,
         }
     }
 }

@@ -132,10 +132,7 @@ impl ProfileState {
         let mut newly = Vec::new();
         let (clean_lessons, best_clean_wpm, active_days) = self.clean_milestone_stats();
         for deck in DeckModelId::ALL {
-            if matches!(
-                deck,
-                DeckModelId::TotemSplit38 | DeckModelId::Corne42 | DeckModelId::Slab60 | DeckModelId::KeychronK2 | DeckModelId::HyperXOriginsCore | DeckModelId::MacBookPro
-            ) {
+            if deck.meets_milestone(0, 0.0, 0, 0) {
                 continue;
             }
             if !self.unlocked_decks.contains(&deck)
@@ -325,6 +322,11 @@ mod tests {
         assert!(p.is_deck_unlocked(DeckModelId::TotemSplit38, 6));
         assert!(p.is_deck_unlocked(DeckModelId::Corne42, 6));
         assert!(p.is_deck_unlocked(DeckModelId::Slab60, 6));
+        for deck in [DeckModelId::KeychronK2, DeckModelId::KeychronK6,
+                     DeckModelId::KeychronK8, DeckModelId::KeychronK10] {
+            assert!(DeckModelId::ALL.contains(&deck));
+            assert!(p.is_deck_unlocked(deck, 6));
+        }
         assert!(!p.is_deck_unlocked(DeckModelId::Sweep34, 6));
 
         // Sloppy high-WPM spam (<94% accuracy) must NOT unlock anything!

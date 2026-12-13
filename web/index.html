@@ -252,6 +252,13 @@
         setTimeout(() => overlayEl.remove(), 260);
         canvas.focus();
 
+        // Capture before egui translates keypad digits into ordinary digits.
+        window.addEventListener("keydown", (ev) => {
+          if (ev.code.startsWith("Numpad") || ev.code === "NumLock") {
+            handle.numpad(ev.code, ev.key);
+          }
+        }, true);
+
         // Refocus canvas only on printable keystrokes when body itself holds focus
         // (never trap Tab, Escape, F6, or browser/assistive navigation keys).
         window.addEventListener("keydown", (ev) => {

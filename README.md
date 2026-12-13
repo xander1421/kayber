@@ -45,12 +45,25 @@ Page Up and Page Down scroll by a screen with a few lines of overlap. Home and E
 
 ## Automatic keyboard detection
 
-Open **Practice** and select the keyboard name to see **Auto-detect keyboard**. The app checks connected keyboard names at startup and every three seconds. It matches the eleven available 3D decks, including MacBook Pro, Keychron K2 and HyperX Alloy Origins Core, by product name. Selecting a deck manually turns detection off. Turn it back on to resume matching. Your saved deck remains the fallback when detection cannot choose one.
+Open **Practice** and select the keyboard name to see **Auto-detect keyboard**. The app checks connected keyboard names at startup and every three seconds. It matches 14 available 3D decks, including MacBook Pro, Keychron and HyperX Alloy Origins Core, by product name. Selecting a deck manually turns detection off. Turn it back on to resume matching. Your saved deck remains the fallback when detection cannot choose one.
 
 - Linux reads kernel input device metadata for USB and Bluetooth keyboards. With multiple recognized models and readable input devices, the Linux app checks which keyboard has a key down when you type in a focused lesson, test or race. If both boards have keys down or a tap has already ended, the current deck stays visible. Windows and macOS use HID product names.
 - On supported MacBooks the native app starts with the MacBook Pro deck. With one recognized external keyboard it follows the built-in keyboard and standard external ANSI, ISO or JIS types. Choose **Built-in** in Practice to keep the laptop deck visible. Unknown event types leave the current deck unchanged. It checks the keyboard type on local AppKit events. It needs no global Input Monitoring permission. Two keyboards reporting the same type cannot be distinguished. Select a deck manually when multiple external models match.
 - On the web, use **Choose HID device** to share a compatible device in browsers supporting [WebHID](https://developer.chrome.com/docs/capabilities/hid). Automatic checks see only previously shared devices. Browsers may hide standard keyboard interfaces. Manual selection works without WebHID.
 - Detection changes the visualization only. It does not change the typing layout, pair devices, capture input reports or modify firmware. Linux Studio refreshes its list every five seconds while open and disconnected. Keyboards without a detected Studio interface appear as **Typing only**, even if their exact 3D model is unavailable. Choose **Connect** on a Studio device to start an editing session.
+
+### Keychron layouts
+
+Select the deck name in Practice to switch manually. All four ANSI layouts are available immediately.
+
+| Model | Layout | Keys |
+| --- | --- | ---: |
+| K2 | 75% | 84 |
+| K6 | 65% with a compact navigation column | 68 |
+| K8 | Tenkeyless with a separate navigation block | 87 |
+| K10 | Full-size with a number pad | 104 |
+
+These are independent visualizations. ISO, JIS and variants with extra keys such as the K10 Pro have different geometry. Automatic detection relies on the product name reported by the device and cannot always distinguish variants. In the browser, Kayber uses physical key codes to distinguish the K10 number pad from the top row. Desktop input can merge these keys. Keyboard firmware may handle lighting and Fn keys without sending a key event.
 
 ## Guided practice and the word corpus
 

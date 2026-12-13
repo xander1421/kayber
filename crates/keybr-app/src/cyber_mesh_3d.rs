@@ -1,6 +1,7 @@
 //! Real-time hardware-depth-buffered 3D GPU Polyhedral Mesh Engine (OpenGL 3.3 / GLES 3.0 / WebGL2).
 //!
-//! Supports 8 distinct procedural 3D hardware keyboards hot-swappable at runtime (<0.3ms VBO upload):
+//! Procedural hardware decks can be changed at runtime.
+//! ANSI variants include the Keychron K2, K6, K8 and K10, HyperX Origins Core and MacBook Pro.
 //! 1. `TotemSplit38` — Low-profile split column-staggered ergonomic keyboard (angled split halves,
 //!                     splayed pinky column & wing keys, curved 3-key thumb arcs, copper case screws,
 //!                     glowing corner status LEDs, silver TRRS jacks, arched braided cable, USB-C)
@@ -32,7 +33,7 @@ pub struct KbRenderTiming {
 }
 
 /// Packed GPU vertex (`9 floats = 36 bytes`).
-/// `meta.x`: key_index (`0..63`), `-1` chassis, `-2` carbon plate/cable, `-3` optical LED/lightpipe, `-4` brushed silver metal.
+/// `meta.x`: key_index (`0..MAX_KEYS`), `-1` chassis, `-2` carbon plate/cable, `-3` optical LED/lightpipe, `-4` brushed silver metal.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct MeshVertex {
@@ -101,10 +102,11 @@ pub struct DeckGeometry {
 
 impl DeckGeometry {
     pub fn build(model: DeckModelId, layout: &KeyboardLayout) -> Self {
-        let tkl = model == DeckModelId::HyperXOriginsCore;
         let laptop = model == DeckModelId::MacBookPro;
-        let extended_layout = (tkl || laptop || model == DeckModelId::KeychronK2)
-            .then(|| extended_ansi_layout(layout, model));
+        let extended_layout = matches!(model,
+            DeckModelId::KeychronK2 | DeckModelId::KeychronK6 | DeckModelId::KeychronK8 |
+            DeckModelId::KeychronK10 | DeckModelId::HyperXOriginsCore | DeckModelId::MacBookPro
+        ).then(|| extended_ansi_layout(layout, model));
         let layout = extended_layout.as_ref().unwrap_or(layout);
         let mut keys = vec![None; layout.keys.len()];
         let find_code = |code: &str| layout.keys.iter().position(|k| k.code == code);
@@ -118,11 +120,16 @@ impl DeckGeometry {
         };
 
         match model {
-            DeckModelId::KeychronK2 | DeckModelId::HyperXOriginsCore | DeckModelId::MacBookPro => {
-                let half_width = if tkl { 9.125 } else if laptop { 7.5 } else { 8.0 };
+            DeckModelId::KeychronK2 | DeckModelId::KeychronK6 | DeckModelId::KeychronK8 |
+            DeckModelId::KeychronK10 | DeckModelId::HyperXOriginsCore | DeckModelId::MacBookPro => {
+                let (half_width, center_y) = match model {
+                    DeckModelId::MacBookPro => (7.5, 3.0),
+                    DeckModelId::HyperXOriginsCore => (9.125, 3.0),
+                    _ => keychron_dimensions(model),
+                };
                 for key in &layout.keys {
                     let (x, y) = key.center();
-                    let row = key.y as usize;
+                    let row = key.y as usize + usize::from(model == DeckModelId::KeychronK6);
                     let role = match key.code {
                         "Escape" => KeyRole::Accent,
                         "F5" | "F6" | "F7" | "F8" | "Space" => KeyRole::Alpha,
@@ -131,7 +138,7 @@ impl DeckGeometry {
                     };
                     keys[key.index] = Some(KeyTransform3D {
                         key_index: key.index,
-                        center: [x - half_width, 0.0, y - 3.0],
+                        center: [x - half_width, 0.0, y - center_y],
                         rot_xyz: if laptop { [0.0; 3] } else {
                             [[0.04, 0.04, 0.01, -0.02, -0.055, -0.07][row], 0.0, 0.0]
                         },
@@ -772,19 +779,49 @@ impl DeckGeometry {
     }
 }
 
+// Half the chassis width and depth in key units, before the frame is added.
+fn keychron_dimensions(model: DeckModelId) -> (f32, f32) {
+    match model {
+        DeckModelId::KeychronK2 => (8.0, 3.0),
+        DeckModelId::KeychronK6 => (8.0, 2.5),
+        DeckModelId::KeychronK8 => (9.125, 3.25),
+        DeckModelId::KeychronK10 => (11.25, 3.25),
+        _ => unreachable!(),
+    }
+}
+
 // Keep the standard key indices stable for typing, statistics and replay.
 fn extended_ansi_layout(base: &KeyboardLayout, model: DeckModelId) -> KeyboardLayout {
-    let tkl = model == DeckModelId::HyperXOriginsCore;
+    let k6 = model == DeckModelId::KeychronK6;
+    let nav_cluster = matches!(model, DeckModelId::HyperXOriginsCore | DeckModelId::KeychronK8 | DeckModelId::KeychronK10);
     let laptop = model == DeckModelId::MacBookPro;
     let mut layout = base.clone();
     for k in &mut layout.keys {
-        k.y += 1.0;
-        if laptop || tkl { continue; }
+        if !k6 { k.y += 1.0; }
+        if laptop || nav_cluster {
+            if matches!(model, DeckModelId::KeychronK8 | DeckModelId::KeychronK10) {
+                match k.code {
+                    "MetaRight" => k.label = "SYS".into(),
+                    "ContextMenu" => { k.code = "Fn"; k.label = "Fn".into(); }
+                    _ => {}
+                }
+            }
+            continue;
+        }
         match k.code {
+            "Backquote" if k6 => { k.code = "Escape"; k.label = "Esc".into(); }
             "ShiftRight" => k.width = 1.75,
             "AltRight" => k.width = 1.0,
-            "MetaRight" => { k.x = 11.0; k.width = 1.0; }
-            "ControlRight" => { k.x = 12.0; k.width = 1.0; }
+            "MetaRight" => {
+                k.x = 11.0;
+                k.width = 1.0;
+                if k6 { k.code = "Fn1"; k.label = "Fn1".into(); }
+            }
+            "ControlRight" => {
+                k.x = 12.0;
+                k.width = 1.0;
+                if k6 { k.code = "Fn2"; k.label = "Fn2".into(); }
+            }
             "ContextMenu" => {
                 k.code = "ArrowLeft";
                 k.label = "←".into();
@@ -802,9 +839,19 @@ fn extended_ansi_layout(base: &KeyboardLayout, model: DeckModelId) -> KeyboardLa
             is_home_bump: false, is_modifier: true,
         });
     };
+    if k6 {
+        add("Backlight", "LED", 15, 0);
+        add("Home", "Home", 15, 1);
+        add("PageUp", "Pg↑", 15, 2);
+        add("PageDown", "Pg↓", 15, 3);
+        add("ArrowUp", "↑", 14, 3);
+        add("ArrowDown", "↓", 14, 4);
+        add("ArrowRight", "→", 15, 4);
+        return layout;
+    }
     add("Escape", "Esc", 0, 0);
     for (i, code) in ["F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12"].into_iter().enumerate() {
-        add(code, code, if tkl { i + 2 } else { i + 1 }, 0);
+        add(code, code, if nav_cluster { i + 2 } else { i + 1 }, 0);
     }
     if laptop {
         add("TouchID", "ID", 14, 0);
@@ -852,9 +899,14 @@ fn extended_ansi_layout(base: &KeyboardLayout, model: DeckModelId) -> KeyboardLa
                 if k.code != "ArrowUp" { k.y += 0.5; }
             }
         }
-    } else if tkl {
+    } else if nav_cluster {
+        let shortcuts = if model == DeckModelId::HyperXOriginsCore {
+            [("PrintScreen", "Prt"), ("ScrollLock", "Scr"), ("Pause", "Pau")]
+        } else {
+            [("PrintScreen", "Prt"), ("VoiceAssistant", "Mic"), ("Backlight", "LED")]
+        };
         for (row, keys) in [
-            [("PrintScreen", "Prt"), ("ScrollLock", "Scr"), ("Pause", "Pau")],
+            shortcuts,
             [("Insert", "Ins"), ("Home", "Home"), ("PageUp", "Pg↑")],
             [("Delete", "Del"), ("End", "End"), ("PageDown", "Pg↓")],
         ].into_iter().enumerate() {
@@ -866,14 +918,39 @@ fn extended_ansi_layout(base: &KeyboardLayout, model: DeckModelId) -> KeyboardLa
         add("ArrowLeft", "←", 15, 5);
         add("ArrowDown", "↓", 16, 5);
         add("ArrowRight", "→", 17, 5);
+        if model == DeckModelId::KeychronK10 {
+            for (code, label, x, y) in [
+                ("NumLock", "Num", 18, 1), ("NumpadDivide", "/", 19, 1),
+                ("NumpadMultiply", "*", 20, 1), ("NumpadSubtract", "-", 21, 1),
+                ("Numpad7", "7", 18, 2), ("Numpad8", "8", 19, 2), ("Numpad9", "9", 20, 2),
+                ("NumpadAdd", "+", 21, 2),
+                ("Numpad4", "4", 18, 3), ("Numpad5", "5", 19, 3), ("Numpad6", "6", 20, 3),
+                ("Numpad1", "1", 18, 4), ("Numpad2", "2", 19, 4), ("Numpad3", "3", 20, 4),
+                ("NumpadEnter", "Ent", 21, 4), ("Numpad0", "0", 18, 5), ("NumpadDecimal", ".", 20, 5),
+            ] {
+                add(code, label, x, y);
+            }
+        }
         for k in &mut layout.keys {
-            if k.x >= 15.0 {
+            if k.x >= 18.0 {
+                k.x += 0.5;
+                match k.code {
+                    "NumpadAdd" | "NumpadEnter" => k.height = 2.0,
+                    "Numpad0" => k.width = 2.0,
+                    _ => {}
+                }
+                k.is_modifier = !k.label.as_bytes()[0].is_ascii_digit();
+                k.is_home_bump = k.code == "Numpad5";
+            } else if k.x >= 15.0 {
                 k.x += 0.25;
             } else if k.y == 0.0 && k.x > 0.0 {
                 k.x += ((k.x - 2.0) / 4.0).floor() * 0.5;
             }
             if k.y == 0.0 {
                 k.y -= 0.5;
+            }
+            if model != DeckModelId::HyperXOriginsCore {
+                k.y += 0.5;
             }
         }
     } else {
@@ -891,7 +968,7 @@ fn extended_ansi_layout(base: &KeyboardLayout, model: DeckModelId) -> KeyboardLa
     layout
 }
 
-pub const MAX_KEYS: usize = 87;
+pub const MAX_KEYS: usize = 104;
 
 /// Per-frame GPU uniform bundle driving all articulated keycaps + dynamic 3D lights.
 #[derive(Debug, Clone)]
@@ -968,7 +1045,7 @@ layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_meta;
 
 uniform mat4 u_mvp;
-uniform float u_key_depth[87];
+uniform float u_key_depth[MAX_KEYS];
 
 out vec3 v_world_pos;
 out vec3 v_normal;
@@ -977,7 +1054,7 @@ out vec3 v_meta;
 void main() {
     vec3 p = a_pos;
     int kid = int(floor(a_meta.x + 0.5));
-    if (kid >= 0 && kid < 87 && a_meta.y < 2.5) {
+    if (kid >= 0 && kid < MAX_KEYS && a_meta.y < 2.5) {
         p.y -= clamp(u_key_depth[kid], -0.05, 1.15) * 0.22;
     }
     v_world_pos = p;
@@ -1006,8 +1083,8 @@ uniform vec3 u_accent_ter;
 uniform vec4 u_dyn_light_pos;
 uniform vec3 u_dyn_light_col;
 uniform vec4 u_shockwave;
-uniform float u_key_glow[87];
-uniform vec4 u_key_tint[87];
+uniform float u_key_glow[MAX_KEYS];
+uniform vec4 u_key_tint[MAX_KEYS];
 
 float ggx_spec(vec3 N, vec3 V, vec3 L, float rough) {
     vec3 H = normalize(L + V);
@@ -1079,7 +1156,7 @@ void main() {
         rough = 0.08;
         float scan = smoothstep(0.42, 0.5, abs(fract(v_world_pos.z * 7.0) - 0.5));
         emissive += u_accent_sec * (0.14 + 0.14 * scan) * fx;
-    } else if (kid >= 0 && kid < 87) {
+    } else if (kid >= 0 && kid < MAX_KEYS) {
         vec3 ktint = u_key_tint[kid].rgb;
         float kglow = u_key_glow[kid];
         ao = mix(0.48, 1.0, smoothstep(0.05, 0.30, v_world_pos.y));
@@ -1162,6 +1239,7 @@ impl CyberMesh3DRenderer {
         } else {
             "#version 330 core\n"
         };
+        let header = format!("{header}#define MAX_KEYS {MAX_KEYS}\n");
         let vert_src = format!("{header}{MESH_VERT_BODY}");
         let frag_src = format!("{header}{MESH_FRAG_BODY}");
         let vertices = build_deck_mesh(geom);
@@ -1398,7 +1476,7 @@ pub fn paint_cyber_mesh_3d(
 }
 
 // -----------------------------------------------------------------------------
-// Procedural 3D Hardware Geometry Generators for ALL 8 Unlockable Decks!
+// Procedural hardware geometry
 // -----------------------------------------------------------------------------
 
 fn build_deck_mesh(geom: &DeckGeometry) -> Vec<MeshVertex> {
@@ -1422,18 +1500,20 @@ fn build_deck_mesh(geom: &DeckGeometry) -> Vec<MeshVertex> {
                 [-1.0, 0.0, 0.36], [-1.0, 1.0, 0.2]);
             push_box(&mut verts, -9.2, 9.2, -0.06, 0.01, -3.58, 3.08, [-2.0, 0.0, 0.8]);
         }
-        DeckModelId::KeychronK2 => {
-            // Compact aluminum frame, recessed switch plate and left-side USB-C port.
-            push_chamfered_prism(&mut verts, -8.23, 8.23, -0.64, -0.04, -3.23, 3.23, 0.13, 0.08,
+        DeckModelId::KeychronK2 | DeckModelId::KeychronK6 |
+        DeckModelId::KeychronK8 | DeckModelId::KeychronK10 => {
+            // Aluminum frame, recessed switch plate and left-side USB-C port.
+            let (w, d) = keychron_dimensions(geom.model);
+            push_chamfered_prism(&mut verts, -w-0.23, w+0.23, -0.64, -0.04, -d-0.23, d+0.23, 0.13, 0.08,
                 [-1.0, 0.0, 0.42], [-1.0, 1.0, 0.21]);
-            push_box(&mut verts, -8.02, 8.02, -0.05, 0.01, -3.02, 3.02, [-2.0, 0.0, 0.8]);
-            for x in [-8.12, 8.12] {
-                push_box(&mut verts, x-0.10, x+0.10, -0.43, 0.18, -3.13, 3.13, [-1.0, 1.0, 0.24]);
+            push_box(&mut verts, -w-0.02, w+0.02, -0.05, 0.01, -d-0.02, d+0.02, [-2.0, 0.0, 0.8]);
+            for x in [-w-0.12, w+0.12] {
+                push_box(&mut verts, x-0.10, x+0.10, -0.43, 0.18, -d-0.13, d+0.13, [-1.0, 1.0, 0.24]);
             }
-            for z in [-3.12, 3.12] {
-                push_box(&mut verts, -8.03, 8.03, -0.15, 0.16, z-0.10, z+0.10, [-1.0, 0.0, 0.32]);
+            for z in [-d-0.12, d+0.12] {
+                push_box(&mut verts, -w-0.03, w+0.03, -0.15, 0.16, z-0.10, z+0.10, [-1.0, 0.0, 0.32]);
             }
-            push_box(&mut verts, -8.25, -8.22, -0.31, -0.12, -2.67, -2.21, [-2.0, 0.0, 0.8]);
+            push_box(&mut verts, -w-0.25, -w-0.22, -0.31, -0.12, -d+0.33, -d+0.79, [-2.0, 0.0, 0.8]);
         }
         DeckModelId::Slab60 => build_slab60_chassis(&mut verts),
         DeckModelId::TotemSplit38 => build_totem_split_chassis(&mut verts),
@@ -2152,10 +2232,51 @@ mod tests {
     }
 
     #[test]
+    fn keychron_caps_fit_their_cases_without_overlaps() {
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        for deck in [DeckModelId::KeychronK6, DeckModelId::KeychronK8, DeckModelId::KeychronK10] {
+            let (w, d) = keychron_dimensions(deck);
+            let geom = DeckGeometry::build(deck, &layout);
+            let keys = &geom.extended_layout.as_ref().unwrap().keys;
+            assert!(keys.len() <= MAX_KEYS);
+            for (i, key) in keys.iter().enumerate() {
+                assert!(key.x >= 0.0 && key.x + key.width <= 2.0 * w, "{deck:?} {}", key.code);
+                assert!(key.y >= 0.0 && key.y + key.height <= 2.0 * d, "{deck:?} {}", key.code);
+                for other in &keys[..i] {
+                    assert_ne!(key.code, other.code);
+                    assert!(
+                        key.x + key.width <= other.x || other.x + other.width <= key.x ||
+                        key.y + key.height <= other.y || other.y + other.height <= key.y,
+                        "{deck:?} {} overlaps {}", key.code, other.code
+                    );
+                }
+            }
+            let key = |code: &str| keys.iter().find(|k| k.code == code).unwrap();
+            if deck == DeckModelId::KeychronK6 {
+                assert_eq!(key("Home").y, 1.0);
+                assert_eq!(key("PageUp").y, 2.0);
+                assert_eq!(key("PageDown").y, 3.0);
+                assert_eq!(key("ShiftRight").width, 1.75);
+            } else {
+                assert_eq!(key("Home").x, 16.25);
+                assert_eq!(key("Backlight").x, 17.25);
+            }
+            if deck == DeckModelId::KeychronK10 {
+                assert_eq!(key("Numpad0").width, 2.0);
+                assert_eq!(key("NumpadAdd").height, 2.0);
+                assert_eq!(key("NumpadEnter").height, 2.0);
+            }
+        }
+    }
+
+    #[test]
     fn decks_map_exact_unique_matrix_slots() {
         let layout = KeyboardLayout::build(LayoutId::QwertyUs);
         for (deck, expected) in [
             (DeckModelId::KeychronK2, 84usize),
+            (DeckModelId::KeychronK6, 68),
+            (DeckModelId::KeychronK8, 87),
+            (DeckModelId::KeychronK10, 104),
             (DeckModelId::HyperXOriginsCore, 87usize),
             (DeckModelId::MacBookPro, 78usize),
             (DeckModelId::TotemSplit38, 38usize),

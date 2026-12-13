@@ -20,8 +20,23 @@ pub fn model(name: &str) -> Option<DeckModelId> {
         return Some(MacBookPro);
     }
     let mut words = name.split(|c: char| !c.is_ascii_alphanumeric());
+    if words.clone().any(|word| word == "keychron") {
+        if words.clone().any(|word| matches!(word, "iso" | "jis")) {
+            return None;
+        }
+        // The K10 deck has 104 keys. Extended variants add keys above the numpad.
+        let extended = words
+            .clone()
+            .any(|word| matches!(word, "pro" | "max" | "he"));
+        return words.find_map(|word| match word {
+            "k2" => Some(KeychronK2),
+            "k6" | "k6pro" => Some(KeychronK6),
+            "k8" | "k8pro" | "k8max" | "k8he" => Some(KeychronK8),
+            "k10" if !extended => Some(KeychronK10),
+            _ => None,
+        });
+    }
     words.find_map(|word| match word {
-        "k2" if name.contains("keychron") => Some(KeychronK2),
         "totem" | "totem38" => Some(TotemSplit38),
         "corne" | "crkbd" | "corne42" => Some(Corne42),
         "sweep" | "sweep34" => Some(Sweep34),
@@ -476,6 +491,35 @@ mod tests {
     }
 
     #[test]
+    fn keychron_matches_supported_ansi_models_only() {
+        for (name, deck) in [
+            ("Keytron Keychron K2", KeychronK2),
+            ("Keychron K6 Pro ANSI", KeychronK6),
+            ("Keytron Keychron K6", KeychronK6),
+            ("KEYCHRON_K8-MAX", KeychronK8),
+            ("Keychron K8Pro", KeychronK8),
+            ("Keychron Keychron K10 Keyboard", KeychronK10),
+        ] {
+            assert_eq!(model(name), Some(deck), "{name}");
+        }
+        for name in [
+            "K8 Keyboard",
+            "NotKeychron K6",
+            "Keychron K20",
+            "Keychron K60",
+            "Keychron K80",
+            "Keychron K100",
+            "Keychron K6 ISO",
+            "Keychron K8 Pro JIS",
+            "Keychron K10 Pro",
+            "Keychron K10 Max",
+            "Keychron K10 HE",
+        ] {
+            assert_eq!(model(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn detection_restores_fallback_and_respects_manual_selection() {
         let mut fx = CyberFxSettings {
             deck_model: Corne42,
@@ -514,8 +558,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn follows_only_an_unambiguous_typing_source() {
-        assert_eq!(model("Keytron Keychron K2"), Some(KeychronK2));
-        assert_eq!(model("Keychron K20"), None);
         assert_eq!(sole_active([KeychronK2].into_iter()), Some(KeychronK2));
         assert_eq!(
             sole_active([TotemSplit38, TotemSplit38].into_iter()),

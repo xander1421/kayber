@@ -52,6 +52,15 @@ mod web {
                 .await
         }
 
+        // egui merges numpad keys with the number row. Preserve their DOM
+        // location for one frame without changing the text sent to the lesson.
+        #[wasm_bindgen]
+        pub fn numpad(&self, code: &str, key: &str) {
+            if let Some(mut app) = self.runner.app_mut::<KeybrApp>() {
+                app.note_numpad(code, key);
+            }
+        }
+
         #[wasm_bindgen]
         pub fn destroy(&self) {
             self.runner.destroy();

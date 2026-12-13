@@ -1,6 +1,6 @@
 pkgbase = keybr-rs-git
 	pkgdesc = Kayber adaptive typing practice for desktop and web
-	pkgver = 0.1.0.r1.g0000000
+	pkgver = 0.1.1.r1.g0000000
 	pkgrel = 1
 	url = https://github.com/xander1421/kayber
 	arch = x86_64

@@ -274,6 +274,8 @@ pub struct KeybrApp {
     pub display_key_to_kb_us: Option<f32>,
     pub display_key_to_present_ms: Option<f32>,
     key_event_this_frame: bool,
+    #[cfg(target_arch = "wasm32")]
+    keypad: Vec<(String, String)>,
     pending_key_present_start: Option<Instant>,
     ema_key_to_present_ms: f32,
     was_continuous_repaint: bool,
@@ -529,6 +531,8 @@ impl KeybrApp {
             display_key_to_kb_us: None,
             display_key_to_present_ms: None,
             key_event_this_frame: false,
+            #[cfg(target_arch = "wasm32")]
+            keypad: Vec::new(),
             pending_key_present_start: None,
             ema_key_to_present_ms: 0.0,
             was_continuous_repaint: true,
@@ -790,7 +794,16 @@ impl KeybrApp {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn note_numpad(&mut self, code: &str, key: &str) {
+        if self.profile.settings.cyber_fx.active_deck() == DeckModelId::KeychronK10 {
+            self.keypad.push((code.to_owned(), key.to_owned()));
+        }
+    }
+
     fn process_raw_typing_events(&mut self, ctx: &egui::Context, palette: CyberPalette) {
+        #[cfg(target_arch = "wasm32")]
+        let keypad = std::mem::take(&mut self.keypad);
         // Global Escape closes open overlays/drawers/confirmations on any page (never traps user!)
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.show_lesson_settings
@@ -841,6 +854,8 @@ impl KeybrApp {
                 .iter()
                 .any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)))
         });
+        #[cfg(target_arch = "wasm32")]
+        let has_key_or_text = has_key_or_text || !keypad.is_empty();
         if !has_key_or_text {
             return;
         }
@@ -853,9 +868,24 @@ impl KeybrApp {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
         let now_ms = self.monotonic_ms();
 
+        #[cfg(target_arch = "wasm32")]
+        let mut pad_keys: Vec<_> = keypad.into_iter().filter_map(|(code, key)| {
+            let index = self.keyboard_3d.trigger_physical_key(&self.layout, &code)?;
+            Some((Key::from_name(&key), key, index))
+        }).collect();
+
         for ev in events {
             if let egui::Event::Key { key, pressed: true, .. } = &ev {
-                self.keyboard_3d.trigger_extra_key(&self.layout, *key);
+                #[cfg(target_arch = "wasm32")]
+                let from_pad = pad_keys.iter_mut()
+                    .find(|(logical, _, _)| *logical == Some(*key))
+                    .and_then(|(logical, _, _)| logical.take())
+                    .is_some();
+                #[cfg(not(target_arch = "wasm32"))]
+                let from_pad = false;
+                if !from_pad {
+                    self.keyboard_3d.trigger_extra_key(&self.layout, *key);
+                }
             }
             match ev {
                 egui::Event::Key {
@@ -930,7 +960,12 @@ impl KeybrApp {
                             continue;
                         }
                         self.key_event_this_frame = true;
-                        self.handle_typed_char(now_ms, ch, palette);
+                        #[cfg(target_arch = "wasm32")]
+                        let physical = pad_keys.iter().position(|k| k.1.chars().eq([ch]))
+                            .map(|i| pad_keys.remove(i).2);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let physical = None;
+                        self.handle_typed_char(now_ms, ch, palette, physical);
                     }
                 }
                 _ => {}
@@ -938,7 +973,7 @@ impl KeybrApp {
         }
     }
 
-    fn handle_typed_char(&mut self, now_ms: f64, ch: char, palette: CyberPalette) {
+    fn handle_typed_char(&mut self, now_ms: f64, ch: char, palette: CyberPalette, physical: Option<usize>) {
         let sound_on = self.profile.settings.cyber_fx.sound_enabled;
         let sound_profile = self.profile.settings.cyber_fx.sound_profile;
         let err_glitch_on = self.profile.settings.cyber_fx.error_glitch;
@@ -966,11 +1001,10 @@ impl KeybrApp {
         };
 
         self.last_input_clock = self.clock;
-        let (key_idx_opt, hold_idxs) = self.keyboard_3d.resolve_key_for_char(
-            &self.layout,
-            self.profile.active_keymap(),
-            ch,
-        );
+        let (key_idx_opt, hold_idxs) = match physical {
+            Some(index) => (Some(index), Vec::new()),
+            None => self.keyboard_3d.resolve_key_for_char(&self.layout, self.profile.active_keymap(), ch),
+        };
         for h_idx in hold_idxs {
             self.keyboard_3d.trigger_neutral_key(&self.layout, h_idx);
         }
@@ -1467,6 +1501,11 @@ impl KeybrApp {
 }
 
 impl eframe::App for KeybrApp {
+    #[cfg(target_arch = "wasm32")]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
         // Finalize real Key -> Display-Present turnaround measured across `SwapBuffers`!

@@ -21,6 +21,26 @@ use crate::theme::{
     with_alpha,
 };
 
+fn camera_distance(deck: DeckModelId, aspect: f32, zoom: f32) -> f32 {
+    let model_dist_mult = match deck {
+        DeckModelId::Sweep34 => 0.88,
+        DeckModelId::Ortho48 => 0.90,
+        DeckModelId::TotemSplit38 => 0.98,
+        DeckModelId::KeychronK2 | DeckModelId::KeychronK6 => 1.09,
+        DeckModelId::HyperXOriginsCore | DeckModelId::KeychronK8 => 1.23,
+        DeckModelId::KeychronK10 => 1.51,
+        DeckModelId::MacBookPro => 1.12,
+        DeckModelId::Slab60 => 1.00,
+        DeckModelId::Dactyl2077 => 1.02,
+        DeckModelId::AliceErgo => 1.04,
+        DeckModelId::Corne42 => 1.05,
+        DeckModelId::Sofle58 => 1.12,
+    };
+    // On tall stages the front corners can otherwise clip, including the numpad.
+    let framing = (2.65 / aspect).clamp(0.90, 1.52).max(2.1 / aspect);
+    14.2 * model_dist_mult * framing / zoom
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Vec3 {
     x: f32,
@@ -262,7 +282,6 @@ impl CyberKeyboard3D {
     }
 
     pub fn trigger_extra_key(&mut self, layout: &KeyboardLayout, key: egui::Key) {
-        let Some(extended) = &self.geometry.extended_layout else { return };
         let code = match key {
             egui::Key::ArrowLeft => "ArrowLeft",
             egui::Key::ArrowRight => "ArrowRight",
@@ -270,11 +289,20 @@ impl CyberKeyboard3D {
             egui::Key::ArrowDown => "ArrowDown",
             _ => key.name(),
         };
-        if let Some(index) = extended.keys.iter().position(|k| k.code == code && (k.index >= layout.keys.len() || code == "ArrowLeft")) {
-            self.trigger_neutral_key(layout, index);
-            // Give non-text keys visible feedback without scoring a typing hit.
-            self.springs[index].ripple_glow = 1.0;
+        self.trigger_physical_key(layout, code);
+    }
+
+    /// Animate a deck-specific key without scoring a typing hit. Keep the physical
+    /// index for text events that share a logical key with the main keyboard.
+    pub fn trigger_physical_key(&mut self, layout: &KeyboardLayout, code: &str) -> Option<usize> {
+        let extended = self.geometry.extended_layout.as_ref()?;
+        let index = extended.keys.iter().position(|k| k.code == code)?;
+        if layout.keys.get(index).is_some_and(|base| base.code == code) {
+            return None;
         }
+        self.trigger_neutral_key(layout, index);
+        self.springs[index].ripple_glow = 1.0;
+        Some(index)
     }
 
     /// Physical spring press without sparks/recoil/glow (used for Backspace & forgiving lookahead).
@@ -597,20 +625,7 @@ impl CyberKeyboard3D {
         let pitch = (self.pitch + hover_pitch).clamp(0.24, 1.46);
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.5);
 
-        let model_dist_mult = match fx.active_deck() {
-            DeckModelId::Sweep34 => 0.88,
-            DeckModelId::Ortho48 => 0.90,
-            DeckModelId::TotemSplit38 => 0.98,
-            DeckModelId::KeychronK2 => 1.09,
-            DeckModelId::HyperXOriginsCore => 1.23,
-            DeckModelId::MacBookPro => 1.12,
-            DeckModelId::Slab60 => 1.00,
-            DeckModelId::Dactyl2077 => 1.02,
-            DeckModelId::AliceErgo => 1.04,
-            DeckModelId::Corne42 => 1.05,
-            DeckModelId::Sofle58 => 1.12,
-        };
-        let base_dist = (14.2 * model_dist_mult / self.zoom) * (2.65 / aspect).clamp(0.90, 1.52);
+        let base_dist = camera_distance(fx.active_deck(), aspect, self.zoom);
         let shake_x = if self.glitch_shake > 0.01 {
             (self.clock * 78.0).sin() * 0.12 * self.glitch_shake
         } else {
@@ -623,7 +638,7 @@ impl CyberKeyboard3D {
         ];
         let target_y = if fx.active_deck() == DeckModelId::Dactyl2077 { 0.35 } else { -0.05 };
         let target = [0.0, target_y - self.recoil_y * 0.14, 0.15];
-        let proj = mat4_perspective(35.0f32.to_radians(), aspect, 0.5, 80.0);
+        let proj = mat4_perspective(35.0f32.to_radians(), aspect, 0.5, base_dist + 20.0);
         let view = mat4_look_at(eye, target, [0.0, 1.0, 0.0]);
         let mvp = mat4_mul(proj, view);
 
@@ -1008,7 +1023,7 @@ impl CyberKeyboard3D {
                 let is_hovered_here = if let Some(hp) = hover_pos {
                     let hit_w = est_key_px * pose.width * 0.48;
                     if (hp.x - center_2d.x).abs() < hit_w
-                        && (hp.y - center_2d.y).abs() < est_key_px * 0.46
+                        && (hp.y - center_2d.y).abs() < est_key_px * pose.depth * 0.5
                         && ndc_z < hovered_z
                     {
                         hovered_key = Some(idx);
@@ -1557,6 +1572,45 @@ mod tests {
                 assert_eq!(spring.ripple_glow > 0.0, i == target.index, "{key:?}");
             }
         }
+    }
+
+    #[test]
+    fn keychron_default_view_fits_narrow_and_wide_stages() {
+        use super::{DeckGeometry, DeckModelId, KeyboardLayout, camera_distance};
+        use keybr_engine::keyboard::LayoutId;
+
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        for deck in [DeckModelId::KeychronK6, DeckModelId::KeychronK8, DeckModelId::KeychronK10] {
+            let geom = DeckGeometry::build(deck, &layout);
+            for aspect in [320.0 / 440.0, 1.0, 1.3, 1.7, 2.65, 4.0] {
+                let distance = camera_distance(deck, aspect, 1.0);
+                for pose in geom.keys.iter().flatten() {
+                    let nearest = distance - pose.center[2].abs() - pose.depth * 0.5 - pose.cap_height;
+                    let half_width = nearest * 17.5f32.to_radians().tan() * aspect;
+                    assert!(pose.center[0].abs() + pose.width * 0.5 < half_width, "{deck:?} {aspect}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keychron_physical_keys_highlight_without_aliasing() {
+        use super::{CyberKeyboard3D, DeckModelId, KeyboardLayout};
+        use keybr_engine::keyboard::LayoutId;
+
+        let layout = KeyboardLayout::build(LayoutId::QwertyUs);
+        let mut board = CyberKeyboard3D::new(None, &layout, DeckModelId::KeychronK6);
+        board.trigger_extra_key(&layout, egui::Key::Escape);
+        assert!(board.springs[0].depth > 0.0);
+        assert!(board.trigger_physical_key(&layout, "Numpad5").is_none());
+        board.ensure_geometry(DeckModelId::KeychronK10, &layout);
+        let number = board.trigger_physical_key(&layout, "Numpad5").unwrap();
+        assert!(board.springs[number].depth > 0.0);
+        assert_eq!(board.springs[layout.find_char('5').unwrap().0].depth, 0.0);
+        assert!(board.trigger_physical_key(&layout, "NumpadDecimal").is_some());
+        board.ensure_geometry(DeckModelId::KeychronK8, &layout);
+        assert!(board.springs.iter().all(|spring| spring.depth == 0.0));
+        assert!(board.trigger_physical_key(&layout, "Numpad5").is_none());
     }
 
     #[test]
