@@ -54,7 +54,7 @@ Open **Practice** and select the keyboard name to see **Auto-detect keyboard**. 
 
 ### Keychron layouts
 
-[Shop Keychron](https://www.keychron.com/?ref=jemnoohz) — I may earn a commission on purchases through this link. The same optional link appears in the keyboard picker and keyboard settings on all platforms. Only clicking the link opens the store. No purchase is needed to use any layout.
+[Shop Keychron](https://www.keychron.com/?ref=kayber) — I may earn a commission on purchases through this link. The same optional link appears in the keyboard picker and keyboard settings on all platforms. Only clicking the link opens the store. No purchase is needed to use any layout.
 
 New profiles start with the Keychron K2. A detected keyboard takes priority when auto-detection is enabled. Open the keyboard picker in Practice to preview each layout and pin a manual choice.
 

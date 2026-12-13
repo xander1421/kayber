@@ -855,7 +855,7 @@ pub(super) fn keychron_link(ui: &mut egui::Ui, palette: CyberPalette) {
         ui.add(
             egui::Hyperlink::from_label_and_url(
                 "Shop Keychron",
-                "https://www.keychron.com/?ref=jemnoohz",
+                "https://www.keychron.com/?ref=kayber",
             )
             .open_in_new_tab(true),
         );
