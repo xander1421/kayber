@@ -58,3 +58,21 @@ cargo test --release --locked --manifest-path rooms/quic/Cargo.toml -- --nocaptu
 The 100000-player test covers progress updates, ranking and packet construction in memory. It excludes QUIC, encryption, handshakes, sockets and bandwidth. Measure those on a provisioned host before increasing capacity. At 100000 active racers, one 13-byte update per second for 180 seconds is 234 MB outbound payload before lobby traffic and protocol overhead. Cloudflare billing policies do not cap a separately hosted Rust process.
 
 For the ten-browser room check, start both local servers in private-room mode. With Playwright installed and Chromium available, run `KAYBER_PIN='[...printed bytes...]' node rooms/test-quic.cjs` from the repository root. Set CHROMIUM to use a system browser. This exercises the web transport adapter, ten joins, overflow rejection, timing, the host scoreboard, CSV and animated SVG exports, host transfer, rematch and pairing.
+
+### Encrypted loopback audience test
+
+Run `RACERS=1000 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture` on a development host. Start with 128 on a smaller machine. The test binds both endpoints to ephemeral IPv4 loopback ports, pins a new certificate, and exercises the production session handler and scheduled audience protocol. It requires no credentials or remote deployment.
+
+The harness permits 1–20,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. Each participant sends eight progress updates at one-second intervals. The server sends the ordinary 13-byte leaderboard packets. Output reports admissions, active sessions at eight seconds, completed client checks, last progress, distinct positions echoed, join time from batch launch and Linux peak process memory for clients and server together. The pass threshold requires all sessions active and completed and at least 99% of distinct positions observed. Lost or coalesced snapshots can reduce that percentage.
+
+This is a short test of one audience event. Private rooms still hold ten. The default server limit remains 128. Test longer races, real network loss, distributed clients and host bandwidth before raising a public limit.
+
+Local release runs on 2026-12-14 with staggered leaderboard sends and eight runtime threads gave these results. All requested clients stayed active through the eight-second sample and completed the check.
+
+| Concurrent racers | Distinct positions observed | p95 join from launch | Combined peak RSS |
+| ---: | ---: | ---: | ---: |
+| 5,000 | 39,983 / 40,000 | 4.29 s | 923 MiB |
+| 10,000 | 80,000 / 80,000 | 8.55 s | 1,851 MiB |
+| 20,000 | 158,504 / 160,000 | 20.96 s | 3,693 MiB |
+
+The 20,000-client run cleared the 99% threshold by only 0.065 percentage points. These single runs measure local loopback capacity. Public capacity remains unverified.

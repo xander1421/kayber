@@ -14,44 +14,42 @@ pub struct Event {
     slots: Box<[AtomicU8]>,
     joined: AtomicU32,
     finished: AtomicU32,
-    board: watch::Sender<Arc<Board>>,
+    boards: Box<[watch::Sender<Arc<Board>>]>,
 }
 struct Board {
-    ahead: [u32; 256],
+    packets: [[u8; 13]; 256],
     leader: u8,
-    total: u32,
     tick: u16,
 }
 impl Board {
     fn scan(slots: &[AtomicU8], tick: u16) -> Self {
-        let mut b = Self {
-            ahead: [0; 256],
-            leader: 0,
-            total: slots.len() as u32,
-            tick,
-        };
+        let mut counts = [0u32; 256];
+        let mut leader = 0;
         for slot in slots {
             let pos = slot.load(Relaxed);
-            b.ahead[pos as usize] += 1;
-            b.leader = b.leader.max(pos);
+            counts[pos as usize] += 1;
+            leader = leader.max(pos);
         }
-        let mut sum = 0;
-        for bin in b.ahead.iter_mut().rev() {
-            let count = *bin;
-            *bin = sum;
-            sum += count;
+        // Tied racers share a packet. Encode each possible position once per tick.
+        let mut packets = [[0u8; 13]; 256];
+        let mut rank = 1u32;
+        for (pos, data) in packets.iter_mut().enumerate().rev() {
+            data[0] = 1;
+            data[1..3].copy_from_slice(&tick.to_le_bytes());
+            data[3] = pos as u8;
+            data[4] = leader;
+            data[5..9].copy_from_slice(&rank.to_le_bytes());
+            data[9..].copy_from_slice(&(slots.len() as u32).to_le_bytes());
+            rank += counts[pos];
         }
-        b
+        Self {
+            packets,
+            leader,
+            tick,
+        }
     }
     fn packet(&self, pos: u8) -> [u8; 13] {
-        let mut data = [0; 13];
-        data[0] = 1;
-        data[1..3].copy_from_slice(&self.tick.to_le_bytes());
-        data[3] = pos;
-        data[4] = self.leader;
-        data[5..9].copy_from_slice(&(1 + self.ahead[pos as usize]).to_le_bytes());
-        data[9..].copy_from_slice(&self.total.to_le_bytes());
-        data
+        self.packets[pos as usize]
     }
 }
 
@@ -60,7 +58,10 @@ impl Event {
         let Ok(stamp) = env::var("KAYBER_EVENT_START") else {
             return Ok(None);
         };
-        let seconds: u64 = stamp.parse()?;
+        Self::at(cap, stamp.parse()?).map(Some)
+    }
+
+    fn at(cap: usize, seconds: u64) -> Result<Arc<Self>> {
         let wait = Duration::from_secs(seconds)
             .checked_sub(SystemTime::now().duration_since(UNIX_EPOCH)?)
             .ok_or_else(|| anyhow::anyhow!("Event must be in the future"))?;
@@ -68,32 +69,46 @@ impl Event {
         let passages: Vec<&str> = serde_json::from_str(include_str!("../../passages.json"))?;
         let text = passages[seconds as usize % passages.len()];
         ensure!(text.is_ascii() && (3..256).contains(&text.len()));
+        let empty = Arc::new(Board::scan(&[], 0));
         let e = Arc::new(Self {
-            path: format!("event/{stamp}"),
+            path: format!("event/{seconds}"),
             start: Instant::now() + wait,
             text,
             slots: (0..cap).map(|_| AtomicU8::new(0)).collect(),
             joined: AtomicU32::new(0),
             finished: AtomicU32::new(0),
-            board: watch::channel(Arc::new(Board::scan(&[], 0))).0,
+            boards: (0..cap.div_ceil(512).clamp(1, 20))
+                .map(|_| watch::channel(empty.clone()).0)
+                .collect(),
         });
         let event = e.clone();
         tokio::spawn(async move {
             tokio::time::sleep_until((event.start - WINDOW).into()).await;
+            let mut cadence = tokio::time::interval(Duration::from_secs(1));
+            cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             for tick in 1..=485 {
+                let now = cadence.tick().await;
+                let ended = event.start.elapsed() >= ROUND;
                 let n = event.joined.load(Relaxed) as usize;
                 if n > 0 {
-                    event
-                        .board
-                        .send_replace(Arc::new(Board::scan(&event.slots[..n], tick)));
+                    // One shared ranking. Pace fan-out to avoid a burst of simultaneous QUIC ACKs.
+                    let board = Arc::new(Board::scan(&event.slots[..n], tick));
+                    for (group, tx) in event.boards.iter().enumerate() {
+                        if group > 0 && !ended {
+                            tokio::time::sleep_until(
+                                now + Duration::from_millis(10 * group as u64),
+                            )
+                            .await;
+                        }
+                        tx.send_replace(board.clone());
+                    }
                 }
-                if event.start.elapsed() >= ROUND {
+                if ended {
                     break;
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
-        Ok(Some(e))
+        Ok(e)
     }
 
     pub async fn join(&self, req: SessionRequest) -> Result<()> {
@@ -115,7 +130,7 @@ impl Event {
             return Ok(());
         };
         let slot = &self.slots[index as usize];
-        let mut updates = self.board.subscribe();
+        let mut updates = self.boards[index as usize % self.boards.len()].subscribe();
         let mut seq = 0;
         let mut count = 0;
         let mut window = Instant::now();
@@ -148,8 +163,8 @@ impl Event {
                 changed=updates.changed()=>{
                     changed?;
                     if self.start.elapsed()>=ROUND {publish=true;continue}
-                    let board=updates.borrow();
-                    conn.send_datagram(board.packet(slot.load(Relaxed)).as_slice())?;
+                    let packet=updates.borrow().packet(slot.load(Relaxed));
+                    conn.send_datagram(&packet)?;
                     continue
                 }
                 op=rx.read_u8()=>{
@@ -204,9 +219,22 @@ mod tests {
         let slots = [3, 1, 3, 0, 2].map(AtomicU8::new);
         let b = Board::scan(&slots, 42);
         assert_eq!(b.leader, 3);
-        assert_eq!(&b.ahead[..4], &[4, 3, 2, 0]);
+        assert_eq!([0, 1, 2, 3].map(|pos| b.packet(pos)[5]), [5, 4, 3, 1]);
         assert_eq!(b.packet(1), [1, 42, 0, 1, 3, 4, 0, 0, 0, 5, 0, 0, 0]);
     }
+    #[test]
+    fn cached_packets_match_naive_rank_for_every_position() {
+        let slots = [0, 0, 13, 13, 180, 254, 255].map(AtomicU8::new);
+        let board = Board::scan(&slots, 513);
+        for pos in 0..=u8::MAX {
+            let p = board.packet(pos);
+            let rank = 1 + slots.iter().filter(|s| s.load(Relaxed) > pos).count() as u32;
+            assert_eq!(&p[..5], &[1, 1, 2, pos, 255]);
+            assert_eq!(&p[5..9], &rank.to_le_bytes());
+            assert_eq!(&p[9..], &7u32.to_le_bytes());
+        }
+    }
+
     #[test]
     fn hundred_thousand_racers() {
         let slots: Vec<_> = (0..MAX).map(|_| AtomicU8::new(0)).collect();
@@ -216,7 +244,7 @@ mod tests {
                 s.store(((i + tick) % 100) as u8, Relaxed)
             }
             let b = Board::scan(&slots, tick as u16);
-            assert_eq!(b.ahead[1], 98_000);
+            assert_eq!(&b.packet(1)[5..9], &98_001u32.to_le_bytes());
             for s in &slots {
                 std::hint::black_box(b.packet(s.load(Relaxed)));
             }
@@ -227,3 +255,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "load.rs"]
+mod load;

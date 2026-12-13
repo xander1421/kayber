@@ -152,7 +152,11 @@ async fn play(
         "https://www.alexpruteanu.cloud"
             | "https://kayber.vercel.app"
             | "https://www.kayker.alexpruteanu.cloud"
-    ) && !(local && matches!(origin, "http://localhost:8080" | "http://127.0.0.1:8080"))
+    ) && !(local
+        && matches!(
+            origin,
+            "http://localhost:8080" | "http://127.0.0.1:8080" | "http://localhost:18793"
+        ))
     {
         req.forbidden().await;
         return Ok(());
@@ -254,6 +258,17 @@ async fn play(
     result?
 }
 
+// The whole event shares a single socket. Absorb bursts of QUIC ACKs and progress
+// updates within the host's per-socket limits, without changing global sysctls.
+fn race_socket(address: &str) -> Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(address)?;
+    let options = socket2::SockRef::from(&socket);
+    options.set_recv_buffer_size(4 * 1024 * 1024)?;
+    options.set_send_buffer_size(4 * 1024 * 1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let local = env::var_os("KAYBER_CERT").is_none();
@@ -272,7 +287,7 @@ async fn main() -> Result<()> {
     };
     let server = Endpoint::server(
         ServerConfig::builder()
-            .with_bind_address(addr.parse()?)
+            .with_bind_socket(race_socket(addr)?)
             .with_identity(identity)
             .keep_alive_interval(Some(Duration::from_secs(10)))
             .build(),
