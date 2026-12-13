@@ -4,6 +4,7 @@
   let socket,
     snapshot,
     pending,
+    pendingDelta,
     status = "",
     round,
     position,
@@ -17,6 +18,38 @@
   const quic = pin
     ? "https://127.0.0.1:4433/"
     : document.documentElement.dataset.raceH3;
+  const textDecoder = new TextDecoder("utf-8", { fatal: true });
+  // The reliable stream can split a frame anywhere, including its length prefix.
+  function decodeState(bytes, previous) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    const [round, flags, me, count] = bytes;
+    const event = !!(flags & 2);
+    let offset = event ? 18 : 10;
+    if (flags > 3 || !count || count > 10 || bytes.length < offset + count * 6)
+      throw Error("Invalid race frame");
+    const players = [];
+    for (let i = 0; i < count; i++, offset += 6) {
+      const id = bytes[offset];
+      if (!id || id > 10 || players.some(p => p.id === id))
+        throw Error("Invalid racer");
+      players.push({ id, pos: bytes[offset + 1], finish: view.getUint32(offset + 2, true) });
+    }
+    if (!players.some(p => p.id === me)) throw Error("Missing racer");
+    const text = bytes.length > offset
+      ? textDecoder.decode(bytes.subarray(offset))
+      : previous?.round === round ? previous.text : "";
+    if (round && !text) throw Error("Missing passage");
+    const state = {
+      round, ended: !!(flags & 1), me, players, text,
+      serial: view.getUint16(4, true), elapsed: view.getInt32(6, true),
+    };
+    if (event) {
+      state.crowd = view.getUint32(10, true);
+      state.place = view.getUint32(14, true);
+    }
+    return state;
+  }
+
   class QuicRoom {
     readyState = 0;
     sequence = 0;
@@ -40,26 +73,32 @@
       const control = await session.createBidirectionalStream();
       this.control = control.writable.getWriter();
       this.progress = session.datagrams.writable.getWriter();
-      await this.control.write(Uint8Array.of(1));
+      await this.control.write(Uint8Array.of(2));
       this.readyState = 1;
       this.readProgress(session.datagrams.readable.getReader()).catch(() =>
         this.close(),
       );
-      const input = control.readable
-        .pipeThrough(new TextDecoderStream())
-        .getReader();
-      let buffer = "";
+      const input = control.readable.getReader();
+      let rest = new Uint8Array(0);
       while (true) {
         const { value, done } = await input.read();
         if (done) break;
-        buffer += value;
-        const lines = buffer.split("\n");
-        buffer = lines.pop();
-        for (const data of lines) {
-          this.at = performance.now();
-          this.state = JSON.parse(data);
-          this.onmessage({ data });
+        let data = value;
+        if (rest.length) {
+          data = new Uint8Array(rest.length + value.length);
+          data.set(rest);
+          data.set(value, rest.length);
         }
+        while (data.length >= 2) {
+          const size = data[0] + 256 * data[1];
+          if (size < 10 || size > 512) throw Error("Invalid race frame length");
+          if (data.length < size + 2) break;
+          this.at = performance.now();
+          this.state = decodeState(data.subarray(2, size + 2), this.state);
+          this.onmessage({ data: this.state });
+          data = data.subarray(size + 2);
+        }
+        rest = data.slice();
       }
       this.close();
     }
@@ -68,45 +107,36 @@
         const { value, done } = await reader.read();
         if (done) return;
         const state = this.state;
-        const serial = value[1] + 256 * value[2];
-        if (
-          value.length !== 13 ||
-          !state ||
-          state.ended ||
-          state.round !== value[0] ||
-          serial <= state.serial
-        )
+        if (!state || state.ended) continue;
+        const event = !!state.crowd;
+        if (event ? value.length !== 8 : value.length !== 13 || value[0] !== state.round)
           continue;
+        const serial = event ? value[0] | ((value[1] & 63) << 8) : value[1] | (value[2] << 8);
+        if (serial <= state.serial) continue;
         state.serial = serial;
-        if (state.crowd) {
-          const data = new DataView(
-            value.buffer,
-            value.byteOffset,
-            value.byteLength,
-          );
-          state.place = data.getUint32(5, true);
-          state.crowd = data.getUint32(9, true);
+        if (event) {
+          state.place = value[4] | (value[5] << 8) | ((value[1] & 64) << 10);
+          state.crowd = value[6] | (value[7] << 8) | ((value[1] & 128) << 9);
         }
-        for (const p of state.players) if (!p.finish) p.pos = value[p.id + 2];
+        for (const p of state.players)
+          if (!p.finish) p.pos = value[p.id + (event ? 1 : 2)];
         this.onmessage({
-          data: JSON.stringify({
-            ...state,
-            elapsed: state.elapsed + performance.now() - this.at,
-          }),
+          data: { ...state, elapsed: state.elapsed + performance.now() - this.at },
+          delta: value,
         });
       }
     }
-    send(msg) {
+    send(msg, pos) {
       let write;
       if (msg === "start") write = this.control.write(Uint8Array.of(2));
       else {
-        const [round, pos] = msg.split(":").map(Number);
         const seq = ++this.sequence;
-        const packet = Uint8Array.of(round, seq, seq >> 8, pos);
-        write =
-          pos === this.state.text.length
-            ? this.control.write(Uint8Array.of(3, ...packet))
-            : this.progress.write(packet);
+        if (pos === this.state.text.length)
+          write = this.control.write(Uint8Array.of(3, msg, seq, seq >> 8, pos));
+        else
+          write = this.progress.write(this.state.crowd
+            ? Uint8Array.of(seq, seq >> 8, pos)
+            : Uint8Array.of(msg, seq, seq >> 8, pos));
       }
       write.catch(() => this.close());
     }
@@ -387,12 +417,13 @@
     snapshot = null;
     round = position = sentAt = acknowledged = 0;
     status = id === "match" ? "Finding another racer…" : "Connecting…";
+    pendingDelta = null;
     pending = { status };
     if (id !== "match" && !id.startsWith("event/"))
       history.replaceState(null, "", "#room=" + id);
-    ws.onmessage = ({ data }) => {
+    ws.onmessage = ({ data, delta }) => {
       if (ws !== socket) return;
-      const state = JSON.parse(data);
+      const state = typeof data === "string" ? JSON.parse(data) : data;
       if (state.room) return connect(state.room);
       if (round !== state.round) {
         round = state.round;
@@ -400,6 +431,8 @@
       }
       acknowledged = state.players.find((p) => p.id === state.me).pos;
       status = "";
+      // A delta must never displace a control frame the game has not polled yet.
+      pendingDelta = !pending || pendingDelta ? delta : null;
       snapshot = pending = state;
       if (!state.crowd && state.players[0]?.id === state.me) {
         board ??= new StreamBoard();
@@ -411,16 +444,17 @@
       status =
         e.reason ||
         "Room unavailable or daily limit reached. Leave to race offline.";
+      pendingDelta = null;
       pending = { status };
       if (board?.doc?.defaultView && !board.win.closed)
         board.doc.querySelector("main").textContent = "Room disconnected";
     };
   }
   window.kayberRoom = (action, pos) => {
-    if (action === "poll") {
-      if (!pending) return "";
-      const data = JSON.stringify(pending);
-      pending = null;
+    if (action === "poll" || action === "pollBinary") {
+      if (!pending) return action === "poll" ? "" : null;
+      const data = action === "pollBinary" && pendingDelta ? pendingDelta : JSON.stringify(pending);
+      pending = pendingDelta = null;
       return data;
     }
     if (action === "create") connect(crypto.randomUUID().replaceAll("-", ""));
@@ -428,7 +462,7 @@
     if (action === "leave") {
       clearBoard();
       const old = socket;
-      socket = snapshot = pending = null;
+      socket = snapshot = pending = pendingDelta = null;
       old?.close();
       history.replaceState(null, "", location.pathname + location.search);
     }
@@ -453,7 +487,8 @@
           (now - sentAt >= interval || pos === snapshot.text.length)) ||
           now - sentAt >= interval * 2)
       ) {
-        socket.send(round + ":" + pos);
+        if (quic) socket.send(round, pos);
+        else socket.send(round + ":" + pos);
         position = pos;
         sentAt = now;
       }

@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-wtransport = {version="0.7",features=["self-signed","quinn"]}
+wtransport = {version="0.7",default-features=false,features=["aws-lc-rs","self-signed","quinn"]}
 tokio = {version="1",features=["macros","rt-multi-thread","io-util","sync","time"]}
 serde = {version="1", features=["derive"]}
 serde_json = "1"

@@ -10,6 +10,8 @@ use wasm_bindgen::prelude::*;
 extern "C" {
     #[wasm_bindgen(js_name = kayberRoom)]
     fn room(action: &str, position: usize) -> String;
+    #[wasm_bindgen(js_name = kayberRoom)]
+    fn poll_room(action: &str) -> JsValue;
 }
 
 #[derive(Deserialize)]
@@ -38,6 +40,34 @@ pub struct Room {
     invite: String,
 }
 
+impl Room {
+    // The browser filters stale rounds and serials before handing off a packet.
+    fn progress(&mut self, bytes: &js_sys::Uint8Array) {
+        let size = if self.crowd == 0 { 13 } else { 8 };
+        if bytes.length() as usize != size || self.ended {
+            return;
+        }
+        let mut packet = [0u8; 13];
+        bytes.copy_to(&mut packet[..size]);
+        let offset = if self.crowd == 0 {
+            2
+        } else {
+            self.place = u32::from(u16::from_le_bytes([packet[4], packet[5]]))
+                | (u32::from(packet[1] & 64) << 10);
+            self.crowd = u32::from(u16::from_le_bytes([packet[6], packet[7]]))
+                | (u32::from(packet[1] & 128) << 9);
+            1
+        };
+        for player in &mut self.players {
+            if player.finish == 0
+                && let Some(&pos) = packet.get(player.id as usize + offset)
+            {
+                player.pos = pos as usize;
+            }
+        }
+    }
+}
+
 pub fn leave(app: &mut KeybrApp) {
     room("leave", 0);
     app.room = None;
@@ -49,10 +79,15 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
         leave(app);
         return;
     }
-    let event = room("poll", 0);
+    let event = poll_room("pollBinary");
     let now = app.monotonic_ms();
-    if !event.is_empty()
-        && let Ok(mut next) = serde_json::from_str::<Room>(&event)
+    let mut rebuild = false;
+    if let Some(bytes) = event.dyn_ref::<js_sys::Uint8Array>() {
+        if let Some(state) = app.room.as_mut() {
+            state.progress(bytes);
+        }
+    } else if let Some(json) = event.as_string()
+        && let Ok(mut next) = serde_json::from_str::<Room>(&json)
     {
         app.page = Page::Multiplayer;
         if next.open {
@@ -77,6 +112,7 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
             app.race_was_pb = false;
         }
         app.room = Some(next);
+        rebuild = true;
     }
     let Some(state) = &app.room else { return };
     ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -99,7 +135,7 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
         }
     }
     let len = state.text.len().max(1) as f32;
-    if !event.is_empty() {
+    if rebuild {
         let prototype = app.race.cars[0].clone();
         app.race.cars = std::iter::once(me)
             .chain(state.players.iter().filter(|p| p.id != state.me))
@@ -131,6 +167,12 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
                 car
             })
             .collect();
+    }
+    if !rebuild && !event.is_null() {
+        let order = std::iter::once(me).chain(state.players.iter().filter(|p| p.id != state.me));
+        for (car, player) in app.race.cars.iter_mut().zip(order) {
+            car.progress = player.pos as f32 / len;
+        }
     }
     if app.race.phase == RacePhase::Racing {
         app.race.cars[0].progress = app.race_input.progress_ratio();

@@ -42,7 +42,49 @@ struct Snapshot<'a> {
     place: Option<u32>,
 }
 
+// Client hello 1 keeps existing clients working during a server-first rollout.
+const BINARY: u8 = 2;
+async fn binary_client(rx: &mut wtransport::RecvStream) -> Result<bool> {
+    let hello = timeout(Duration::from_secs(5), rx.read_u8()).await??;
+    ensure!(matches!(hello, 1 | BINARY));
+    Ok(hello == BINARY)
+}
+
 impl Snapshot<'_> {
+    // Length-prefixed little-endian frames. The remaining bytes after the
+    // player records are UTF-8 text. An empty suffix reuses the current round.
+    fn encode(&self, binary: bool, send_text: bool) -> Vec<u8> {
+        if !binary {
+            return self.line();
+        }
+        let text = if send_text { self.text.as_bytes() } else { &[] };
+        let len = 10 + 8 * usize::from(self.crowd.is_some()) + self.players.len() * 6 + text.len();
+        let mut b = Vec::with_capacity(len + 2);
+        b.extend_from_slice(
+            &u16::try_from(len)
+                .expect("bounded race frame")
+                .to_le_bytes(),
+        );
+        b.extend_from_slice(&[
+            self.round,
+            u8::from(self.ended) | (u8::from(self.crowd.is_some()) << 1),
+            self.me,
+            self.players.len() as u8,
+        ]);
+        b.extend_from_slice(&self.serial.to_le_bytes());
+        b.extend_from_slice(&(self.elapsed as i32).to_le_bytes());
+        if let Some(crowd) = self.crowd {
+            b.extend_from_slice(&crowd.to_le_bytes());
+            b.extend_from_slice(&self.place.unwrap_or(0).to_le_bytes());
+        }
+        for p in self.players {
+            b.extend_from_slice(&[p.id, p.pos]);
+            b.extend_from_slice(&p.finish.to_le_bytes());
+        }
+        b.extend_from_slice(text);
+        b
+    }
+
     fn line(&self) -> Vec<u8> {
         // Serialize straight into the framed message. Escaped passages can grow it.
         let mut bytes = Vec::with_capacity(128 + self.text.len() + 40 * self.players.len());
@@ -53,6 +95,8 @@ impl Snapshot<'_> {
 }
 
 struct Racer {
+    binary: bool,
+    sent_round: Option<u8>,
     id: u8,
     conn: Connection,
     out: mpsc::Sender<Vec<u8>>,
@@ -92,7 +136,7 @@ impl Room {
                 finish: p.finish,
             })
             .collect::<Vec<_>>();
-        for p in &self.players {
+        for p in &mut self.players {
             let msg = Snapshot {
                 players: &players,
                 me: p.id,
@@ -104,8 +148,13 @@ impl Room {
                 crowd: None,
                 place: None,
             };
-            if p.out.try_send(msg.line()).is_err() {
+            if p.out
+                .try_send(msg.encode(p.binary, p.sent_round != Some(self.round)))
+                .is_err()
+            {
                 p.conn.close(1u32.into(), b"Slow connection");
+            } else {
+                p.sent_round = Some(self.round);
             }
         }
     }
@@ -244,7 +293,7 @@ async fn play(
         return timeout(Duration::from_secs(500), event.join(conn)).await?;
     }
     let (mut tx, mut rx) = timeout(Duration::from_secs(10), conn.accept_bi()).await??;
-    ensure!(timeout(Duration::from_secs(5), rx.read_u8()).await?? == 1);
+    let binary = binary_client(&mut rx).await?;
     let (out, mut events) = mpsc::channel(16);
     let (room, id) = {
         let mut lobby = shared.lock().unwrap();
@@ -268,6 +317,8 @@ async fn play(
             .find(|i| r.players.iter().all(|p| p.id != *i))
             .unwrap();
         r.players.push(Racer {
+            binary,
+            sent_round: None,
             id,
             conn: conn.clone(),
             out,
@@ -430,6 +481,48 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "manual CPU benchmark for reliable finish messages"]
+    fn encode_finishes() {
+        use std::hint::black_box;
+        let text = "a".repeat(100);
+        let players = [
+            PlayerState {
+                id: 1,
+                pos: 100,
+                finish: 60000,
+            },
+            PlayerState {
+                id: 2,
+                pos: 100,
+                finish: 0,
+            },
+        ];
+        let msg = Snapshot {
+            players: &players,
+            me: 1,
+            round: 1,
+            text: &text,
+            elapsed: 60000,
+            ended: true,
+            serial: 100,
+            crowd: Some(20000),
+            place: Some(10842),
+        };
+        assert_eq!(msg.encode(true, false).len(), 32);
+        for version in [1, BINARY] {
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                black_box(black_box(&msg).encode(version == BINARY, false));
+            }
+            eprintln!(
+                "v{version} 100k finishes in {:?}, {} bytes each",
+                start.elapsed(),
+                msg.encode(version == BINARY, false).len()
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_is_one_line_and_omits_event_fields_in_private_rooms() {
         let mut snapshot = Snapshot {
             players: &[PlayerState {
@@ -446,7 +539,17 @@ mod tests {
             crowd: None,
             place: None,
         };
-        let bytes = snapshot.line();
+        let initial = snapshot.encode(true, true);
+        assert_eq!(&initial[18..], snapshot.text.as_bytes());
+        assert_eq!(
+            u16::from_le_bytes([initial[0], initial[1]]) as usize,
+            initial.len() - 2
+        );
+        assert_eq!(
+            &snapshot.encode(true, false)[2..],
+            &[2, 0, 1, 1, 3, 0, 24, 252, 255, 255, 1, 2, 0, 0, 0, 0]
+        );
+        let bytes = snapshot.encode(false, true);
         assert_eq!(bytes.last(), Some(&b'\n'));
         assert_eq!(bytes.iter().filter(|&&c| c == b'\n').count(), 1);
         let decoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

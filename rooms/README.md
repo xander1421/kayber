@@ -22,6 +22,8 @@ The board uses the host's existing connection and keeps up to five rounds in mem
 
 ## Native HTTP/3
 
+The standalone Rust race server uses the AWS-LC TLS provider locally. Building it requires a C toolchain and CMake. No AWS account or hosted AWS service is involved. Deploy the server before refreshing the web assets. It accepts version 1 clients during rollout, while the new web client expects a version 2 server. The separate Cloudflare WebSocket path keeps its existing protocol.
+
 Run these in separate terminals from the repository root.
 
 ```sh
@@ -36,6 +38,23 @@ cargo run --release --locked --manifest-path rooms/quic/Cargo.toml
 The server binds to loopback UDP 4433 and prints a temporary public certificate hash. In a browser on http://127.0.0.1:8080, save the printed JSON array as the string value of sessionStorage key `kayber-local-pin` and reload. Repeat for each test tab. Remove that entry to restore the hosted service. Local pins only work on localhost and 127.0.0.1.
 
 For a public deployment, supply KAYBER_CERT and KAYBER_KEY as PEM paths for a trusted hostname on a UDP-capable host. Set the HTML root attribute `data-race-h3="https://YOUR_HOST:4433/"` before building the frontend. Use a dedicated endpoint for events. A configured endpoint uses one WebTransport session per racer without WebSocket fallback. Private room datagrams carry four bytes of progress and 13 bytes of shared state. Start, finish and lobby state travel on a reliable stream.
+
+### Binary protocol
+
+The client opens one bidirectional stream and writes a version byte. Version 1 receives newline-delimited JSON snapshots. Version 2 uses little-endian integers and the following layout.
+
+| Message | Fields in order |
+| --- | --- |
+| Reliable state | Body length (u16), round (u8), flags (u8), local ID (u8), player count (u8), serial (u16), elapsed milliseconds (i32) |
+| Optional audience fields | Attendance (u32), place (u32) |
+| Per player | ID (u8), position (u8), finish milliseconds (u32) |
+| Passage | Remaining UTF-8 bytes, omitted when reusing the same round |
+| Audience progress | Sequence (u16), position (u8) |
+| Audience standings | Tagged tick (u16), position (u8), leader position (u8), low rank (u16), low attendance (u16) |
+
+Bit 0 of the flags marks the end. Bit 1 indicates audience fields. The tagged tick uses its low 14 bits for the tick, bit 14 for the high rank bit and bit 15 for the high attendance bit. This accommodates the configured 100,000-player ceiling. The finish command stays on the reliable stream with opcode 3, round, sequence and position. The browser passes live progress to WebAssembly as bytes. It still uses local JSON for control snapshots and the stream overlay uses JavaScript objects.
+
+Use `node --test rooms/binary.test.cjs` to exercise fragmented frames, stale serials, ranks above 65,535 and passage reuse.
 
 ## One scheduled audience race
 
@@ -57,7 +76,7 @@ Equal progress shares a provisional rank. Finish order uses an atomic counter. P
 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml -- --nocapture
 ```
 
-The 100000-player test covers progress updates, ranking and packet construction in memory. It excludes QUIC, encryption, handshakes, sockets and bandwidth. Measure those on a provisioned host before increasing capacity. At 100000 active racers, one 13-byte update per second for 180 seconds is 234 MB outbound payload before lobby traffic and protocol overhead. Cloudflare billing policies do not cap a separately hosted Rust process.
+The 100000-player test covers progress updates, ranking and packet construction in memory. It excludes QUIC, encryption, handshakes, sockets and bandwidth. Measure those on a provisioned host before increasing capacity. At 100000 active racers, one 8-byte version 2 update per second for 180 seconds is 144 MB outbound payload before lobby traffic and protocol overhead. Cloudflare billing policies do not cap a separately hosted Rust process.
 
 For the ten-browser room check, start both local servers in private-room mode. With Playwright installed and Chromium available, run `KAYBER_PIN='[...printed bytes...]' node rooms/test-quic.cjs` from the repository root. Set CHROMIUM to use a system browser. This exercises the web transport adapter, ten joins, overflow rejection, timing, the host scoreboard, CSV and animated SVG exports, host transfer, rematch and pairing.
 
@@ -71,7 +90,7 @@ Linux reports server peak resident memory through completion and server CPU seco
 
 This is a short test of one audience event. Private rooms still hold ten. The default server limit remains 128. Test longer races, real network loss, distributed clients and host bandwidth before raising a public limit.
 
-#### Local 20,000-player measurements
+#### Version 1 local 20,000-player measurements
 
 Release build on a Ryzen 7 5800X, 2026-12-14. Each row uses separate server and client processes. The baseline ran eight server workers and stopped after progress checks. The tuned build used two server workers and checked a synchronized finish. The minute runs used the smaller session tasks and the same synchronized finish. The shared socket run kept the receive loop on the game workers. The dedicated socket runs moved it to its own thread. CPU figures are averages in equivalent logical cores. The baseline lobby sample spans 29 seconds. All later samples cover the last ten lobby seconds. Active samples span eight seconds unless indicated.
 
@@ -83,6 +102,29 @@ Release build on a Ryzen 7 5800X, 2026-12-14. Each row uses separate server and 
 | Dedicated socket, two workers, 60 s | 0.037 | 0.899 | 1,383 MiB | 1,200,000 / 1,200,000 | 20,000 / 20,000 |
 | Dedicated socket, one worker, 60 s | 0.038 | 0.860 | 1,368 MiB | 1,200,000 / 1,200,000 | 20,000 / 20,000 |
 
-The final build runs one game thread and one UDP thread. It releases handshake storage after admission, writes reliable snapshots directly to a byte buffer and uses thin link-time optimization. In the minute test, 95% of connections joined within 20.57 seconds of launch with one game worker, compared with 16.34 seconds with two. Allow time for the lobby to fill before a scheduled event.
+The dedicated socket build with one worker runs one game thread and one UDP thread. It releases handshake storage after admission, writes reliable snapshots directly to a byte buffer and uses thin link-time optimization. In the minute test, 95% of connections joined within 20.57 seconds of launch with one game worker, compared with 16.34 seconds with two. Allow time for the lobby to fill before a scheduled event.
 
 The shared socket minute run failed the 99% progress threshold despite confirming every finish. A shorter shared socket run also fell below threshold at 134,811 of 160,000 positions. These are individual runs on a shared development machine. CPU load and packet loss can vary between runs. The test counts distinct positions seen by each client and checks reliable finish messages. QUIC can retransmit lost stream data. These results do not establish zero packet loss or guarantee future reliability.
+
+#### Version 2 measurements
+
+Run the isolated finish encoder benchmark with `cargo test --release --locked --manifest-path rooms/quic/Cargo.toml encode_finishes -- --ignored --nocapture`. On the same development host the median of five batches of 100,000 identical 100-character finishes was 21.01 ms for version 1 and 1.83 ms for version 2. The messages measured 275 and 32 bytes respectively. This isolates serialization and excludes network time.
+
+Each live audience progress/standings pair uses 3 + 8 application bytes instead of 4 + 13. For 20,000 players sending and receiving one update each second for a minute, payload falls from 20.4 MB to 13.2 MB. These calculations exclude headers, handshakes, acknowledgements, retries and control messages. They do not predict billed bandwidth.
+
+Run the sustained test from the repository root.
+
+```sh
+RACERS=20000 RACE_UPDATES=60 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture
+```
+
+A 5,000-client comparison isolated the server TLS change by reusing the previous release's client binary. Time to admit 95% of clients fell from 5.08 s to 2.45 s. Changing both ends to AWS-LC produced 2.01 s. Client crypto and certificate selection affect these figures. Browser connection times on the public internet remain unmeasured.
+
+Two version 2 runs with 20,000 simulated clients on the same Ryzen host used the new TLS provider at both ends. Each lasted 60 active seconds plus lobby and finish time.
+
+| Run | p95 join | Active CPU cores | Peak server RSS | Distinct positions seen | Unique finishes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 9.09 s | 0.859 | 1,546 MiB | 1,190,583 / 1,200,000 | 20,000 |
+| 2 | 7.78 s | 0.872 | 1,542 MiB | 1,195,724 / 1,200,000 | 20,000 |
+
+Compared with the one-worker version 1 run, version 2 joined faster and used more memory. Active CPU was similar. Both runs returned all final positions, although some intermediate positions were missed. The second run showed no kernel socket drops in the sampled counters. Snapshot timing can skip a position even when all datagrams arrive.

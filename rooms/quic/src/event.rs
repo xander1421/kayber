@@ -18,6 +18,7 @@ pub struct Event {
 struct Board {
     positions: Box<[u8]>,
     packets: [[u8; 13]; 256],
+    compact: [[u8; 8]; 256],
     leader: u8,
     tick: u16,
 }
@@ -37,6 +38,7 @@ impl Board {
             .collect();
         // Tied racers share a packet. Encode each possible position once per tick.
         let mut packets = [[0u8; 13]; 256];
+        let mut compact = [[0; 8]; 256];
         let mut rank = 1u32;
         for (pos, data) in packets.iter_mut().enumerate().rev() {
             data[0] = 1;
@@ -45,10 +47,20 @@ impl Board {
             data[4] = leader;
             data[5..9].copy_from_slice(&rank.to_le_bytes());
             data[9..].copy_from_slice(&(slots.len() as u32).to_le_bytes());
+            // Two high bits of the serial carry bit 16 of rank and attendance.
+            // At most 485 ticks and 100,000 entrants per scheduled race.
+            let tag = tick | ((rank >> 16) as u16) << 14 | ((slots.len() >> 16) as u16) << 15;
+            let b = &mut compact[pos];
+            b[..2].copy_from_slice(&tag.to_le_bytes());
+            b[2] = pos as u8;
+            b[3] = leader;
+            b[4..6].copy_from_slice(&(rank as u16).to_le_bytes());
+            b[6..8].copy_from_slice(&(slots.len() as u16).to_le_bytes());
             rank += counts[pos];
         }
         Self {
             positions,
+            compact,
             packets,
             leader,
             tick,
@@ -141,7 +153,7 @@ impl Event {
 
     pub async fn join(&self, conn: Connection) -> Result<()> {
         let (mut tx, mut rx) = timeout(Duration::from_secs(8), conn.accept_bi()).await??;
-        ensure!(timeout(Duration::from_secs(5), rx.read_u8()).await?? == 1);
+        let binary = binary_client(&mut rx).await?;
         let now = Instant::now();
         if now >= self.start || self.start - now > WINDOW {
             conn.close(
@@ -202,7 +214,7 @@ impl Event {
                         },
                     ],
                 };
-                tx.write_all(&state.line()).await?;
+                tx.write_all(&state.encode(binary, !ended)).await?;
                 if ended {
                     tx.finish().await?;
                     return Ok(());
@@ -214,14 +226,14 @@ impl Event {
                 changed=updates.changed()=>{
                     changed?;
                     if self.start.elapsed()>=ROUND {publish=true;continue}
-                    let packet = {
+                    let (packet, compact) = {
                         let board = updates.borrow_and_update();
                         // A connection can join after this snapshot was taken.
                         let Some(&pos) = board.positions.get(index as usize) else { continue };
-                        board.packet(pos)
+                        (board.packet(pos), board.compact[pos as usize])
                     };
                     if needs_update(&last_sent, &packet) {
-                        conn.send_datagram(packet)?;
+                        conn.send_datagram(if binary { &compact[..] } else { &packet[..] })?;
                         last_sent = packet;
                     }
                     continue
@@ -233,7 +245,13 @@ impl Event {
                     (packet,true)
                 }
                 d=conn.receive_datagram()=>{
-                    let d=d?;(<[u8;4]>::try_from(&d[..])?,false)
+                    let d=d?;
+                    if binary {
+                        let [lo,hi,pos] = <[u8;3]>::try_from(&d[..])?;
+                        ([1,lo,hi,pos],false)
+                    } else {
+                        (<[u8;4]>::try_from(&d[..])?,false)
+                    }
                 }
             };
             if window.elapsed().as_secs() > 0 {
@@ -281,6 +299,14 @@ mod tests {
         assert_eq!([0, 1, 2, 3].map(|pos| b.packet(pos)[5]), [5, 4, 3, 1]);
         assert_eq!(b.packet(1), [1, 42, 0, 1, 3, 4, 0, 0, 0, 5, 0, 0, 0]);
     }
+    #[test]
+    fn compact_rank_encodes_high_bits_and_serial() {
+        let slots: Vec<_> = (0..MAX).map(|i| AtomicU8::new(u8::from(i > 0))).collect();
+        let board = Board::scan(&slots, 485);
+        assert_eq!(board.compact[0], [229, 193, 0, 1, 160, 134, 160, 134]);
+        assert_eq!(board.compact[1], [229, 129, 1, 1, 1, 0, 160, 134]);
+    }
+
     #[test]
     fn unchanged_standings_refresh_after_three_ticks() {
         let previous = [1, 255, 0, 3, 9, 4, 0, 0, 0, 8, 0, 0, 0];

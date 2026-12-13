@@ -41,7 +41,7 @@ for i in {1..100}; do
 done
 curl -fsS http://localhost:18793/kayber/ |grep -F "data-race-pin=\"$pin\"" >/dev/null || { tail -30 "$work/worker"; exit 1; }
 export NODE_PATH="$PWD/staging/node_modules" CHROMIUM="${CHROMIUM:-/usr/bin/chromium}"
-node --test accounts/billing.test.js support/support.test.js
+node --test accounts/billing.test.js support/support.test.js rooms/binary.test.cjs
 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml
 node staging/sso.cjs
 node staging/test.cjs

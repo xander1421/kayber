@@ -1,6 +1,6 @@
 // Local-only encrypted audience test. Both endpoints bind to loopback; no remote URL.
 use super::*;
-use tokio::{io::AsyncBufReadExt, io::BufReader, task::JoinSet};
+use tokio::task::JoinSet;
 use wtransport::{ClientConfig, endpoint::ConnectOptions};
 
 fn update_count() -> Result<usize> {
@@ -48,6 +48,7 @@ async fn loopback_audience() -> Result<()> {
         }
     });
     // Use a different process so client CPU and allocations stay out of server metrics.
+    eprintln!("binary v{BINARY}: {updates} updates per player");
     let mut child = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--ignored",
@@ -56,6 +57,7 @@ async fn loopback_audience() -> Result<()> {
             "--nocapture",
         ])
         .env("RACERS", n.to_string())
+        .env("RACE_UPDATES", updates.to_string())
         .env("TEST_PORT", server_port.to_string())
         .env("TEST_PIN", serde_json::to_string(pin.as_ref())?)
         .env("TEST_START", start.to_string())
@@ -134,6 +136,16 @@ fn cpu_time() -> Option<f64> {
     )
 }
 
+async fn read_state(rx: &mut wtransport::RecvStream) -> Result<Vec<u8>> {
+    let len = rx.read_u16_le().await? as usize;
+    // Header, audience counts and exactly two player records.
+    ensure!((30..=285).contains(&len));
+    let mut frame = vec![0; len];
+    rx.read_exact(&mut frame).await?;
+    ensure!(frame[0] == 1 && frame[2..4] == [1, 2]);
+    Ok(frame)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "spawned by loopback_audience"]
 async fn audience_clients() -> Result<()> {
@@ -169,20 +181,17 @@ async fn audience_clients() -> Result<()> {
                 .add_header("origin", "http://localhost:18793")
                 .build();
             let conn = endpoint.connect(options).await?;
-            let (mut tx, rx) = conn.open_bi().await?.await?;
-            tx.write_all(&[1]).await?;
-            let mut reader = BufReader::new(rx);
-            let mut state = String::new();
-            ensure!(reader.read_line(&mut state).await? > 0);
-
-            let initial: serde_json::Value = serde_json::from_str(&state)?;
-            ensure!(initial["crowd"].as_u64().is_some_and(|n| n > 0));
-            let finish = initial["text"].as_str().unwrap().len() as u8;
+            let (mut tx, mut rx) = conn.open_bi().await?.await?;
+            tx.write_all(&[BINARY]).await?;
+            let initial = read_state(&mut rx).await?;
+            ensure!(initial[1] == 2 && initial[10..14] != [0; 4]);
+            let finish = (initial.len() - 30) as u8;
+            ensure!(finish as usize > updates);
             drop(initial);
             let joined = began.elapsed();
             drop(permit);
             let send_at = start + Duration::from_millis(200 + (i % 500) as u64);
-            let mut seen = vec![false; updates];
+            let mut seen = [false; 90];
             let mut sent = 0;
             let mut received = 0;
             loop {
@@ -195,12 +204,12 @@ async fn audience_clients() -> Result<()> {
                   _ = tokio::time::sleep_until(deadline.into())=>{
                      if sent==updates {break}
                      sent+=1;
-                     conn.send_datagram([1,sent as u8,0,sent as u8])?;
+                     conn.send_datagram([sent as u8,0,sent as u8])?;
                   }
                   msg=conn.receive_datagram()=>{
                      let bytes=msg?;
-                     ensure!(bytes.len()==13);
-                     let pos=bytes[3] as usize;
+                     ensure!(bytes.len()==8);
+                     let pos=bytes[2] as usize;
                      if (1..=updates).contains(&pos) {seen[pos-1]=true}
                      if pos>0 {received+=1;}
                   }
@@ -208,11 +217,9 @@ async fn audience_clients() -> Result<()> {
             }
             // All clients cross the line together on the reliable control stream.
             tx.write_all(&[3, 1, updates as u8 + 1, 0, finish]).await?;
-            state.clear();
-            ensure!(reader.read_line(&mut state).await? > 0);
-            let result: serde_json::Value = serde_json::from_str(&state)?;
-            ensure!(result["ended"] == true && result["players"][0]["pos"] == finish);
-            let place = result["place"].as_u64().unwrap() as usize;
+            let result = read_state(&mut rx).await?;
+            ensure!(result.len() == 30 && result[1] == 3 && result[19] == finish);
+            let place = u32::from_le_bytes(result[14..18].try_into()?) as usize;
             ensure!((1..=n).contains(&place));
             Ok::<_, anyhow::Error>((
                 joined,
