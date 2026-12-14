@@ -16,11 +16,11 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Active Post-Quantum Vault Mega Skin shader ID (`0 = Default`, `1..=8 = Mega Skins`).
+/// Active Post-Quantum Vault Mega Skin shader ID (`0 = Default`, `1..=11 = Mega Skins`).
 pub static ACTIVE_MEGA_SKIN: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_active_mega_skin(skin_id: u32) {
-    ACTIVE_MEGA_SKIN.store(skin_id.min(8), Ordering::Relaxed);
+    ACTIVE_MEGA_SKIN.store(skin_id.min(11), Ordering::Relaxed);
 }
 
 use glow::HasContext;
@@ -1260,6 +1260,40 @@ void main() {
             metallic = 0.84;
             rough = 0.12;
             emissive += photon * (pow(1.0 - NoV, 2.1) * 1.15 + 0.07);
+        } else if (sk == 9) {
+            // 9: Crystal Glass — transparent optical dielectric keycaps & case + chromatic dispersion
+            vec3 R = reflect(-V, N);
+            vec3 refr = refract(-V, N, 0.66);
+            float disp = dot(refr, vec3(0.7, 0.5, 0.5)) * 5.0 + dot(wp, vec3(0.6, 0.5, 0.7));
+            vec3 caust = vec3(
+                0.5 + 0.5 * sin(disp + 0.35 + u_time * 0.7),
+                0.5 + 0.5 * sin(disp + 0.00 + u_time * 0.7),
+                0.5 + 0.5 * sin(disp - 0.35 + u_time * 0.7)
+            );
+            float glass_fres = pow(1.0 - NoV, 2.4);
+            float env_streak = pow(max(dot(R, normalize(vec3(-0.3, 0.85, 0.45))), 0.0), 14.0);
+            vec3 interior = mix(vec3(0.09, 0.16, 0.23), vec3(0.76, 0.93, 1.00), glass_fres * 0.72 + caust.b * 0.16);
+            albedo = mix(interior, albedo * 0.42 + interior * 0.62, keep);
+            metallic = 0.12;
+            rough = 0.06;
+            emissive += vec3(0.78, 0.94, 1.0) * (glass_fres * 0.72 + env_streak * 0.88) + caust * (0.12 + glass_fres * 0.22);
+        } else if (sk == 10) {
+            // 10: Genesis Patron (1/1 First Pro Subscriber) — liquid imperial platinum + solar-crown gold filigree
+            float fil = smoothstep(0.68, 0.92, sin(wp.x * 5.8 + sin(wp.z * 4.6 + wp.y * 4.2) * 2.1 + u_time * 0.9));
+            vec3 plat = mix(vec3(0.86, 0.89, 0.96), vec3(1.00, 0.84, 0.26), fil * 0.85);
+            albedo = mix(plat, albedo * 0.55 + plat * 0.52, keep * 0.75);
+            metallic = 0.98;
+            rough = 0.09;
+            emissive += mix(vec3(0.95, 0.98, 1.0), vec3(1.15, 0.88, 0.24), fil) * (rim_fres * 0.48 + fil * 0.30);
+        } else if (sk == 11) {
+            // 11: Eternal Founder (Lifetime Supporter) — astral titanium + sapphire-gold starlight core
+            float star1 = pow(max(0.0, sin(wp.x * 10.0 + wp.z * 14.0) * cos(wp.z * 12.0 - wp.x * 9.0)), 8.0);
+            float nebula = 0.5 + 0.5 * sin(wp.x * 2.1 + wp.z * 1.9 - u_time * 0.8);
+            vec3 astral = mix(vec3(0.07, 0.10, 0.24), vec3(0.24, 0.44, 0.86), nebula * 0.7);
+            albedo = mix(astral, albedo * 0.60 + astral * 0.52, keep);
+            metallic = 0.86;
+            rough = 0.14;
+            emissive += vec3(0.38, 0.68, 1.0) * rim_fres * 0.48 + vec3(1.15, 0.84, 0.28) * (star1 * 1.35 + rim_fres * 0.20);
         }
     }
 

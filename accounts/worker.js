@@ -13,7 +13,11 @@ import {
   MEGA_SKINS,
   SKIN_BY_SLUG,
   CHEST_TIERS,
+  ACHIEVEMENTS,
+  ACHIEVEMENT_BY_ID,
+  GLASS_UNLOCK_THRESHOLD,
   computePointsForRun,
+  evaluateRunAchievements,
   rollSkinForChest,
   b64urlEncode,
   b64urlDecode,
@@ -147,6 +151,12 @@ export class Directory extends DurableObject {
         claimed_wallet TEXT NOT NULL DEFAULT ''
       );
       CREATE INDEX IF NOT EXISTS vault_nfts_owner ON vault_nfts(owner_uid, minted_at DESC);
+      CREATE TABLE IF NOT EXISTS vault_achievements (
+        uid TEXT NOT NULL,
+        ach_id TEXT NOT NULL,
+        unlocked_at INTEGER NOT NULL,
+        PRIMARY KEY (uid, ach_id)
+      );
     `);
     try {
       this.sql.exec("ALTER TABLE vault_nfts ADD COLUMN pq_sig_b64 TEXT NOT NULL DEFAULT ''");
@@ -241,6 +251,7 @@ export class Directory extends DurableObject {
       this.sql.exec("DELETE FROM vault_wallets WHERE uid=?", uid);
       this.sql.exec("DELETE FROM vault_awards WHERE uid=?", uid);
       this.sql.exec("DELETE FROM vault_nfts WHERE owner_uid=?", uid);
+      this.sql.exec("DELETE FROM vault_achievements WHERE uid=?", uid);
     });
   }
   async ensureVaultKeys() {
@@ -332,13 +343,220 @@ export class Directory extends DurableObject {
     const rows = this.sql.exec("SELECT skin_slug, minted FROM vault_editions").toArray();
     const mintedMap = {};
     for (const r of rows) mintedMap[r.skin_slug] = r.minted;
+    const genesisHolder =
+      this.sql
+        .exec(
+          "SELECT owner_handle, token_id, minted_at FROM vault_nfts WHERE skin_slug='genesis-patron' ORDER BY edition ASC LIMIT 1",
+        )
+        .toArray()[0] || null;
     return {
       skins: MEGA_SKINS.map((s) => ({
         ...s,
         minted: mintedMap[s.slug] || 0,
       })),
       chests: Object.values(CHEST_TIERS),
+      achievementsCatalog: ACHIEVEMENTS,
+      glassThreshold: GLASS_UNLOCK_THRESHOLD,
+      genesisPatronHolder: genesisHolder
+        ? {
+            handle: genesisHolder.owner_handle,
+            token_id: genesisHolder.token_id,
+            minted_at: genesisHolder.minted_at,
+          }
+        : null,
     };
+  }
+  async _mintExclusiveNft(uid, skinSlug, sourceLabel, origin) {
+    const skin = SKIN_BY_SLUG.get(skinSlug);
+    if (!skin) return { ok: false, error: "Unknown skin" };
+    const keys = await this.ensureVaultKeys();
+    const now = Date.now();
+
+    const reserved = this.ctx.storage.transactionSync(() => {
+      this._ensureWalletRow(uid, now);
+      const already =
+        this.sql
+          .exec(
+            "SELECT token_id FROM vault_nfts WHERE owner_uid=? AND skin_slug=? LIMIT 1",
+            uid,
+            skinSlug,
+          )
+          .toArray()[0] || null;
+      if (already) return { ok: true, alreadyOwned: true, tokenId: already.token_id };
+
+      const curMinted =
+        this.sql
+          .exec("SELECT minted FROM vault_editions WHERE skin_slug=?", skinSlug)
+          .toArray()[0]?.minted || 0;
+      if (skin.maxSupply > 0 && curMinted >= skin.maxSupply) {
+        return { ok: false, soldOut: true };
+      }
+
+      const nextEdition = curMinted + 1;
+      this.sql.exec(
+        "INSERT INTO vault_editions(skin_slug, minted) VALUES(?,1) ON CONFLICT(skin_slug) DO UPDATE SET minted=minted+1",
+        skinSlug,
+      );
+      this.sql.exec(
+        "INSERT INTO vault_seq(k, n) VALUES('nft',1) ON CONFLICT(k) DO UPDATE SET n=n+1",
+      );
+      const seq = this.sql.exec("SELECT n FROM vault_seq WHERE k='nft'").one().n;
+      const suffix = hex(crypto.getRandomValues(new Uint8Array(2)));
+      const tokenId = `KBR-${String(seq).padStart(6, "0")}-${suffix}`;
+
+      const handle =
+        this.sql
+          .exec("SELECT handle FROM arcade_handles WHERE uid=?", uid)
+          .toArray()[0]?.handle || "Player-" + uid.slice(0, 6);
+
+      const payload = buildCanonicalNftPayload({
+        tokenId,
+        skin,
+        edition: nextEdition,
+        chestTier: sourceLabel,
+        ownerHandle: handle,
+        mintedAt: now,
+        origin,
+      });
+      const canonicalJson = JSON.stringify(payload);
+
+      this.sql.exec(
+        "INSERT INTO vault_nfts(token_id, skin_slug, edition, max_supply, rarity, chest_tier, owner_uid, owner_handle, minted_at, metadata_json, payload_sha256, signature_b64, pq_sig_b64, claimed_wallet) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        tokenId,
+        skin.slug,
+        nextEdition,
+        skin.maxSupply,
+        skin.rarity,
+        sourceLabel,
+        uid,
+        handle,
+        now,
+        canonicalJson,
+        "",
+        "",
+        "",
+        "",
+      );
+      return { ok: true, reserved: true, tokenId, skin, edition: nextEdition, handle, canonicalJson, payload };
+    });
+
+    if (!reserved.ok || reserved.alreadyOwned) return reserved;
+
+    const { payloadSha256, signatureB64, pqSigB64 } = await signCanonicalPayloadHybrid(
+      keys.edPrivateKey,
+      keys.pqSecretKey,
+      reserved.canonicalJson,
+    );
+    this.sql.exec(
+      "UPDATE vault_nfts SET payload_sha256=?, signature_b64=?, pq_sig_b64=? WHERE token_id=?",
+      payloadSha256,
+      signatureB64,
+      pqSigB64,
+      reserved.tokenId,
+    );
+
+    return {
+      ok: true,
+      minted: true,
+      nft: {
+        token_id: reserved.tokenId,
+        skin_slug: reserved.skin.slug,
+        skin_id: reserved.skin.id,
+        edition: reserved.edition,
+        max_supply: reserved.skin.maxSupply,
+        rarity: reserved.skin.rarity,
+        chest_tier: sourceLabel,
+        owner_handle: reserved.handle,
+        minted_at: now,
+        payload_sha256: payloadSha256,
+        signature_b64: signatureB64,
+        pq_sig_b64: pqSigB64,
+        claimed_wallet: "",
+        canonical_json: reserved.canonicalJson,
+        metadata: reserved.payload,
+      },
+    };
+  }
+  async _grantAchievements(uid, candidateIds, origin) {
+    const now = Date.now();
+    const res = this.ctx.storage.transactionSync(() => {
+      this._ensureWalletRow(uid, now);
+      const unlockedNow = [];
+      let bonusPts = 0;
+      for (const id of candidateIds) {
+        const spec = ACHIEVEMENT_BY_ID.get(id);
+        if (!spec) continue;
+        const exists = this.sql
+          .exec("SELECT 1 FROM vault_achievements WHERE uid=? AND ach_id=?", uid, id)
+          .toArray()[0];
+        if (!exists) {
+          this.sql.exec(
+            "INSERT INTO vault_achievements(uid, ach_id, unlocked_at) VALUES(?,?,?)",
+            uid,
+            id,
+            now,
+          );
+          unlockedNow.push({ ...spec, unlocked_at: now });
+          bonusPts += spec.rewardPoints;
+        }
+      }
+      if (bonusPts > 0) {
+        this.sql.exec(
+          "UPDATE vault_wallets SET points=points+?, lifetime_points=lifetime_points+?, updated=? WHERE uid=?",
+          bonusPts,
+          bonusPts,
+          now,
+          uid,
+        );
+      }
+      const totalUnlocked = this.sql
+        .exec("SELECT count(*) AS n FROM vault_achievements WHERE uid=?", uid)
+        .one().n;
+      const wallet = this.sql
+        .exec("SELECT points, lifetime_points FROM vault_wallets WHERE uid=?", uid)
+        .toArray()[0];
+      return { unlockedNow, bonusPts, totalUnlocked, wallet };
+    });
+
+    let glassNft = null;
+    if (res.totalUnlocked >= GLASS_UNLOCK_THRESHOLD) {
+      const minted = await this._mintExclusiveNft(
+        uid,
+        "crystal-glass",
+        "First 3 Achievements Reward",
+        origin,
+      );
+      if (minted.minted) glassNft = minted.nft;
+    }
+    return {
+      unlockedNow: res.unlockedNow,
+      achievementBonus: res.bonusPts,
+      totalUnlocked: res.totalUnlocked,
+      glassNft,
+      points: res.wallet.points,
+      lifetimePoints: res.wallet.lifetime_points,
+    };
+  }
+  async vaultGrantPlanPerk(uid, plan, origin) {
+    const minted = [];
+    if (plan === "monthly" || plan === "annual") {
+      const r = await this._mintExclusiveNft(
+        uid,
+        "genesis-patron",
+        "First Pro Subscriber Ever (1/1)",
+        origin,
+      );
+      if (r.minted) minted.push(r.nft);
+    } else if (plan === "founder") {
+      const r = await this._mintExclusiveNft(
+        uid,
+        "eternal-founder",
+        "Lifetime Supporter License",
+        origin,
+      );
+      if (r.minted) minted.push(r.nft);
+    }
+    return { ok: true, plan: plan || null, minted };
   }
   _ensureWalletRow(uid, now) {
     this.sql.exec(
@@ -382,6 +600,11 @@ export class Directory extends DurableObject {
         canonical_json: r.metadata_json,
         metadata: JSON.parse(r.metadata_json),
       }));
+    const achRows = this.sql
+      .exec("SELECT ach_id, unlocked_at FROM vault_achievements WHERE uid=? ORDER BY unlocked_at ASC", uid)
+      .toArray();
+    const unlockedAchievements = {};
+    for (const a of achRows) unlockedAchievements[a.ach_id] = a.unlocked_at;
     const catalog = this.vaultCatalog();
     return {
       handle: handleRow?.handle || "",
@@ -391,11 +614,12 @@ export class Directory extends DurableObject {
       equippedSkinId: SKIN_BY_SLUG.get(wallet.equipped_skin)?.id || 0,
       chestsOpened: wallet.chests_opened,
       guestMerged: Boolean(wallet.guest_merged),
+      unlockedAchievements,
       nfts,
       ...catalog,
     };
   }
-  vaultAward(uid, game, rawRunId, score, metric) {
+  async vaultAward(uid, game, rawRunId, score, metric, origin) {
     if (!VAULT_GAMES.has(game)) return { ok: false, error: "Invalid game" };
     const runId = cleanHandle(rawRunId).replace(/[^a-zA-Z0-9._:-]/g, "");
     if (!runId || runId.length < 4) return { ok: false, error: "Invalid runId" };
@@ -403,7 +627,7 @@ export class Directory extends DurableObject {
     if (earned <= 0) return { ok: true, awarded: 0, duplicate: false };
     const now = Date.now();
     const awardId = uid + ":" + game + ":" + runId;
-    return this.ctx.storage.transactionSync(() => {
+    const baseRes = this.ctx.storage.transactionSync(() => {
       const wallet = this._ensureWalletRow(uid, now);
       const exists = this.sql
         .exec("SELECT points FROM vault_awards WHERE award_id=?", awardId)
@@ -415,6 +639,8 @@ export class Directory extends DurableObject {
           duplicate: true,
           points: wallet.points,
           lifetimePoints: wallet.lifetime_points,
+          gamesPlayedCount: 0,
+          chestsOpened: wallet.chests_opened,
         };
       }
       // Rolling 60-second anti-abuse cap (max 8 runs / 1200 pts per minute per account)
@@ -432,6 +658,8 @@ export class Directory extends DurableObject {
           throttled: true,
           points: wallet.points,
           lifetimePoints: wallet.lifetime_points,
+          gamesPlayedCount: 0,
+          chestsOpened: wallet.chests_opened,
         };
       }
       const grant = Math.min(earned, 1200 - recent.pts);
@@ -453,37 +681,69 @@ export class Directory extends DurableObject {
         uid,
       );
       const updated = this.sql
-        .exec("SELECT points, lifetime_points FROM vault_wallets WHERE uid=?", uid)
+        .exec("SELECT points, lifetime_points, chests_opened FROM vault_wallets WHERE uid=?", uid)
         .toArray()[0];
+      const gamesPlayedCount = this.sql
+        .exec("SELECT count(DISTINCT game) AS n FROM vault_awards WHERE uid=?", uid)
+        .one().n;
       return {
         ok: true,
         awarded: grant,
         duplicate: false,
         points: updated.points,
         lifetimePoints: updated.lifetime_points,
+        gamesPlayedCount,
+        chestsOpened: updated.chests_opened,
       };
     });
+
+    if (baseRes.duplicate || baseRes.throttled) return baseRes;
+
+    const candidates = evaluateRunAchievements({
+      game,
+      score,
+      metric,
+      gamesPlayedCount: baseRes.gamesPlayedCount,
+      chestsOpened: baseRes.chestsOpened,
+    });
+    const ach = await this._grantAchievements(uid, candidates, origin);
+    return {
+      ok: true,
+      awarded: baseRes.awarded,
+      achievementBonus: ach.achievementBonus,
+      unlockedNow: ach.unlockedNow,
+      rewardNft: ach.glassNft,
+      duplicate: false,
+      points: ach.points,
+      lifetimePoints: ach.lifetimePoints,
+    };
   }
-  vaultMergeGuest(uid, rawGuestPoints) {
+  async vaultMergeGuest(uid, rawGuestPoints, rawGuestAchs, origin) {
     const pts = Math.max(0, Math.min(3000, Math.floor(Number(rawGuestPoints) || 0)));
+    const validAchs = Array.isArray(rawGuestAchs)
+      ? rawGuestAchs.filter((id) => typeof id === "string" && ACHIEVEMENT_BY_ID.has(id)).slice(0, 6)
+      : [];
     const now = Date.now();
-    return this.ctx.storage.transactionSync(() => {
+    const baseRes = this.ctx.storage.transactionSync(() => {
       const wallet = this._ensureWalletRow(uid, now);
-      if (wallet.guest_merged || pts <= 0) {
+      if (wallet.guest_merged) {
         return {
           ok: true,
           merged: 0,
           points: wallet.points,
           lifetimePoints: wallet.lifetime_points,
+          alreadyMerged: true,
         };
       }
-      this.sql.exec(
-        "UPDATE vault_wallets SET points=points+?, lifetime_points=lifetime_points+?, guest_merged=1, updated=? WHERE uid=?",
-        pts,
-        pts,
-        now,
-        uid,
-      );
+      if (pts > 0 || validAchs.length > 0) {
+        this.sql.exec(
+          "UPDATE vault_wallets SET points=points+?, lifetime_points=lifetime_points+?, guest_merged=1, updated=? WHERE uid=?",
+          pts,
+          pts,
+          now,
+          uid,
+        );
+      }
       const updated = this.sql
         .exec("SELECT points, lifetime_points FROM vault_wallets WHERE uid=?", uid)
         .toArray()[0];
@@ -492,8 +752,22 @@ export class Directory extends DurableObject {
         merged: pts,
         points: updated.points,
         lifetimePoints: updated.lifetime_points,
+        alreadyMerged: false,
       };
     });
+
+    if (!baseRes.alreadyMerged && validAchs.length > 0) {
+      const ach = await this._grantAchievements(uid, validAchs, origin);
+      return {
+        ok: true,
+        merged: baseRes.merged,
+        unlockedNow: ach.unlockedNow,
+        rewardNft: ach.glassNft,
+        points: ach.points,
+        lifetimePoints: ach.lifetimePoints,
+      };
+    }
+    return baseRes;
   }
   async vaultOpenChest(uid, chestId, origin) {
     const chest = CHEST_TIERS[chestId];
@@ -617,12 +891,26 @@ export class Directory extends DurableObject {
       reserved.tokenId,
     );
 
+    const ach =
+      reserved.wallet.chests_opened >= 3
+        ? await this._grantAchievements(uid, ["chest_3"], origin)
+        : {
+            unlockedNow: [],
+            achievementBonus: 0,
+            glassNft: null,
+            points: reserved.wallet.points,
+            lifetimePoints: reserved.wallet.lifetime_points,
+          };
+
     return {
       ok: true,
       duplicate: reserved.duplicate,
       bonusPoints: reserved.bonusPoints,
-      points: reserved.wallet.points,
-      lifetimePoints: reserved.wallet.lifetime_points,
+      achievementBonus: ach.achievementBonus,
+      unlockedNow: ach.unlockedNow,
+      rewardNft: ach.glassNft,
+      points: ach.points,
+      lifetimePoints: ach.lifetimePoints,
       chestsOpened: reserved.wallet.chests_opened,
       equippedSkin: reserved.wallet.equipped_skin,
       nft: {
@@ -1079,12 +1367,27 @@ async function handle(req, env) {
     if (!account) return json({ error: "Sign in required" }, 401);
     const game = typeof body?.game === "string" ? body.game.toLowerCase() : "";
     const runId = typeof body?.runId === "string" ? body.runId : "";
-    const res = await directory.vaultAward(account.uid, game, runId, body?.score, body?.metric);
+    const res = await directory.vaultAward(account.uid, game, runId, body?.score, body?.metric, origin);
     return json(res, res.ok ? 200 : 400);
   }
   if (action === "vault/merge-guest") {
     if (!account) return json({ error: "Sign in required" }, 401);
-    return json(await directory.vaultMergeGuest(account.uid, body?.guestPoints));
+    return json(await directory.vaultMergeGuest(account.uid, body?.guestPoints, body?.guestAchievements, origin));
+  }
+  if (action === "vault/sync-perks") {
+    if (!account) return json({ error: "Sign in required" }, 401);
+    try {
+      const bill = await billing(env, env.HISTORY.getByName(account.uid), {
+        action: "restore",
+        uid: account.uid,
+      });
+      if (bill?.plan) {
+        return json(await directory.vaultGrantPlanPerk(account.uid, bill.plan, origin));
+      }
+      return json({ ok: true, plan: null, minted: [] });
+    } catch {
+      return json({ ok: true, plan: null, minted: [] });
+    }
   }
   if (action === "vault/open-chest") {
     if (!account) return json({ error: "Sign in required" }, 401);
@@ -1117,6 +1420,12 @@ async function handle(req, env) {
         env.HISTORY.getByName(account.uid),
         body,
       );
+      if (result?.plan && !result.error) {
+        try {
+          const perk = await directory.vaultGrantPlanPerk(account.uid, result.plan, origin);
+          if (perk?.minted?.length) result.mintedPerks = perk.minted;
+        } catch {}
+      }
       return json(result, result.error || 200);
     } catch {
       return json({}, 502);

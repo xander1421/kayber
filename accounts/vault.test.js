@@ -2,8 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   MEGA_SKINS,
+  SKIN_BY_SLUG,
   CHEST_TIERS,
+  ACHIEVEMENTS,
+  GLASS_UNLOCK_THRESHOLD,
   computePointsForRun,
+  evaluateRunAchievements,
   rollSkinForChest,
   buildCanonicalNftPayload,
   derivePqKeypairFromSeed,
@@ -137,4 +141,30 @@ test("wallet validation and collectible SVG card escaping work cleanly", () => {
   assert.ok(svg.includes("ML-DSA-65:"));
   assert.ok(svg.includes("POST-QUANTUM FIPS 204"));
   assert.ok(svg.includes("Alex&lt;&gt;&amp;"));
+});
+
+test("exclusive skins (Crystal Glass, Genesis Patron 1/1, Eternal Founder) never drop from random chests and achievements evaluate cleanly", () => {
+  assert.equal(SKIN_BY_SLUG.get("crystal-glass").id, 9);
+  assert.equal(SKIN_BY_SLUG.get("genesis-patron").id, 10);
+  assert.equal(SKIN_BY_SLUG.get("genesis-patron").maxSupply, 1);
+  assert.equal(SKIN_BY_SLUG.get("eternal-founder").id, 11);
+  assert.equal(GLASS_UNLOCK_THRESHOLD, 3);
+  assert.equal(ACHIEVEMENTS.length, 6);
+
+  for (let i = 0; i < 400; i++) {
+    const s = rollSkinForChest("singularity", {});
+    assert.ok(s.id >= 1 && s.id <= 8, "exclusive skins must not drop from chests");
+  }
+
+  const tetrisAchs = evaluateRunAchievements({ game: "tetris", score: 12000, metric: 30, gamesPlayedCount: 3, chestsOpened: 0 });
+  assert.ok(tetrisAchs.includes("first_run"));
+  assert.ok(tetrisAchs.includes("arcade_10k"));
+  assert.ok(tetrisAchs.includes("multi_3"));
+
+  const bowlAchs = evaluateRunAchievements({ game: "bowling", score: 170, metric: 3, gamesPlayedCount: 1, chestsOpened: 3 });
+  assert.ok(bowlAchs.includes("bowling_pro"));
+  assert.ok(bowlAchs.includes("chest_3"));
+
+  const kayberAchs = evaluateRunAchievements({ game: "kayber", score: 78, metric: 96, gamesPlayedCount: 1, chestsOpened: 0 });
+  assert.ok(kayberAchs.includes("kayber_60"));
 });

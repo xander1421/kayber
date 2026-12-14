@@ -91,12 +91,123 @@ export const MEGA_SKINS = [
     name: "Event Horizon Singularity",
     rarity: "Mythic",
     maxSupply: 100,
+    source: "chest",
     tagline: "Absorptive void core haloed by gold-to-teal relativistic photon fire.",
     palette: ["#06070a", "#10131a", "#ffaa5c", "#72bec0", "#fff4de"],
     accent: "#ffaa5c",
     secondary: "#72bec0",
   },
+  {
+    id: 9,
+    slug: "crystal-glass",
+    name: "Crystal Glass",
+    rarity: "Exclusive",
+    maxSupply: 0,
+    source: "achievements",
+    unlockHint: "Unlock your first 3 achievements to earn for free across all 5 games.",
+    tagline: "True refractive clear crystal glass with chromatic dispersion & icy Fresnel edges.",
+    palette: ["#0b131b", "#182838", "#e0f2fe", "#7dd3fc", "#ffffff"],
+    accent: "#bae6fd",
+    secondary: "#f0f9ff",
+  },
+  {
+    id: 10,
+    slug: "genesis-patron",
+    name: "Genesis Patron",
+    rarity: "One-of-One",
+    maxSupply: 1,
+    source: "first_subscription",
+    unlockHint: "Exclusive 1-of-1 minted only to the first person ever to buy a Kayber Pro subscription.",
+    tagline: "One-of-one liquid imperial platinum crowned with living solar-gold filigree.",
+    palette: ["#101116", "#232530", "#fde047", "#f8fafc", "#ffffff"],
+    accent: "#fde047",
+    secondary: "#f8fafc",
+  },
+  {
+    id: 11,
+    slug: "eternal-founder",
+    name: "Eternal Founder",
+    rarity: "Founder",
+    maxSupply: 0,
+    source: "lifetime_license",
+    unlockHint: "Minted exclusively for every Lifetime Supporter license holder.",
+    tagline: "Forged astral titanium enclosing a deep-space sapphire-gold starlight core.",
+    palette: ["#090b16", "#151a33", "#60a5fa", "#fbbf24", "#f8fafc"],
+    accent: "#60a5fa",
+    secondary: "#fbbf24",
+  },
 ];
+
+export const ACHIEVEMENTS = [
+  {
+    id: "first_run",
+    name: "First Blood",
+    description: "Complete your first game in Tetris 3D, Racing 3D, Snake 3D, Bowling 3D, or Kayber 3D.",
+    rewardPoints: 50,
+    icon: "⚡",
+  },
+  {
+    id: "arcade_10k",
+    name: "10K High Roller",
+    description: "Score 10,000+ in a single Tetris 3D, Racing 3D, or Snake 3D run.",
+    rewardPoints: 100,
+    icon: "🏆",
+  },
+  {
+    id: "bowling_pro",
+    name: "Alley Striker",
+    description: "Score 150+ or bowl 3+ strikes in a full 10-frame Bowling 3D game.",
+    rewardPoints: 100,
+    icon: "🎳",
+  },
+  {
+    id: "kayber_60",
+    name: "Velocity Typist",
+    description: "Finish a Kayber 3D typing lesson at 60+ WPM with 92%+ accuracy.",
+    rewardPoints: 100,
+    icon: "⌨",
+  },
+  {
+    id: "multi_3",
+    name: "Triple Threat",
+    description: "Finish runs across 3 different games on the site.",
+    rewardPoints: 120,
+    icon: "🎮",
+  },
+  {
+    id: "chest_3",
+    name: "Vault Breaker",
+    description: "Open 3 Mega Skin chests in the Vault.",
+    rewardPoints: 150,
+    icon: "⬡",
+  },
+];
+
+export const ACHIEVEMENT_BY_ID = new Map(ACHIEVEMENTS.map((a) => [a.id, a]));
+export const GLASS_UNLOCK_THRESHOLD = 3;
+
+export function evaluateRunAchievements({ game, score, metric, gamesPlayedCount, chestsOpened }) {
+  const earned = [];
+  const s = Math.floor(Number(score) || 0);
+  const m = Math.floor(Number(metric) || 0);
+  if (s > 0 || m > 0) earned.push("first_run");
+  if ((game === "tetris" || game === "racing" || game === "snake") && s >= 10000) {
+    earned.push("arcade_10k");
+  }
+  if (game === "bowling" && (s >= 150 || m >= 3)) {
+    earned.push("bowling_pro");
+  }
+  if (game === "kayber" && s >= 60 && m >= 92) {
+    earned.push("kayber_60");
+  }
+  if ((gamesPlayedCount || 0) >= 3) {
+    earned.push("multi_3");
+  }
+  if ((chestsOpened || 0) >= 3) {
+    earned.push("chest_3");
+  }
+  return earned;
+}
 
 export const SKIN_BY_SLUG = new Map(MEGA_SKINS.map((s) => [s.slug, s]));
 
@@ -166,9 +277,12 @@ export function rollSkinForChest(chestId, mintedBySlug) {
   const chest = CHEST_TIERS[chestId];
   if (!chest) throw Error("Unknown chest tier");
 
+  // Only chest-pool skins (ids 1..8) roll from chests; Exclusive / 1-of-1 / Founder skins are earned directly
+  const chestPool = MEGA_SKINS.filter((s) => !s.source || s.source === "chest");
+
   const availableByRarity = {};
   for (const rarity of RARITY_ORDER) {
-    availableByRarity[rarity] = MEGA_SKINS.filter((s) => {
+    availableByRarity[rarity] = chestPool.filter((s) => {
       if (s.rarity !== rarity) return false;
       if (s.maxSupply <= 0) return true;
       return (mintedBySlug[s.slug] || 0) < s.maxSupply;
@@ -185,8 +299,7 @@ export function rollSkinForChest(chestId, mintedBySlug) {
     }
   }
   if (totalW <= 0) {
-    // Fallback to any open-edition skin so chests never fail
-    const fallback = MEGA_SKINS.filter((s) => s.maxSupply <= 0);
+    const fallback = chestPool.filter((s) => s.maxSupply <= 0);
     return fallback[randomUint32() % fallback.length];
   }
 
@@ -259,6 +372,7 @@ export function buildCanonicalNftPayload({
       { trait_type: "Edition", value: edition },
       { trait_type: "Max Supply", value: skin.maxSupply > 0 ? skin.maxSupply : "Open" },
       { trait_type: "Chest", value: CHEST_TIERS[chestTier]?.name || chestTier },
+      { trait_type: "Acquisition", value: CHEST_TIERS[chestTier]?.name || chestTier },
       { trait_type: "Cryptography", value: "Post-Quantum FIPS 204 ML-DSA-65 + Ed25519" },
       { trait_type: "Games", value: "Tetris 3D, Racing 3D, Snake 3D, Bowling 3D, Kayber 3D" },
     ],
