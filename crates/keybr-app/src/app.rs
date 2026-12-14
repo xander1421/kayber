@@ -1817,28 +1817,48 @@ impl eframe::App for KeybrApp {
                 };
 
                 centered_column(ui, SHELL_MAX_W, |ui| {
+                    let draw_brand = |ui: &mut egui::Ui, page: &mut Page, font_size: f32, with_studio: bool| {
+                        let resp = ui
+                            .scope_builder(
+                                egui::UiBuilder::new().sense(egui::Sense::click()),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = if with_studio { 10.0 } else { 8.0 };
+                                        paint_identicon(
+                                            ui,
+                                            &self.profile.settings.player_name,
+                                            18.0,
+                                            palette,
+                                            nav_alpha_scale,
+                                        );
+                                        ui.label(
+                                            RichText::new("Kayber")
+                                                .font(ui_semibold(font_size))
+                                                .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
+                                        );
+                                        if with_studio {
+                                            ui.label(
+                                                RichText::new("STUDIO")
+                                                    .font(mono_medium(10.0))
+                                                    .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
+                                            );
+                                        }
+                                    });
+                                },
+                            )
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Go to Practice");
+                        if resp.clicked() {
+                            *page = Page::Practice;
+                        }
+                    };
                     if !compact_nav {
                         let panel_bottom = ui.max_rect().bottom();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            paint_identicon(
-                                ui,
-                                &self.profile.settings.player_name,
-                                18.0,
-                                palette,
-                                nav_alpha_scale,
-                            );
-                            ui.label(
-                                RichText::new("Kayber")
-                                    .font(ui_semibold(14.0))
-                                    .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
-                            );
+                            draw_brand(ui, &mut self.page, 14.0, show_studio);
                             if show_studio {
-                                ui.label(
-                                    RichText::new("STUDIO")
-                                        .font(mono_medium(10.0))
-                                        .color(scale_alpha(palette.text_muted, nav_alpha_scale)),
-                                );
                                 ui.add_space(20.0);
                             } else {
                                 ui.add_space(6.0);
@@ -1856,18 +1876,7 @@ impl eframe::App for KeybrApp {
                     } else {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            paint_identicon(
-                                ui,
-                                &self.profile.settings.player_name,
-                                18.0,
-                                palette,
-                                nav_alpha_scale,
-                            );
-                            ui.label(
-                                RichText::new("Kayber")
-                                    .font(ui_semibold(13.5))
-                                    .color(scale_alpha(palette.text_primary, nav_alpha_scale)),
-                            );
+                            draw_brand(ui, &mut self.page, 13.5, false);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 draw_right_controls(
                                     ui,

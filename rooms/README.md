@@ -2,7 +2,7 @@
 
 ## Hosted rooms
 
-Open [Race](https://www.alexpruteanu.cloud/kayber/#race). Create a private room and copy the link. Anyone with the link may join while the lobby is open. The first connected player hosts. When that player disconnects the next connected player becomes host. The host can start with 2–10 racers and choose a rematch after the round. Find opponent pairs two people in the public queue. Bots and ghost races remain available offline.
+Open [Race](https://www.alexpruteanu.cloud/kayber/#race). Create a private room (with an optional password) and share the visible room link. Anyone with the link (and password, if set) may join while the lobby is open. Passwords are sent only over the encrypted connection, never in the URL, and stored as salted SHA-256 hashes. The first connected player hosts and can set/change/remove the room password, remove (kick) racers, ban racers (by browser token and non-loopback IP), and unban racers. When that player disconnects the next connected player becomes host. The host can start with 2–10 racers and choose a rematch after the round. Find opponent pairs two people in the public queue. Bots and ghost races remain available offline.
 
 The web app uses one WebSocket per active room. Matchmaking uses a separate short connection. The JavaScript poll function reads memory and makes no HTTP request. The server chooses a passage and starts after 3.5 seconds. Race duration is limited to 180 seconds. Correct mistakes to advance. The client reports positions, not text. Server arrival determines finish order. Network latency matters. This is casual scoring, with no identity verification or proof of typing. A disconnect removes the racer from the room including results.
 
@@ -183,3 +183,51 @@ The 50,000-client run used two game workers and a dedicated UDP thread. The shar
 | 50,000 | 72.48 CPU s | 3,536 MiB | 21.78 ms | 13.32 s | 3,000,000 / 3,000,000 | 50,000 |
 
 A heap sample showed allocations in WebTransport drivers, QUIC connection state and packet buffers. Disabling segmentation offload avoids reserving a multi-packet buffer for small messages on every connection. With 50,000 clients, peak server memory was about 72 KiB per racer. Client memory is separate. The previous 50,000-client two-worker run experienced swapping and receive drops, so these runs cannot isolate how much latency improvement came from each change. Neither run predicts internet latency or guarantees future delivery.
+
+#### Sharded sans-IO QUIC & 100k Streamer-vs-Chat PvP (version 4)
+
+The standalone server in `rooms/quic` replaces `wtransport`, `quinn` and Tokio's per-connection tasks with a shared-nothing, thread-per-core sans-IO `quinn-proto` + `wtransport-proto` engine:
+
+- **Kernel QUIC DCID sharding**: Each worker thread binds its own `SO_REUSEPORT` UDP socket (4 MiB RX/TX buffers per shard) and installs an unprivileged 13-instruction `SO_ATTACH_REUSEPORT_CBPF` filter routing short-header (`pkt[1] % shards`) and long-header (`pkt[6] % shards`) QUIC packets straight to the owning shard via custom `ShardCidGenerator` connection IDs.
+- **Batched I/O & zero tasks**: Each shard runs `epoll` + `recvmmsg`/`sendmmsg` (64-packet batches) over a pre-sized `Slab` and lazy min-heap timer with zero per-connection Tokio tasks, channels or mutexes.
+- **Post-handshake TLS eviction**: `SlimTlsSession` uses `aws-lc-rs` (X25519 + AES-128-GCM preferred, `send_tls13_tickets = 0`) and drops `rustls::quic::ServerConnection` immediately after handshake completion while retaining `rustls::quic::Secrets` for RFC 9001 key updates.
+- **Lock-free O(1) ranking**: Each shard writes only its own cache-line-aligned `[AtomicU32; 256]` position counts. A triple-buffered L1-resident `RankSnapshot` supplies O(1) rank lookups and a 32-bin crowd wave histogram without locking the hot path.
+- **Live Streamer PvP (version 4)**: `Host stream race (100k)` connects to `stream/host` (open locally; requires `KAYBER_STREAM_KEY` when `KAYBER_CERT` is set), mints a `#stream=<16-hex>` viewer invite, supports multi-round Start/Rematch (`0xFF`) without reconnecting viewers, echoes live Streamer position in 10-byte v4 replies (You / Streamer / Leader cars + Beat-the-Streamer HUD) and streams 48-byte (`0xFE`) 10 Hz Crowd Wave Telemetry to the streamer's OBS `StreamBoard`.
+
+Verified release loopback runs on the same Ryzen 7 5800X host (8 server shards, separate real encrypted QUIC/TLS 1.3/HTTP3 client process, zero swap, 100% ordered echoes and unique finishes, 0 failures):
+
+| Test | Server RSS (`VmHWM`) | Active CPU | Echo latency (mean / p50 / p95 / p99) | p95 join | Ordered echoes | Unique finishes |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| 20,000 v3 @ 1 Hz (10 s) | 369 MiB (18.9 KiB/racer) | 0.54 cores | 0.98 / 0.79 / 2.36 / 4.95 ms | 0.78 s | 200,000 / 200,000 | 20,000 |
+| 50,000 v3 @ 1 Hz (60 s) | 906 MiB (18.5 KiB/racer) | 1.22 cores | 1.13 / 0.75 / 1.65 / 5.31 ms | 3.53 s | 3,000,000 / 3,000,000 | 50,000 |
+| 50,000 v4 PvP @ 2 Hz (500 ms, 100k upd/s) | 907 MiB (18.6 KiB/racer) | 2.06 cores | 0.96 / 0.85 / 1.76 / 2.36 ms | 2.06 s | 1,000,000 / 1,000,000 | 50,000 |
+| 100,000 v4 PvP @ 1 Hz (30 s, 100k upd/s) | 1,804 MiB (18.5 KiB/racer) | 2.15 cores | 1.05 / 0.87 / 1.82 / 4.96 ms | 4.40 s | 3,000,000 / 3,000,000 | 100,000 |
+| 100,000 v4 PvP @ 2 Hz (6 s, 200k upd/s) | 1,814 MiB (18.6 KiB/racer) | 4.40 cores | 118.03 / 55.28 / 525.98 / 1,338 ms | 4.17 s | 1,200,000 / 1,200,000 | 100,000 |
+
+At 100,000 connections, lobby idle CPU measured 0.16 cores. The 200k updates/s run shared the 8 physical cores with the 100,000-client generator (4.40 server cores + ~4.4 client cores); real internet latency, packet loss, NIC PPS and bandwidth remain unverified on a remote host. Run the 100k Streamer PvP benchmark locally with:
+
+```sh
+RACERS=100000 RACE_UPDATES=30 STREAMER_PVP=1 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture
+```
+
+#### Sub-50 MiB server RSS: Extracted-AEAD TLS 1.3 WebSocket (`wss.rs`)
+
+Because `quinn_proto::Connection` alone occupies ~18.5 KiB per connection (1.76 GiB for 100k players), `kayber-rooms` also runs a thread-per-core `epoll` + TLS 1.3 binary WebSocket server on TCP (`KAYBER_WSS_ADDR`, defaulting to the same host:port on TCP alongside UDP WebTransport) using `rustls::ServerConnection::dangerous_extract_secrets()`. Immediately after the TLS 1.3 + HTTP 101 Upgrade finishes, the server drops `rustls::ServerConnection` completely and stores only a 112-byte `LiveConn` (72 bytes of raw AES-128-GCM key/IV/seq expanded on the stack via `aws-lc-rs` AES-NI + 40 bytes of fd/slot/race state). Browsers use this automatically via `data-race-wss="wss://..."` or when `WebTransport` is unavailable (Safari/iOS/UDP-blocked networks).
+
+Verified 100,000-racer real encrypted TLS 1.3 + WebSocket loopback run on the same Ryzen 7 5800X host (8 shards, separate real encrypted client process):
+
+| Test | Server `VmRSS` / `VmHWM` | Kernel `SUnreclaim` delta (server + client, 200k sockets) | Active CPU | Echo latency (mean / p50 / p95 / p99) | Ordered echoes | Finishes / Fails |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| 100,000 v4 PvP WSS @ 1 Hz (10 s) | **18.63 MiB** / **22.21 MiB** (195 B/user) | 587 MiB (~293 MiB server TCP slab) | **0.85 cores** | **0.80 / 0.75 / 1.50 / 1.93 ms** | 1,000,000 / 1,000,000 | 100,000 / 0 |
+
+```sh
+RACERS=100000 RACE_UPDATES=10 STREAMER_PVP=1 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_wss_audience -- --ignored --nocapture
+```
+
+#### AI Model Typing Bench (Team AGY vs Team Claude)
+
+`rooms/bench/typing-bench.mjs` races real streaming models from Team AGY (`gemini-4-hydrogen-low`, `gemini-4-carbon-low`, `gemini-4-neon-low`) against Team Claude (`claude-sonnet-5-5-low`, `claude-opus-5-5-low`, `claude-sonnet-5-5-medium`) in parallel over pinned TLS 1.3 binary WebSockets against `kayber-rooms`, validating every streamed character strictly against Kayber's passage:
+
+```sh
+node rooms/bench/typing-bench.mjs --squad 2 --rounds 1
+```

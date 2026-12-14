@@ -11,8 +11,52 @@
     sentAt,
     pacedAt,
     queuedAt,
-    acknowledged;
+    acknowledged,
+    activeStreamId = "",
+    authTarget = "",
+    bannedList = [],
+    fallbackCid = "";
   const invite = () => location.hash.match(/^#room=([a-f0-9]{32})$/)?.[1];
+  const streamInvite = () => location.hash.match(/^#stream=([a-f0-9]{16})$/)?.[1];
+  const textEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+  function utf8Bytes(str) {
+    if (!str) return new Uint8Array(0);
+    if (textEncoder) return textEncoder.encode(str);
+    return Uint8Array.from(str, (c) => c.charCodeAt(0) & 0xff);
+  }
+  function randomHex32() {
+    if (typeof crypto !== "undefined" && crypto.randomUUID)
+      return crypto.randomUUID().replaceAll("-", "");
+    let s = "";
+    for (let i = 0; i < 32; i++) s += Math.floor(Math.random() * 16).toString(16);
+    return s;
+  }
+  function clientIdHex() {
+    try {
+      if (typeof localStorage !== "undefined") {
+        let id = localStorage.getItem("kayber-client-id");
+        if (!/^[a-f0-9]{32}$/.test(id || "")) {
+          id = randomHex32();
+          localStorage.setItem("kayber-client-id", id);
+        }
+        return id;
+      }
+    } catch {}
+    return (fallbackCid ||= randomHex32());
+  }
+  function buildAuthHello(innerHello, password) {
+    const cidHex = clientIdHex();
+    const pwBytes = utf8Bytes(password);
+    if (pwBytes.length > 64) throw Error("Password must be 64 bytes or fewer.");
+    const out = new Uint8Array(19 + pwBytes.length);
+    out[0] = 5;
+    out[1] = innerHello;
+    for (let i = 0; i < 16; i++)
+      out[2 + i] = parseInt(cidHex.slice(i * 2, i * 2 + 2), 16);
+    out[18] = pwBytes.length;
+    out.set(pwBytes, 19);
+    return out;
+  }
   // A configured HTTPS endpoint uses WebTransport only. Development pins are loopback-only.
   const pin =
     ["127.0.0.1", "localhost"].includes(location.hostname) &&
@@ -20,6 +64,12 @@
   const quic = pin
     ? "https://127.0.0.1:4433/"
     : document.documentElement.dataset.raceH3;
+  const wssBase =
+    document.documentElement.dataset.raceWss ||
+    (!pin && quic && typeof WebTransport === "undefined"
+      ? quic.replace(/^https:/, "wss:")
+      : "");
+  const nativeRace = !!(quic || wssBase);
   const textDecoder = new TextDecoder("utf-8", { fatal: true });
   // The reliable stream can split a frame anywhere, including its length prefix.
   function decodeState(bytes, previous) {
@@ -27,7 +77,7 @@
     const [round, flags, me, count] = bytes;
     const event = !!(flags & 2);
     let offset = event ? 18 : 10;
-    if (flags > 3 || !count || count > 10 || bytes.length < offset + count * 6)
+    if (flags > 7 || !count || count > 10 || bytes.length < offset + count * 6)
       throw Error("Invalid race frame");
     const players = [];
     for (let i = 0; i < count; i++, offset += 6) {
@@ -42,7 +92,7 @@
       : previous?.round === round ? previous.text : "";
     if (round && !text) throw Error("Missing passage");
     const state = {
-      round, ended: !!(flags & 1), me, players, text,
+      round, ended: !!(flags & 1), locked: !!(flags & 4), me, players, text,
       serial: view.getUint16(4, true), elapsed: view.getInt32(6, true),
     };
     if (event) {
@@ -57,7 +107,10 @@
     sequence = 0;
     samples = [];
     timing = "";
-    constructor(id) {
+    constructor(id, password = "") {
+      this.isStream = id.startsWith("stream/");
+      this.isEvent = id.startsWith("event/");
+      this.password = password;
       this.open(id).catch(() => this.close("HTTP/3 connection unavailable."));
     }
     async open(id) {
@@ -79,7 +132,18 @@
       this.control = control.writable.getWriter();
       this.progress = session.datagrams.writable.getWriter();
       this.helloStarted = true;
-      await this.control.write(Uint8Array.of(id.startsWith("event/") ? 3 : 2));
+      const hello =
+        this.isStream || (this.isEvent && id.includes("?host="))
+          ? 4
+          : this.isEvent
+            ? 3
+            : 2;
+      const useAuth =
+        (!this.isEvent && !this.isStream && id !== "match") ||
+        (this.isStream && !!this.password);
+      await this.control.write(
+        useAuth ? buildAuthHello(hello, this.password) : Uint8Array.of(hello),
+      );
       if (this.readyState === 3) return;
       this.readyState = 1;
       this.readProgress(session.datagrams.readable.getReader()).catch(() =>
@@ -98,9 +162,47 @@
         }
         while (data.length >= 2) {
           const size = data[0] + 256 * data[1];
-          const echo = size === 8 && this.state?.crowd;
-          if (!echo && (size < 10 || size > 512)) throw Error("Invalid race frame length");
+          const echo = (size === 8 || size === 10) && this.state?.crowd;
+          const telemetry = size === 48 && data.length >= 3 && data[2] === 0xfe;
+          const notice =
+            size >= 3 && data.length >= 4 && data[2] === 0xfd && data[3] === 0xfd;
+          const banList =
+            size >= 3 && data.length >= 4 && data[2] === 0xfd && data[3] === 0xfc;
+          if (!echo && !telemetry && !notice && !banList && (size < 10 || size > 512))
+            throw Error("Invalid race frame length");
           if (data.length < size + 2) break;
+          if (notice) {
+            const code = data[4];
+            const reason = textDecoder.decode(data.subarray(5, size + 2));
+            this.onnotice?.({ code, status: reason });
+            this.close(reason);
+            return;
+          }
+          if (banList) {
+            const count = data[4];
+            const list = [];
+            for (let i = 0; i < count && 5 + i * 2 + 1 < size + 2; i++) {
+              list.push({ id: data[5 + i * 2], seat: data[6 + i * 2] });
+            }
+            this.onbans?.(list);
+            data = data.subarray(size + 2);
+            continue;
+          }
+          if (telemetry) {
+            const view = new DataView(data.buffer, data.byteOffset + 2, 48);
+            this.ontelemetry?.({
+              ended: !!(data[3] & 1),
+              streamerFinished: !!(data[3] & 2),
+              crowd: view.getUint32(2, true),
+              finished: view.getUint32(6, true),
+              beatingStreamer: view.getUint32(10, true),
+              leader: data[16],
+              median: data[17],
+              wave: Array.from(data.subarray(18, 50)),
+            });
+            data = data.subarray(50);
+            continue;
+          }
           if (echo) {
             // Only ordered replies can measure a round trip. Idle datagrams
             // may overtake them or contain the same position.
@@ -111,8 +213,8 @@
               const reply = Math.round(performance.now() - sample.sent);
               this.timing = `Round trip ${reply} ms · Queued ${sample.wait} ms`;
             }
-            this.applyProgress(data.subarray(2, 10));
-            data = data.subarray(10);
+            this.applyProgress(data.subarray(2, size + 2));
+            data = data.subarray(size + 2);
             continue;
           }
           this.at = performance.now();
@@ -135,7 +237,11 @@
       const state = this.state;
       if (!state || state.ended) return;
       const event = !!state.crowd;
-      if (event ? value.length !== 8 : value.length !== 13 || value[0] !== state.round)
+      if (
+        event
+          ? value.length !== 8 && value.length !== 10
+          : value.length !== 13 || value[0] !== state.round
+      )
         return;
       const serial = event ? value[0] | ((value[1] & 63) << 8) : value[1] | (value[2] << 8);
       if (serial <= state.serial) return;
@@ -143,9 +249,16 @@
       if (event) {
         state.place = value[4] | (value[5] << 8) | ((value[1] & 64) << 10);
         state.crowd = value[6] | (value[7] << 8) | ((value[1] & 128) << 9);
+        for (const p of state.players) {
+          if (p.finish) continue;
+          if (p.id === state.me) p.pos = value[2];
+          else if (p.id === 2) p.pos = value[3];
+          else if (p.id === 3 && value.length === 10) p.pos = value[8];
+        }
+      } else {
+        for (const p of state.players)
+          if (!p.finish) p.pos = value[p.id + 2];
       }
-      for (const p of state.players)
-        if (!p.finish) p.pos = value[p.id + (event ? 1 : 2)];
       this.onmessage({
         data: { ...state, elapsed: state.elapsed + performance.now() - this.at },
         delta: value,
@@ -153,9 +266,24 @@
     }
     send(msg, pos, sent, wait) {
       let write;
-      if (msg === "start") write = this.control.write(Uint8Array.of(2));
-      else if (this.state.crowd) {
-        // Single scheduled round. The passage length marks the finish.
+      if (msg === "start")
+        write = this.control.write(Uint8Array.of(this.state?.crowd ? 255 : 2));
+      else if (msg === "kick")
+        write = this.control.write(Uint8Array.of(4, pos & 0xff));
+      else if (msg === "ban")
+        write = this.control.write(Uint8Array.of(5, pos & 0xff));
+      else if (msg === "unban")
+        write = this.control.write(Uint8Array.of(7, pos & 0xff));
+      else if (msg === "setPassword") {
+        const pwBytes = utf8Bytes(pos || "");
+        if (pwBytes.length > 64) return;
+        const buf = new Uint8Array(2 + pwBytes.length);
+        buf[0] = this.state?.crowd ? 0xfd : 6;
+        buf[1] = pwBytes.length;
+        buf.set(pwBytes, 2);
+        write = this.control.write(buf);
+      } else if (this.state.crowd) {
+        // The passage length marks the finish on reliable crowd streams.
         if (pos !== this.state.text.length) {
           // Bound outstanding samples on a stalled connection.
           if (this.samples.length === 32) this.samples.shift();
@@ -177,6 +305,112 @@
       this.onclose?.({ reason });
     }
   }
+  // Extracted-AEAD TLS 1.3 binary WebSocket transport (<50 MiB server RSS at 100k users).
+  class WssRoom {
+    readyState = 0;
+    samples = [];
+    timing = "";
+    constructor(id, password = "") {
+      this.isStream = id.startsWith("stream/");
+      this.isEvent = id.startsWith("event/");
+      this.password = password;
+      const ws = (this.ws = new WebSocket(wssBase + id));
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        if (this.readyState === 3) return;
+        this.helloStarted = true;
+        this.readyState = 1;
+        const hello = this.isStream || (this.isEvent && id.includes("?host=")) ? 4 : 3;
+        ws.send(
+          this.isStream && this.password
+            ? buildAuthHello(hello, this.password)
+            : Uint8Array.of(hello),
+        );
+      };
+      ws.onmessage = ({ data: raw }) => {
+        const data = new Uint8Array(raw);
+        if (data.length < 2) return;
+        const size = data[0] + 256 * data[1];
+        if (data.length < size + 2) return;
+        if (size >= 3 && data[2] === 0xfd && data[3] === 0xfd) {
+          const code = data[4];
+          const reason = textDecoder.decode(data.subarray(5, size + 2));
+          this.onnotice?.({ code, status: reason });
+          this.close(reason);
+          return;
+        }
+        if (size === 48 && data[2] === 0xfe) {
+          const view = new DataView(data.buffer, data.byteOffset + 2, 48);
+          this.ontelemetry?.({
+            ended: !!(data[3] & 1),
+            streamerFinished: !!(data[3] & 2),
+            crowd: view.getUint32(2, true),
+            finished: view.getUint32(6, true),
+            beatingStreamer: view.getUint32(10, true),
+            leader: data[16],
+            median: data[17],
+            wave: Array.from(data.subarray(18, 50)),
+          });
+          return;
+        }
+        if ((size === 8 || size === 10) && this.state?.crowd) {
+          const index = this.samples.findIndex((s) => s.pos === data[4]);
+          if (index >= 0) {
+            const sample = this.samples[index];
+            this.samples.splice(0, index + 1);
+            this.timing = `Round trip ${Math.round(performance.now() - sample.sent)} ms · Queued ${sample.wait} ms`;
+          }
+          const value = data.subarray(2, size + 2);
+          const serial = value[0] | ((value[1] & 63) << 8);
+          if (serial <= this.state.serial) return;
+          this.state.serial = serial;
+          this.state.place = value[4] | (value[5] << 8) | ((value[1] & 64) << 10);
+          this.state.crowd = value[6] | (value[7] << 8) | ((value[1] & 128) << 9);
+          for (const p of this.state.players) {
+            if (p.finish) continue;
+            if (p.id === this.state.me) p.pos = value[2];
+            else if (p.id === 2) p.pos = value[3];
+            else if (p.id === 3 && size === 10) p.pos = value[8];
+          }
+          this.onmessage({
+            data: { ...this.state, elapsed: this.state.elapsed + performance.now() - this.at },
+            delta: value,
+          });
+          return;
+        }
+        this.at = performance.now();
+        this.state = decodeState(data.subarray(2, size + 2), this.state);
+        this.onmessage({ data: this.state });
+      };
+      ws.onclose = (e) => this.close(e.reason || "WSS race session closed.");
+      ws.onerror = () => this.close("WSS race connection unavailable.");
+    }
+    send(msg, pos, sent, wait) {
+      if (this.readyState !== 1) return;
+      if (msg === "start") this.ws.send(Uint8Array.of(255));
+      else if (msg === "setPassword") {
+        const pwBytes = utf8Bytes(pos || "");
+        if (pwBytes.length > 64) return;
+        const buf = new Uint8Array(2 + pwBytes.length);
+        buf[0] = 0xfd;
+        buf[1] = pwBytes.length;
+        buf.set(pwBytes, 2);
+        this.ws.send(buf);
+      } else {
+        if (pos !== this.state.text.length) {
+          if (this.samples.length === 32) this.samples.shift();
+          this.samples.push({ pos, sent, wait });
+        }
+        this.ws.send(Uint8Array.of(pos));
+      }
+    }
+    close(reason) {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.ws?.close();
+      this.onclose?.({ reason });
+    }
+  }
   // Mirror the host's own snapshots. OBS Window Capture never joins the room.
   class StreamBoard {
     history = [];
@@ -184,6 +418,81 @@
     rounds = 3;
     titleText = "";
     accent = "#5ed5c4";
+    telemetry = null;
+    updateCrowd(state, telem) {
+      this.telemetry = telem;
+      this.crowdMode = true;
+      this.live = {
+        round: state.round,
+        length: state.round ? state.text.length : 1,
+        ms: Math.max(0, Math.min(180000, Math.round(state.elapsed || 0))),
+        ended: state.ended,
+        players: state.players,
+        crowd: telem?.crowd ?? state.crowd ?? 1,
+        place: state.place || 0,
+      };
+      this.render();
+    }
+    crowdSvg() {
+      const r = this.live;
+      const t = this.telemetry || {
+        crowd: r.crowd,
+        finished: 0,
+        beatingStreamer: 0,
+        leader: 0,
+        median: 0,
+        wave: new Array(32).fill(0),
+      };
+      const title = this.titleText.trim() || "Kayber Stream Race";
+      const escaped = title
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+      const color = this.accent;
+      const me = r.players.find((p) => p.id === 3) || r.players[0] || { pos: 0, finish: 0 };
+      const len = Math.max(1, r.length);
+      const xOf = (pos) => (24 + (Math.min(pos, len) * 512) / len).toFixed(1);
+      const pct = t.crowd ? ((t.beatingStreamer * 100) / t.crowd).toFixed(1) : "0.0";
+      const phase = !r.round ? "Lobby" : r.ended ? "Results" : r.ms ? "Live PvP" : "Starting";
+      const wpm =
+        r.round && (me.finish || r.ms)
+          ? Math.round((me.pos * 12000) / (me.finish || r.ms)) + " wpm"
+          : "–";
+      const bars = t.wave
+        .map((v, i) => {
+          const h = Math.max(2, Math.round((v * 82) / 255));
+          return `<rect x="${24 + i * 16}" y="${190 - h}" width="13" height="${h}" rx="2" fill="${color}" fill-opacity="${v ? "0.45" : "0.12"}"/>`;
+        })
+        .join("");
+      const sx = xOf(me.pos);
+      const lx = xOf(t.leader);
+      const mx = xOf(t.median);
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 250" font-family="system-ui, sans-serif" font-size="14" fill="#f6f7fa">
+        <title>${escaped} · ${phase}</title>
+        <rect width="560" height="250" fill="#14161b"/>
+        <text x="20" y="30" font-weight="700" font-size="19">${escaped}</text>
+        <text x="540" y="30" fill="${color}" text-anchor="end">${phase} · Round ${r.round || "–"}</text>
+        <g font-size="12" fill="#abb3c2">
+          <text x="24" y="60">RACERS</text>
+          <text x="196" y="60">BEATING STREAMER</text>
+          <text x="396" y="60">STREAMER PACE</text>
+        </g>
+        <g font-size="22" font-weight="700">
+          <text x="24" y="86">${t.crowd.toLocaleString("en-US")}</text>
+          <text x="196" y="86" fill="#ffa15d">${t.beatingStreamer.toLocaleString("en-US")} <tspan font-size="13" fill="#abb3c2">(${pct}%)</tspan></text>
+          <text x="396" y="86" fill="${color}">${wpm}</text>
+        </g>
+        ${bars}
+        <line x1="${mx}" y1="104" x2="${mx}" y2="196" stroke="#7d8699" stroke-dasharray="3 3" stroke-width="1.5"/>
+        <line x1="${lx}" y1="104" x2="${lx}" y2="196" stroke="#f4c44f" stroke-width="2.5"/>
+        <line x1="${sx}" y1="100" x2="${sx}" y2="200" stroke="${color}" stroke-width="3"/>
+        <g font-size="12" fill="#cfd6e3">
+          <text x="24" y="222" fill="${color}">■ Streamer (#${(t.beatingStreamer + 1).toLocaleString("en-US")})</text>
+          <text x="210" y="222" fill="#f4c44f">■ Leader (${Math.round((t.leader * 100) / len)}%)</text>
+          <text x="370" y="222" fill="#9ca5b5">┊ Median · ${t.finished.toLocaleString("en-US")} finished</text>
+        </g>
+      </svg>`;
+    }
     update(state) {
       if (
         !Number.isInteger(state.round) ||
@@ -423,11 +732,15 @@
 
     render() {
       if (!this.doc?.defaultView || this.win.closed) return;
-      this.doc.querySelector("main").innerHTML = this.svg(this.live);
+      this.doc.querySelector("main").innerHTML = this.crowdMode
+        ? this.crowdSvg()
+        : this.svg(this.live);
       this.doc.querySelector("#rounds").disabled =
-        this.history.length > 0 || (this.live.round > 0 && !this.live.ended);
+        this.crowdMode ||
+        this.history.length > 0 ||
+        (this.live.round > 0 && !this.live.ended);
       for (const button of this.doc.querySelectorAll("#save,#results,#reset"))
-        button.disabled = !this.history.length;
+        button.disabled = this.crowdMode || !this.history.length;
     }
   }
 
@@ -438,25 +751,78 @@
   }
 
   window.addEventListener("pagehide", clearBoard);
-  function connect(id, retried = false) {
+  function connect(id, retried = false, password = "") {
     clearBoard();
     const previous = socket;
-    socket = quic ? new QuicRoom(id) : new WebSocket(endpoint + id);
+    const useWss =
+      wssBase && (id.startsWith("event/") || id.startsWith("stream/"));
+    const isWorkerPrivate =
+      !useWss && !quic && id !== "match" && !id.startsWith("event/") && !id.startsWith("stream/");
+    socket = useWss
+      ? new WssRoom(id, password)
+      : quic
+        ? new QuicRoom(id, password)
+        : new WebSocket(endpoint + id + (isWorkerPrivate ? "?v=2" : ""));
     previous?.close();
     const ws = socket;
+    if (isWorkerPrivate) {
+      ws.onopen = () => {
+        if (ws !== socket) return;
+        ws.send(JSON.stringify({ join: true, cid: clientIdHex(), pw: password || "" }));
+      };
+    }
     snapshot = null;
+    bannedList = [];
     round = position = acknowledged = 0;
     sentAt = pacedAt = -Infinity;
     queuedAt = null;
     status = id === "match" ? "Finding another racer…" : "Connecting…";
+    activeStreamId = id.startsWith("stream/") && id !== "stream/host" && !id.startsWith("stream/host?")
+      ? id.slice(7).split("?")[0]
+      : "";
     pendingDelta = null;
     pending = { status };
-    if (id !== "match" && !id.startsWith("event/"))
+    if (id !== "match" && !id.startsWith("event/") && !id.startsWith("stream/"))
       history.replaceState(null, "", "#room=" + id);
+    const handleNotice = ({ code, status: reason }) => {
+      if (ws !== socket) return;
+      ws.notice = { code, status: reason };
+      const needAuth = code === 1 || code === 2;
+      authTarget = needAuth ? id : "";
+      status = reason;
+      pendingDelta = null;
+      pending = needAuth ? { status: reason, auth_required: true } : { status: reason };
+    };
+    ws.onnotice = handleNotice;
+    ws.onbans = (list) => {
+      if (ws !== socket) return;
+      bannedList = list;
+      if (snapshot) {
+        snapshot = { ...snapshot, banned: bannedList };
+        pendingDelta = null;
+        pending = snapshot;
+      }
+    };
+    ws.ontelemetry = (telem) => {
+      if (ws !== socket || !snapshot) return;
+      if (telem.crowd > 0) snapshot.crowd = telem.crowd;
+      board ??= new StreamBoard();
+      board.updateCrowd(snapshot, telem);
+    };
     ws.onmessage = ({ data, delta }) => {
       if (ws !== socket) return;
       const state = typeof data === "string" ? JSON.parse(data) : data;
+      if (state.error) {
+        handleNotice({ code: state.error, status: state.status });
+        return;
+      }
       if (state.room) return connect(state.room);
+      authTarget = "";
+      if (state.crowd && state.me === 3 && state.round === 0 && /^[a-f0-9]{16}$/.test(state.text)) {
+        activeStreamId = state.text;
+        if (typeof history !== "undefined")
+          history.replaceState(null, "", "#stream=" + activeStreamId);
+      }
       if (round !== state.round) {
         round = state.round;
         position = 0;
@@ -465,20 +831,31 @@
       }
       acknowledged = state.players.find((p) => p.id === state.me).pos;
       status = "";
+      if (typeof data === "string") {
+        bannedList = Array.isArray(state.banned) ? state.banned : [];
+      } else if (!state.crowd && state.players[0]?.id === state.me) {
+        if (bannedList.length) state.banned = bannedList;
+      } else {
+        bannedList = [];
+      }
       // A delta must never displace a control frame the game has not polled yet.
       pendingDelta = !pending || pendingDelta ? delta : null;
       snapshot = pending = state;
       if (!state.crowd && state.players[0]?.id === state.me) {
         board ??= new StreamBoard();
         board.update(state);
+      } else if (state.crowd && state.me === 3) {
+        board ??= new StreamBoard();
+        board.updateCrowd(state, board.telemetry);
       }
     };
     ws.onclose = (e) => {
-      if (ws !== socket || (snapshot?.crowd && snapshot.ended)) return;
+      if (ws !== socket || (snapshot?.crowd && snapshot.ended && !ws.isStream)) return;
+      if (ws.notice) return;
       // Once the hello write starts the server may already have assigned
       // a permanent race slot, even if the browser never sees its reply.
-      if (quic && id.startsWith("event/") && !retried && !ws.helloStarted)
-        return connect(id, true);
+      if (quic && (id.startsWith("event/") || id.startsWith("stream/")) && !retried && !ws.helloStarted)
+        return connect(id, true, password);
       status =
         e.reason ||
         "Room unavailable or daily limit reached. Leave to race offline.";
@@ -490,28 +867,74 @@
   }
   window.kayberRoom = (action, pos) => {
     if (action === "timing") return socket?.timing ?? "";
+    if (action === "hasH3") return nativeRace ? "1" : "";
     if (action === "poll" || action === "pollBinary") {
       if (!pending) return action === "poll" ? "" : null;
       const data = action === "pollBinary" && pendingDelta ? pendingDelta : JSON.stringify(pending);
       pending = pendingDelta = null;
       return data;
     }
-    if (action === "create") connect(crypto.randomUUID().replaceAll("-", ""));
+    if (action === "create") {
+      const pw = typeof pos === "string" ? pos : "";
+      if (utf8Bytes(pw).length > 64) {
+        pending = { status: "Password must be 64 bytes or fewer." };
+        return "";
+      }
+      connect(randomHex32(), false, pw);
+    }
     if (action === "match") connect("match");
+    if (action === "hostStream") {
+      if (!nativeRace) {
+        pending = { status: "Stream races require a Kayber race server." };
+      } else {
+        const pw = typeof pos === "string" ? pos : "";
+        if (utf8Bytes(pw).length > 64) {
+          pending = { status: "Password must be 64 bytes or fewer." };
+          return "";
+        }
+        const key = sessionStorage.getItem("kayber-stream-key");
+        connect(key ? "stream/host?key=" + encodeURIComponent(key) : "stream/host", false, pw);
+      }
+    }
+    if (action === "unlock") {
+      const pw = typeof pos === "string" ? pos : "";
+      if (authTarget) {
+        if (utf8Bytes(pw).length > 64) {
+          pending = { status: "Password must be 64 bytes or fewer.", auth_required: true };
+          return "";
+        }
+        connect(authTarget, false, pw);
+      }
+    }
     if (action === "leave") {
       clearBoard();
       const old = socket;
       socket = snapshot = pending = pendingDelta = null;
+      activeStreamId = authTarget = "";
+      bannedList = [];
       old?.close();
       history.replaceState(null, "", location.pathname + location.search);
     }
     if (action === "start" && socket?.readyState === 1) socket.send("start");
+    if ((action === "kick" || action === "ban" || action === "unban") && socket?.readyState === 1) {
+      if (socket instanceof QuicRoom) socket.send(action, Number(pos) || 0);
+      else if (!(socket instanceof WssRoom)) socket.send(action + ":" + (Number(pos) || 0));
+    }
+    if (action === "setPassword" && socket?.readyState === 1) {
+      const pw = typeof pos === "string" ? pos : "";
+      if (utf8Bytes(pw).length > 64) return "";
+      if (socket instanceof QuicRoom || socket instanceof WssRoom)
+        socket.send("setPassword", pw);
+      else socket.send("pw:" + pw);
+    }
     if (action === "stream")
       return board?.open() ?? "Stream tools unavailable.";
     if (action === "link")
-      return invite()
-        ? location.origin + location.pathname + location.hash
-        : "";
+      return activeStreamId
+        ? location.origin + location.pathname + "#stream=" + activeStreamId
+        : invite()
+          ? location.origin + location.pathname + location.hash
+          : "";
     if (
       action === "progress" &&
       socket?.readyState === 1 &&
@@ -519,12 +942,18 @@
       !snapshot.ended
     ) {
       const now = performance.now();
-      // Target at most 50k submissions/s up to 50k entrants. Preserve the
-      // existing one-second limit above that and 200 ms in private rooms.
-      const interval = Math.max(200, Math.min(1000, Math.ceil((snapshot.crowd || 0) / 50)));
+      // Streamer updates at 10 Hz (100 ms) so all 100k viewers see smooth rival motion.
+      // Live v4 stream servers sustain 100k updates/s (200 ms up to 20k, 500 ms at 50k, 1000 ms at 100k).
+      // Legacy v3 scheduled events retain their 50k updates/s curve.
+      const interval =
+        snapshot.crowd && snapshot.me === 3
+          ? 100
+          : socket?.isStream
+            ? Math.max(200, Math.min(1000, Math.ceil((snapshot.crowd || 0) / 100)))
+            : Math.max(200, Math.min(1000, Math.ceil((snapshot.crowd || 0) / 50)));
       // Small events can bank one extra send while idle. Two quick keys
       // then go out immediately, with the same sustained rate as before.
-      const burst = snapshot.crowd && snapshot.crowd <= 10000;
+      const burst = snapshot.crowd && snapshot.crowd <= (socket?.isStream ? 20000 : 10000);
       const due = burst ? pacedAt : sentAt + interval;
       if (pos === position) queuedAt = null;
       else queuedAt ??= now;
@@ -534,7 +963,8 @@
           (now >= due || pos === snapshot.text.length)) ||
           (pos === position && now - sentAt >= interval * 2))
       ) {
-        if (quic) socket.send(round, pos, now, Math.round(now - (queuedAt ?? now)));
+        if (socket instanceof QuicRoom || socket instanceof WssRoom)
+          socket.send(round, pos, now, Math.round(now - (queuedAt ?? now)));
         else socket.send(round + ":" + pos);
         queuedAt = null;
         position = pos;
@@ -545,11 +975,15 @@
     return "";
   };
   function route() {
-    const event = location.hash.match(/^#event=(\d{10})$/);
+    const event = location.hash.match(/^#event=(\d{10})(?:&host=([\w-]+))?$/);
     if (event) {
-      if (quic) connect("event/" + event[1]);
+      if (nativeRace) connect("event/" + event[1] + (event[2] ? "?host=" + event[2] : ""));
       else
         pending = { status: "This host does not have an HTTP/3 event server." };
+    } else if (streamInvite()) {
+      if (nativeRace) connect("stream/" + streamInvite());
+      else
+        pending = { status: "This host does not have an HTTP/3 stream server." };
     } else if (invite()) connect(invite());
     else if (location.hash === "#race") pending = { open: true };
   }

@@ -166,6 +166,156 @@ const assert = require("node:assert/strict");
       pair.map((p) => wait(p, () => last().players?.length === 2)),
     );
     console.log("match OK");
+    // Live Streamer-vs-Crowd PvP (v4): host, viewer joins, OBS Crowd Wave, start, progress, finish, rematch.
+    await Promise.all(pair.map((p) => send(p, "leave")));
+    const streamer = pair[0];
+    await send(streamer, "hostStream");
+    await wait(streamer, () => last().crowd >= 1 && last().me === 3);
+    const streamLink = await send(streamer, "link");
+    assert.match(streamLink, /#stream=[a-f0-9]{16}$/);
+    const streamHash = new URL(streamLink).hash;
+    const streamPopup = streamer.waitForEvent("popup");
+    assert.equal(await send(streamer, "stream"), "");
+    const crowdBoard = await streamPopup;
+    const viewer = await page(streamHash);
+    await wait(viewer, () => last().crowd >= 2 && last().players?.length === 3);
+    await send(streamer, "start");
+    await Promise.all([
+      wait(streamer, () => last().round === 1),
+      wait(viewer, () => last().round === 1),
+    ]);
+    const slen = await viewer.evaluate(() => last().text.length);
+    await streamer.waitForTimeout(3700);
+    await send(streamer, "progress", 5);
+    await wait(streamer, () => last().players.find((p) => p.id === 3)?.pos === 5);
+    await send(viewer, "progress", 8);
+    await wait(viewer, () => last().players.find((p) => p.id === 3)?.pos === 5);
+    await wait(crowdBoard, () =>
+      document.querySelector("main")?.textContent?.includes("BEATING STREAMER"),
+    );
+    await streamer.waitForTimeout(slen * 30);
+    await Promise.all([
+      send(viewer, "progress", slen),
+      send(streamer, "progress", slen),
+    ]);
+    await Promise.all([
+      wait(viewer, () => last().ended),
+      wait(streamer, () => last().ended),
+    ]);
+    // Multi-round rematch on the same live stream connections without reconnecting!
+    await send(streamer, "start");
+    await Promise.all([
+      wait(streamer, () => last().round === 2),
+      wait(viewer, () => last().round === 2),
+    ]);
+    await viewer.close();
+    await send(streamer, "leave");
+    console.log("live stream PvP + 100k OBS Crowd Wave + rematch OK");
+
+    // Password-protected private room: link, wrong/right password, kick, ban, unban, unlock.
+    const modHost = await page();
+    await send(modHost, "create", "s3cr3t!");
+    await wait(modHost, () => last().players?.length === 1 && last().locked === true);
+    const modLink = await send(modHost, "link");
+    assert.match(modLink, /#room=[a-f0-9]{32}$/);
+    assert.equal(modLink.includes("s3cr3t"), false);
+    const modHash = new URL(modLink).hash;
+
+    const guest = await page(modHash);
+    await wait(guest, () => last().auth_required === true && /password/i.test(last().status));
+    await send(guest, "unlock", "wrong-pass");
+    await wait(guest, () => last().auth_required === true && /wrong/i.test(last().status));
+    await send(guest, "unlock", "s3cr3t!");
+    await Promise.all([
+      wait(guest, () => last().players?.length === 2 && last().locked === true),
+      wait(modHost, () => last().players?.length === 2),
+    ]);
+    const guestId = await guest.evaluate(() => last().me);
+
+    // Non-host kick/ban/password changes must be ignored.
+    await send(guest, "kick", 1);
+    await send(guest, "ban", 1);
+    await send(guest, "setPassword", "");
+    await modHost.waitForTimeout(300);
+    assert.equal(await modHost.evaluate(() => last().players?.length), 2);
+    assert.equal(await modHost.evaluate(() => last().locked), true);
+
+    // Host kicks guest -> guest receives removal notice and CAN rejoin.
+    await send(modHost, "kick", guestId);
+    await Promise.all([
+      wait(modHost, () => last().players?.length === 1),
+      wait(guest, () => /removed/i.test(last().status)),
+    ]);
+    await guest.goto(root + "keybr-rs.svg" + modHash);
+    await guest.evaluate(require("fs").readFileSync("web/rooms.js", "utf8"));
+    await guest.evaluate(() => {
+      window.progress = (action, n = 0) => kayberRoom(action, n);
+      window.last = () => {
+        let m = progress("poll");
+        if (m) window.state = JSON.parse(m);
+        return window.state || {};
+      };
+    });
+    await wait(guest, () => last().auth_required === true);
+    await send(guest, "unlock", "s3cr3t!");
+    await wait(modHost, () => last().players?.length === 2);
+    const guestId2 = await guest.evaluate(() => last().me);
+
+    // Host bans guest -> guest disconnected with ban notice, host gets banned list, rejoin blocked.
+    await send(modHost, "ban", guestId2);
+    await Promise.all([
+      wait(modHost, () => last().players?.length === 1 && last().banned?.length === 1),
+      wait(guest, () => /banned/i.test(last().status)),
+    ]);
+    const banId = await modHost.evaluate(() => last().banned[0].id);
+    await guest.goto(root + "keybr-rs.svg" + modHash);
+    await guest.evaluate(require("fs").readFileSync("web/rooms.js", "utf8"));
+    await guest.evaluate(() => {
+      window.progress = (action, n = 0) => kayberRoom(action, n);
+      window.last = () => {
+        let m = progress("poll");
+        if (m) window.state = JSON.parse(m);
+        return window.state || {};
+      };
+    });
+    await wait(guest, () => /banned/i.test(last().status) && !last().auth_required);
+
+    // Host unbans guest -> banned list clears -> guest rejoins with password.
+    await send(modHost, "unban", banId);
+    await wait(modHost, () => !last().banned?.length);
+    await guest.goto(root + "keybr-rs.svg" + modHash);
+    await guest.evaluate(require("fs").readFileSync("web/rooms.js", "utf8"));
+    await guest.evaluate(() => {
+      window.progress = (action, n = 0) => kayberRoom(action, n);
+      window.last = () => {
+        let m = progress("poll");
+        if (m) window.state = JSON.parse(m);
+        return window.state || {};
+      };
+    });
+    await wait(guest, () => last().auth_required === true);
+    await send(guest, "unlock", "s3cr3t!");
+    await wait(modHost, () => last().players?.length === 2);
+
+    // Host removes password -> another guest joins without password.
+    await send(modHost, "setPassword", "");
+    await wait(modHost, () => last().locked === false);
+    const guest2 = await page(modHash);
+    await wait(modHost, () => last().players?.length === 3);
+    await Promise.all([modHost.close(), guest.close(), guest2.close()]);
+    console.log("password protection, kick, ban, unban and unlock OK");
+
+    // Password-protected 100k live stream PvP.
+    const lockedHost = await page();
+    await send(lockedHost, "hostStream", "subsonly");
+    await wait(lockedHost, () => last().crowd >= 1 && last().me === 3 && last().locked === true);
+    const lockedStreamHash = new URL(await send(lockedHost, "link")).hash;
+    const lockedViewer = await page(lockedStreamHash);
+    await wait(lockedViewer, () => last().auth_required === true);
+    await send(lockedViewer, "unlock", "subsonly");
+    await wait(lockedViewer, () => last().crowd >= 2 && last().players?.length === 3);
+    await Promise.all([lockedHost.close(), lockedViewer.close()]);
+    console.log("password-protected 100k stream PvP OK");
   } finally {
     await b.close();
   }

@@ -153,3 +153,276 @@ test("event retries once before hello and never replays a possible admission", a
     assert.match(JSON.parse(window.kayberRoom("pollBinary")).status, /unavailable/);
   }
 });
+
+test("v4 stream PvP handles 10-byte streamer echoes, 48-byte crowd telemetry and 0xFF start", async () => {
+  const sent = [];
+  let control, now = 1000;
+  function pipe(set) {
+    return {
+      readable: new ReadableStream({ start: set }),
+      writable: new WritableStream({ write: data => sent.push([...data]) }),
+    };
+  }
+  class WebTransport {
+    closed = new Promise(() => {});
+    datagrams = pipe(() => {});
+    createBidirectionalStream() { return pipe(c => { control = c; }); }
+    close() {}
+  }
+  const window = { addEventListener() {} };
+  vm.runInNewContext(fs.readFileSync(__dirname + "/../web/rooms.js", "utf8"), {
+    window, WebTransport, TextDecoder, Uint8Array, performance: { now: () => now },
+    location: { origin: "http://localhost:8080", pathname: "/kayber/", hostname: "localhost", hash: "#stream=0123456789abcdef" },
+    document: { documentElement: { dataset: { racePin: "[42]" } } },
+    sessionStorage: { getItem: () => null },
+  });
+  await tick();
+  const room = window.kayberRoom;
+  assert.deepEqual(sent, [[4]]);
+  // 3 players: id=1 (You), id=2 (Leader), id=3 (Streamer), text="abc", crowd=100000
+  const init = Buffer.from([
+    39,0, 1,2,1,3, 0,0, 0,0,0,0, 160,134,1,0, 0,0,0,0,
+    1,0,0,0,0,0, 2,0,0,0,0,0, 3,0,0,0,0,0, 97,98,99,
+  ]);
+  control.enqueue(init);
+  await tick();
+  const first = JSON.parse(room("pollBinary"));
+  assert.equal(first.crowd, 100000);
+  assert.equal(first.players.length, 3);
+  room("progress", 2);
+  now += 12;
+  // v4 10-byte reply: serial=1, pos=2, leader=3, rank=500, crowd=100000, streamer_pos=1, flags=2
+  const v4 = Uint8Array.of(10,0, 1,128, 2, 3, 244,1, 160,134, 1, 2);
+  control.enqueue(v4);
+  await tick();
+  assert.equal(room("timing"), "Round trip 12 ms · Queued 0 ms");
+  const delta = room("pollBinary");
+  assert.equal(delta.length, 10);
+  assert.equal(delta[8], 1);
+  // 48-byte Crowd Telemetry frame (0xFE sentinel) must be cleanly consumed without error
+  const telem = new Uint8Array(50);
+  telem[0] = 48;
+  telem[2] = 0xfe;
+  control.enqueue(telem);
+  await tick();
+  room("start");
+  await tick();
+  assert.deepEqual(sent.at(-1), [255]);
+});
+
+test("private room password lock, kick, ban and unban wire protocol", async () => {
+  const sent = [];
+  let control;
+  function pipe(set) {
+    return {
+      readable: new ReadableStream({ start: set }),
+      writable: new WritableStream({ write: data => sent.push([...data]) }),
+    };
+  }
+  class WebTransport {
+    closed = new Promise(() => {});
+    datagrams = pipe(() => {});
+    createBidirectionalStream() { return pipe(c => { control = c; }); }
+    close() {}
+  }
+  const store = new Map();
+  const window = { addEventListener() {} };
+  vm.runInNewContext(fs.readFileSync(__dirname + "/../web/rooms.js", "utf8"), {
+    window, WebTransport, TextDecoder, TextEncoder, Uint8Array,
+    performance: { now: () => 1000 },
+    crypto: require("node:crypto").webcrypto,
+    localStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
+    history: { replaceState() {} },
+    location: { origin: "http://localhost:8080", pathname: "/kayber/", hostname: "localhost", hash: "#room=" + "a".repeat(32) },
+    document: { documentElement: { dataset: { racePin: "[42]" } } },
+  });
+  await tick();
+  const room = window.kayberRoom;
+  // Guest joined with 0x05 auth hello (ver=2, 16-byte cid, pw_len=0)
+  assert.equal(sent[0][0], 5);
+  assert.equal(sent[0][1], 2);
+  assert.equal(sent[0][18], 0);
+  // Server responds with NOTICE_PASSWORD_REQUIRED (code 1)
+  const msg = Buffer.from("This room requires a password.");
+  const notice = Buffer.concat([Buffer.from([msg.length + 3, 0, 0xfd, 0xfd, 1]), msg]);
+  control.enqueue(notice);
+  await tick();
+  const prompt = JSON.parse(room("poll"));
+  assert.equal(prompt.auth_required, true);
+  assert.match(prompt.status, /password/i);
+
+  // Guest unlocks with password "secret"
+  room("unlock", "secret");
+  await tick();
+  assert.equal(sent[1][0], 5);
+  assert.equal(sent[1][1], 2);
+  assert.equal(sent[1][18], 6);
+  assert.equal(Buffer.from(sent[1].slice(19)).toString(), "secret");
+
+  // Server sends locked state (flags = 4, me = 1, 2 players: id 1 host & id 2 guest)
+  const state = Buffer.from([
+    22,0, 0,4,1,2, 0,0, 0,0,0,0,
+    1,0,0,0,0,0, 2,0,0,0,0,0,
+  ]);
+  control.enqueue(state);
+  await tick();
+  const joined = JSON.parse(room("poll"));
+  assert.equal(joined.locked, true);
+  assert.equal(joined.players.length, 2);
+
+  // Host kicks, bans, receives ban list, unbans, and changes password
+  room("kick", 2);
+  room("ban", 2);
+  await tick();
+  assert.deepEqual(sent.slice(2), [[4, 2], [5, 2]]);
+  control.enqueue(Uint8Array.of(5, 0, 0xfd, 0xfc, 1, 7, 2));
+  await tick();
+  const withBan = JSON.parse(room("poll"));
+  assert.deepEqual(withBan.banned, [{ id: 7, seat: 2 }]);
+
+  room("unban", 7);
+  room("setPassword", "newpw");
+  await tick();
+  assert.deepEqual(sent.slice(4), [[7, 7], [6, 5, 110, 101, 119, 112, 119]]);
+});
+
+test("Cloudflare Worker RaceRoom enforces password, kick, ban, IP ban and unban", async () => {
+  const { EventTarget, Event } = globalThis;
+  class MockSocket extends EventTarget {
+    readyState = 1;
+    sent = [];
+    closed = null;
+    accept() {}
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close(code, reason) {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.closed = { code, reason };
+      this.dispatchEvent(new Event("close"));
+    }
+    emitMessage(data) {
+      const ev = new Event("message");
+      ev.data = data;
+      this.dispatchEvent(ev);
+    }
+  }
+  const source = fs.readFileSync(__dirname + "/worker.js", "utf8")
+    .replace(/^import texts from "\.\/passages\.json";/m, `const texts = ${fs.readFileSync(__dirname + "/passages.json", "utf8")};`)
+    .replace(/export default \{[\s\S]*?\n\};\n/, "")
+    .replace(/export class RaceRoom/, "class RaceRoom") + "\nmodule.exports = { RaceRoom };";
+  const mod = { exports: {} };
+  let lastSocket;
+  vm.runInNewContext(source, {
+    module: mod,
+    URL,
+    Response: class { constructor(_, init) { this.init = init; } },
+    WebSocketPair: class {
+      constructor() {
+        const s = new MockSocket();
+        lastSocket = s;
+        this[0] = s;
+        this[1] = s;
+      }
+    },
+    crypto: require("node:crypto").webcrypto,
+    TextEncoder,
+    Uint8Array,
+    setTimeout,
+    clearTimeout,
+  });
+  const room = new mod.exports.RaceRoom({ storage: {} }, { DAILY_CONNECTIONS: "64" });
+  const connect = (ip = "127.0.0.1") => {
+    room.fetch({
+      url: "https://example.test/" + "a".repeat(32) + "?v=2",
+      headers: { get: (k) => (k === "CF-Connecting-IP" ? ip : null) },
+    });
+    return lastSocket;
+  };
+  const wait = () => new Promise((r) => setTimeout(r, 10));
+
+  // Host creates password-protected room
+  const host = connect("127.0.0.1");
+  host.emitMessage(JSON.stringify({ join: true, cid: "1".repeat(32), pw: "alpha" }));
+  await wait();
+  assert.equal(host.sent.at(-1).locked, true);
+  assert.equal(host.sent.at(-1).players.length, 1);
+
+  // Guest without password rejected (error 1)
+  const g0 = connect("203.0.113.5");
+  g0.emitMessage(JSON.stringify({ join: true, cid: "2".repeat(32), pw: "" }));
+  await wait();
+  assert.equal(g0.sent.at(-1).error, 1);
+  assert.equal(g0.closed.code, 4004);
+
+  // Guest with wrong password rejected (error 2)
+  const gWrong = connect("203.0.113.5");
+  gWrong.emitMessage(JSON.stringify({ join: true, cid: "2".repeat(32), pw: "bad" }));
+  await wait();
+  assert.equal(gWrong.sent.at(-1).error, 2);
+  assert.equal(gWrong.closed.code, 4005);
+
+  // Guest with right password admitted
+  const g1 = connect("203.0.113.5");
+  g1.emitMessage(JSON.stringify({ join: true, cid: "2".repeat(32), pw: "alpha" }));
+  await wait();
+  assert.equal(host.sent.at(-1).players.length, 2);
+  const g1Id = g1.sent.at(-1).me;
+
+  // Guest cannot kick host or change password
+  g1.emitMessage("kick:1");
+  g1.emitMessage("pw:");
+  await wait();
+  assert.equal(host.readyState, 1);
+  assert.equal(host.sent.at(-1).locked, true);
+
+  // Host kicks guest -> guest gets error 4 and CAN rejoin
+  host.emitMessage("kick:" + g1Id);
+  await wait();
+  assert.equal(g1.sent.at(-1).error, 4);
+  assert.equal(host.sent.at(-1).players.length, 1);
+
+  const g1Re = connect("203.0.113.5");
+  g1Re.emitMessage(JSON.stringify({ join: true, cid: "2".repeat(32), pw: "alpha" }));
+  await wait();
+  assert.equal(host.sent.at(-1).players.length, 2);
+
+  // Host bans guest -> guest gets error 3, host receives banned list
+  host.emitMessage("ban:" + g1Re.sent.at(-1).me);
+  await wait();
+  assert.equal(g1Re.sent.at(-1).error, 3);
+  assert.equal(host.sent.at(-1).banned.length, 1);
+  const banId = host.sent.at(-1).banned[0].id;
+
+  // Banned guest cannot rejoin (even with right password OR fresh cid from same public IP!)
+  const g1Banned = connect("203.0.113.99");
+  g1Banned.emitMessage(JSON.stringify({ join: true, cid: "2".repeat(32), pw: "alpha" }));
+  await wait();
+  assert.equal(g1Banned.sent.at(-1).error, 3);
+
+  const g1FreshCidSameIp = connect("203.0.113.5");
+  g1FreshCidSameIp.emitMessage(JSON.stringify({ join: true, cid: "9".repeat(32), pw: "alpha" }));
+  await wait();
+  assert.equal(g1FreshCidSameIp.sent.at(-1).error, 3);
+
+  // Host unbans -> guest CAN rejoin
+  host.emitMessage("unban:" + banId);
+  await wait();
+  assert.equal(host.sent.at(-1).banned, undefined);
+
+  const g1Unbanned = connect("203.0.113.5");
+  g1Unbanned.emitMessage(JSON.stringify({ join: true, cid: "2".repeat(32), pw: "alpha" }));
+  await wait();
+  assert.equal(host.sent.at(-1).players.length, 2);
+
+  // Host clears password -> guest joins unlocked
+  host.emitMessage("pw:");
+  await wait();
+  assert.equal(host.sent.at(-1).locked, false);
+  const g2 = connect("203.0.113.8");
+  g2.emitMessage(JSON.stringify({ join: true, cid: "3".repeat(32), pw: "" }));
+  await wait();
+  assert.equal(host.sent.at(-1).players.length, 3);
+  host.close();
+  g1Unbanned.close();
+  g2.close();
+});

@@ -7,6 +7,52 @@ const origins = new Set([
 ]);
 import texts from "./passages.json";
 
+const encoder = new TextEncoder();
+const maxPasswordBytes = 64;
+const maxAuthFails = 10;
+const maxRoomBans = 64;
+const tetrisSeeds = [
+  "9e3779b97f4a7c15",
+  "c2b2ae3d27d4eb4f",
+  "165667b19e3779f9",
+  "85ebca77c2b2ae63",
+  "27d4eb2f165667c5",
+  "a24baed4963ee407",
+  "9fb21c651e98df25",
+  "d1b54a32d192ed03",
+  "6c62272e07bb0142",
+  "bf58476d1ce4e5b9",
+  "94d049bb133111eb",
+  "ff51afd7ed558ccd",
+  "c4ceb9fe1a85ec53",
+  "3c79ac492ba7b653",
+  "1c69b3f74ac4ae35",
+  "7e75eed1a2b3c4d5",
+];
+
+function isLoopbackIp(ip) {
+  return !ip || ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+function validCid(cid) {
+  return typeof cid === "string" && /^[a-f0-9]{32}$/.test(cid) ? cid : "";
+}
+
+async function hashPassword(salt, password) {
+  const pwBytes = encoder.encode(password);
+  const input = new Uint8Array(salt.length + pwBytes.length);
+  input.set(salt);
+  input.set(pwBytes, salt.length);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", input));
+}
+
+function equalBytes(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -17,7 +63,7 @@ export default {
       !["localhost", "127.0.0.1"].includes(url.hostname)
     )
       return new Response(null, { status: 403 });
-    if (!/^\/(match|[a-f0-9]{32})$/.test(url.pathname))
+    if (!/^\/(match|[a-f0-9]{32}|tetris\/[a-f0-9]{32})$/.test(url.pathname))
       return new Response(null, { status: 404 });
     // Gate before creating a room. Both matchmaking and room sockets use a slot.
     const permit = await env.ROOMS.getByName("daily-budget").fetch(
@@ -46,17 +92,47 @@ export class RaceRoom {
     return new Response(null, { status: allowed ? 204 : 429 });
   }
   players = new Map();
+  isTetris = false;
   round = 0;
   start = 0;
   text = "";
   ended = false;
+  passwordSalt = null;
+  passwordHash = null;
+  bans = [];
+  nextBanId = 0;
+  authFails = new Map();
+
+  isBanned(cid, ip) {
+    const pubIp = isLoopbackIp(ip) ? "" : ip;
+    return this.bans.some(
+      (b) => (cid && b.cid === cid) || (pubIp && b.ip === pubIp),
+    );
+  }
+
+  allocateBanId() {
+    for (let i = 0; i < 255; i++) {
+      this.nextBanId = (this.nextBanId % 255) + 1;
+      if (!this.bans.some((b) => b.id === this.nextBanId)) return this.nextBanId;
+    }
+    return 1;
+  }
+
+  reject(socket, error, status, closeCode) {
+    if (socket.readyState === 1) {
+      socket.send(JSON.stringify({ error, status }));
+    }
+    socket.close(closeCode, status);
+  }
 
   fetch(req) {
-    if (new URL(req.url).pathname === "/admit") return this.admit();
+    const url = new URL(req.url);
+    if (url.pathname === "/admit") return this.admit();
+    if (url.pathname.startsWith("/tetris/")) this.isTetris = true;
     const [client, socket] = Object.values(new WebSocketPair());
     socket.accept();
     const response = new Response(null, { status: 101, webSocket: client });
-    if (new URL(req.url).pathname === "/match") {
+    if (url.pathname === "/match") {
       const other = this.waiting;
       if (other?.readyState === 1) {
         this.waiting = null;
@@ -79,21 +155,19 @@ export class RaceRoom {
       }
       return response;
     }
-    if (this.players.size >= capacity || (this.start && !this.ended)) {
-      socket.close(4001, "Room full or race underway. Ask for a new invite.");
-      return response;
-    }
-    const id = Array.from({ length: capacity }, (_, i) => i + 1).find(
-      (n) => ![...this.players.values()].some((p) => p.id === n),
-    );
-    const player = { id, pos: 0, finish: 0 };
-    this.players.set(socket, player);
-    const expire = setTimeout(
-      () => socket.close(4002, "Room expired after 10 minutes."),
-      600000,
-    );
+    const ip =
+      req.headers.get("CF-Connecting-IP") ||
+      req.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+      "";
+    const awaitJoin = url.searchParams.get("v") === "2";
+    let joined = false;
+    let joining = false;
+    let player = null;
+    let expire = null;
+    let joinTimeout = null;
     const leave = () => {
       clearTimeout(expire);
+      clearTimeout(joinTimeout);
       if (!this.players.delete(socket)) return;
       if (!this.players.size) {
         clearTimeout(this.deadline);
@@ -101,42 +175,229 @@ export class RaceRoom {
         this.round = 0;
         this.ended = false;
         this.text = "";
+        this.passwordSalt = null;
+        this.passwordHash = null;
+        this.bans = [];
+        this.nextBanId = 0;
+        this.authFails.clear();
       } else this.broadcast();
     };
     socket.addEventListener("close", leave);
     socket.addEventListener("error", leave);
+
+    const completeJoin = async (rawCid, rawPw) => {
+      if (joined || joining) return;
+      joining = true;
+      clearTimeout(joinTimeout);
+      const cid = validCid(rawCid);
+      const pw = typeof rawPw === "string" ? rawPw : "";
+      if (encoder.encode(pw).length > maxPasswordBytes) {
+        return this.reject(socket, 2, "Password too long.", 4003);
+      }
+      if (this.isBanned(cid, ip)) {
+        return this.reject(socket, 3, "You are banned from this room.", 4006);
+      }
+      let createdLock = false;
+      if (this.players.size === 0 && !this.passwordHash && pw) {
+        const salt = new Uint8Array(16);
+        crypto.getRandomValues(salt);
+        const hash = await hashPassword(salt, pw);
+        if (socket.readyState !== 1) return;
+        if (this.players.size === 0 && !this.passwordHash) {
+          this.passwordSalt = salt;
+          this.passwordHash = hash;
+          createdLock = true;
+        }
+      }
+      if (!createdLock && this.passwordHash) {
+        const key = ip || cid || "anon";
+        if ((this.authFails.get(key) || 0) >= maxAuthFails) {
+          return this.reject(
+            socket,
+            5,
+            "Too many wrong password attempts. Try again later.",
+            4008,
+          );
+        }
+        if (!pw) {
+          return this.reject(socket, 1, "This room requires a password.", 4004);
+        }
+        const expected = this.passwordHash;
+        const actual = await hashPassword(this.passwordSalt, pw);
+        if (socket.readyState !== 1) return;
+        if (!equalBytes(actual, expected)) {
+          if (this.authFails.size < 256 || this.authFails.has(key)) {
+            this.authFails.set(key, (this.authFails.get(key) || 0) + 1);
+          }
+          return this.reject(socket, 2, "Wrong password. Try again.", 4005);
+        }
+      }
+      if (socket.readyState !== 1) return;
+      if (this.isBanned(cid, ip)) {
+        return this.reject(socket, 3, "You are banned from this room.", 4006);
+      }
+      if (this.players.size >= capacity || (this.start && !this.ended)) {
+        return this.reject(
+          socket,
+          6,
+          "Room full or race underway. Ask for a new invite.",
+          4001,
+        );
+      }
+      const id = Array.from({ length: capacity }, (_, i) => i + 1).find(
+        (n) => ![...this.players.values()].some((p) => p.id === n),
+      );
+      player = { id, pos: 0, finish: 0, cid, ip };
+      joined = true;
+      this.players.set(socket, player);
+      expire = setTimeout(
+        () => socket.close(4002, "Room expired after 10 minutes."),
+        600000,
+      );
+      this.broadcast();
+    };
+
     let windowStart = Date.now(),
       messages = 0;
-    socket.addEventListener("message", ({ data }) => {
+    socket.addEventListener("message", async ({ data }) => {
       const now = Date.now();
       if (now - windowStart >= 1000) {
         messages = 0;
         windowStart = now;
       }
-      if (typeof data !== "string" || data.length > 80 || ++messages > 12)
+      if (typeof data !== "string" || data.length > 180 || ++messages > 12)
         return socket.close(4003, "Invalid updates");
+      if (!joined) {
+        if (!awaitJoin || joining) return;
+        let msg;
+        try {
+          msg = JSON.parse(data);
+        } catch {
+          return socket.close(4003, "Invalid join");
+        }
+        if (!msg || msg.join !== true) return socket.close(4003, "Invalid join");
+        await completeJoin(msg.cid, msg.pw);
+        return;
+      }
       if (!this.players.has(socket)) return;
+      const isHost = socket === this.players.keys().next().value;
       if (data === "start") {
-        if (
-          socket !== this.players.keys().next().value ||
-          this.players.size < 2 ||
-          (this.start && !this.ended)
-        )
+        if (!isHost || this.players.size < 2 || (this.start && !this.ended))
           return;
         this.round++;
         this.ended = false;
-        const choices = texts.filter((t) => t !== this.text);
-        this.text = choices[Math.floor(Math.random() * choices.length)];
+        if (this.isTetris) {
+          this.text = tetrisSeeds[this.round % tetrisSeeds.length];
+        } else {
+          const choices = texts.filter((t) => t !== this.text);
+          this.text = choices[Math.floor(Math.random() * choices.length)];
+        }
         this.start = now + 3500;
         for (const p of this.players.values()) {
           p.pos = 0;
           p.finish = 0;
         }
         clearTimeout(this.deadline);
-        this.deadline = setTimeout(() => {
-          this.ended = true;
-          this.broadcast();
-        }, 183500);
+        this.deadline = setTimeout(
+          () => {
+            this.ended = true;
+            this.broadcast();
+          },
+          this.isTetris ? 303500 : 183500,
+        );
+      } else if (this.isTetris && data.startsWith("atk:")) {
+        if (!this.start || now < this.start || this.ended || player.finish)
+          return;
+        const lines = Number(data.slice(4));
+        if (!Number.isInteger(lines) || lines < 1 || lines > 4) return;
+        const payload = JSON.stringify({ attack: lines, from: player.id });
+        for (const [sock, p] of this.players) {
+          if (sock !== socket && !p.finish && sock.readyState === 1) {
+            sock.send(payload);
+          }
+        }
+        return;
+      } else if (this.isTetris && data.startsWith("topout:")) {
+        const match = /^topout:(\d+):(\d+)$/.exec(data);
+        if (
+          !match ||
+          +match[1] !== this.round ||
+          !this.start ||
+          now < this.start ||
+          this.ended ||
+          player.finish
+        )
+          return;
+        const lines = Number(match[2]);
+        if (lines > 250) return;
+        player.pos = lines;
+        player.finish = Math.max(1, now - this.start);
+      } else if (data.startsWith("kick:") || data.startsWith("ban:")) {
+        if (!isHost) return;
+        const isBan = data.startsWith("ban:");
+        const targetId = Number(data.slice(isBan ? 4 : 5));
+        if (!Number.isInteger(targetId) || targetId === player.id) return;
+        let targetSock = null;
+        let target = null;
+        for (const [sock, p] of this.players) {
+          if (p.id === targetId) {
+            targetSock = sock;
+            target = p;
+            break;
+          }
+        }
+        if (!targetSock) return;
+        this.players.delete(targetSock);
+        if (isBan) {
+          const pubIp = isLoopbackIp(target.ip) ? "" : target.ip;
+          if (target.cid || pubIp) {
+            this.bans = this.bans.filter(
+              (b) =>
+                !(
+                  (target.cid && b.cid === target.cid) ||
+                  (pubIp && b.ip === pubIp)
+                ),
+            );
+            if (this.bans.length >= maxRoomBans) this.bans.shift();
+            this.bans.push({
+              id: this.allocateBanId(),
+              seat: target.id,
+              cid: target.cid,
+              ip: pubIp,
+            });
+          }
+          this.reject(targetSock, 3, "You are banned from this room.", 4006);
+        } else {
+          this.reject(
+            targetSock,
+            4,
+            "You were removed from the room by the host.",
+            4007,
+          );
+        }
+      } else if (data.startsWith("unban:")) {
+        if (!isHost) return;
+        const banId = Number(data.slice(6));
+        if (!Number.isInteger(banId) || banId < 0) return;
+        if (banId === 0) this.bans = [];
+        else this.bans = this.bans.filter((b) => b.id !== banId);
+      } else if (data.startsWith("pw:")) {
+        if (!isHost) return;
+        const nextPw = data.slice(3);
+        if (encoder.encode(nextPw).length > maxPasswordBytes) return;
+        if (!nextPw) {
+          this.passwordSalt = null;
+          this.passwordHash = null;
+        } else {
+          const salt = new Uint8Array(16);
+          crypto.getRandomValues(salt);
+          const hash = await hashPassword(salt, nextPw);
+          if (!this.players.has(socket) || socket !== this.players.keys().next().value)
+            return;
+          this.passwordSalt = salt;
+          this.passwordHash = hash;
+        }
+        this.authFails.clear();
       } else {
         const match = /^(\d+):(\d+)$/.exec(data);
         if (
@@ -149,6 +410,15 @@ export class RaceRoom {
         )
           return;
         const pos = Number(match[2]);
+        if (this.isTetris) {
+          if (pos > 250 || pos === player.pos) return;
+          player.pos = pos;
+          this.flush ??= setTimeout(() => {
+            this.flush = null;
+            this.broadcast();
+          }, 120);
+          return;
+        }
         if (
           pos > this.text.length ||
           pos === player.pos ||
@@ -156,7 +426,7 @@ export class RaceRoom {
         )
           return;
         player.pos = pos;
-        if (pos === this.text.length) player.finish = now - this.start;
+        if (pos === this.text.length) player.finish = Math.max(1, now - this.start);
         else {
           // Coalesce ten players' updates into one shared snapshot per 120 ms.
           this.flush ??= setTimeout(() => {
@@ -168,26 +438,47 @@ export class RaceRoom {
       }
       this.broadcast();
     });
-    this.broadcast();
+    if (awaitJoin) {
+      joinTimeout = setTimeout(() => {
+        if (!joined) socket.close(4003, "Join timeout");
+      }, 10000);
+    } else {
+      completeJoin("", "");
+    }
     return response;
   }
 
   broadcast() {
-    const players = [...this.players.values()];
-    if (players.length && players.every((p) => p.finish)) {
+    const players = [...this.players.values()].map(({ id, pos, finish }) => ({
+      id,
+      pos,
+      finish,
+    }));
+    const done = this.isTetris
+      ? players.filter((p) => !p.finish).length <= 1
+      : players.every((p) => p.finish);
+    if (this.start && players.length && done) {
       this.ended = true;
       clearTimeout(this.deadline);
     }
+    const hostSocket = this.players.keys().next().value;
+    const banned = this.bans.map(({ id, seat }) => ({ id, seat }));
     const state = {
       players,
       round: this.round,
       text: this.text,
       elapsed: this.start ? Date.now() - this.start : 0,
       ended: this.ended,
+      locked: !!this.passwordHash,
     };
     for (const [socket, p] of this.players) {
-      if (socket.readyState === 1)
-        socket.send(JSON.stringify({ ...state, me: p.id }));
+      if (socket.readyState === 1) {
+        const payload =
+          socket === hostSocket && banned.length
+            ? { ...state, me: p.id, banned }
+            : { ...state, me: p.id };
+        socket.send(JSON.stringify(payload));
+      }
     }
   }
 }
