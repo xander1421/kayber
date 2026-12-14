@@ -38,6 +38,8 @@ pub struct Room {
     started: f64,
     #[serde(skip)]
     invite: String,
+    #[serde(skip)]
+    timing: String,
 }
 
 impl Room {
@@ -114,7 +116,10 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
         app.room = Some(next);
         rebuild = true;
     }
-    let Some(state) = &app.room else { return };
+    let Some(state) = &mut app.room else { return };
+    if state.crowd > 0 && !event.is_null() {
+        state.timing = room("timing", 0);
+    }
     ctx.request_repaint_after(std::time::Duration::from_millis(50));
     app.race.phase = RacePhase::Countdown;
     if state.players.is_empty() {
@@ -131,7 +136,6 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
             app.race.phase = RacePhase::Finished;
         } else {
             app.race.phase = RacePhase::Racing;
-            room("progress", app.race_input.pos());
         }
     }
     let len = state.text.len().max(1) as f32;
@@ -174,11 +178,22 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
             car.progress = player.pos as f32 / len;
         }
     }
+}
+
+// Poll before input to resolve the start and finish, then submit the
+// position produced by this frame, including its final keystroke.
+pub fn submit_progress(app: &mut KeybrApp) {
+    let Some(state) = &app.room else { return };
+    if app.page != Page::Multiplayer || state.players.is_empty() {
+        return;
+    }
     if app.race.phase == RacePhase::Racing {
+        room("progress", app.race_input.pos());
         app.race.cars[0].progress = app.race_input.progress_ratio();
     }
+    let len = state.text.len().max(1) as f32;
     for car in &mut app.race.cars {
-        let seconds = car.finish_time_sec.unwrap_or(elapsed);
+        let seconds = car.finish_time_sec.unwrap_or(app.race.elapsed_sec);
         car.current_wpm = if seconds > 0. {
             f64::from(car.progress * len * 12. / seconds)
         } else {
@@ -209,7 +224,13 @@ pub fn header(app: &mut KeybrApp, ui: &mut egui::Ui) -> bool {
             if state.place > 0 {
                 ui.label(format!("Place #{}", state.place));
             }
-            ui.weak("Correct mistakes to advance");
+            if state.timing.is_empty() {
+                ui.weak("Correct mistakes to advance");
+            } else {
+                ui.weak(&state.timing).on_hover_text(
+                    "Round trip includes the server reply. Queued is the time the browser waited to send this update.",
+                );
+            }
         } else {
             let host = state.players[0].id == state.me;
             ui.strong(format!("{} / 10 racers", state.players.len()));

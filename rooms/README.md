@@ -72,7 +72,11 @@ Share the same event URL with everyone on a configured host. Entries open five m
 
 The server tracks how many racers occupy each of the 255 possible nonzero positions. Each accepted input moves a single racer between counts. The racer’s provisional rank is one plus the number strictly ahead. The server can return that rank and the current leader with the new position immediately, without waiting for a periodic snapshot. Different racers can see standings at different instants. Only the reliable finish fixes a final place.
 
-The browser sends at most one progress update per second plus a reliable finish. The server checks idle players in groups spaced 10 ms apart. It skips fallback sends for 1,050 ms after a successful send and suppresses unchanged standings for 3 seconds to limit traffic. A player’s serial advances only when a datagram is queued. Lobby attendance changes are batched every five seconds.
+The browser processes the current frame’s typing before submitting progress. The first change and the finish bypass the normal interval. Other changes are combined into the latest position. The interval is attendance divided by 50, rounded up in milliseconds and clamped to 200–1,000 ms. Events with up to 10,000 entrants allow two immediate changes after a pause. The sustained interval is 200 ms at 10,000 players, 500 ms at 25,000 and 1,000 ms at 50,000. This targets approximately 50,000 progress submissions per second between 10,000 and 50,000 players. Actual bursts can differ. Private rooms retain their 200 ms interval.
+
+The event header measures the last matched progress reply. **Queued** starts when the browser observes a pending position change and ends when it submits the latest position. **Round trip** begins at submission and ends when the browser reads its reliable reply. It includes transport, server work and browser scheduling. Idle datagrams do not generate samples. Local car motion uses the current input even while a reply is pending. The historical 995 ms snapshot benchmark below predates reliable progress.
+
+The server checks idle players in groups spaced 10 ms apart. It skips fallback sends for 1,050 ms after a successful send and suppresses unchanged standings for 3 seconds to limit traffic. A player’s serial advances with each new standings message. Lobby attendance changes are batched every five seconds.
 
 Equal progress shares a provisional rank. Finish order uses an atomic counter. Each racer sees personal rank and the leader. There is no broadcast of a complete player list.
 

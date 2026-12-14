@@ -9,6 +9,8 @@
     round,
     position,
     sentAt,
+    pacedAt,
+    queuedAt,
     acknowledged;
   const invite = () => location.hash.match(/^#room=([a-f0-9]{32})$/)?.[1];
   // A configured HTTPS endpoint uses WebTransport only. Development pins are loopback-only.
@@ -53,6 +55,8 @@
   class QuicRoom {
     readyState = 0;
     sequence = 0;
+    samples = [];
+    timing = "";
     constructor(id) {
       this.open(id).catch(() => this.close("HTTP/3 connection unavailable."));
     }
@@ -98,6 +102,15 @@
           if (!echo && (size < 10 || size > 512)) throw Error("Invalid race frame length");
           if (data.length < size + 2) break;
           if (echo) {
+            // Only ordered replies can measure a round trip. Idle datagrams
+            // may overtake them or contain the same position.
+            const index = this.samples.findIndex(sample => sample.pos === data[4]);
+            if (index >= 0) {
+              const sample = this.samples[index];
+              this.samples.splice(0, index + 1);
+              const reply = Math.round(performance.now() - sample.sent);
+              this.timing = `Round trip ${reply} ms · Queued ${sample.wait} ms`;
+            }
             this.applyProgress(data.subarray(2, 10));
             data = data.subarray(10);
             continue;
@@ -138,11 +151,16 @@
         delta: value,
       });
     }
-    send(msg, pos) {
+    send(msg, pos, sent, wait) {
       let write;
       if (msg === "start") write = this.control.write(Uint8Array.of(2));
       else if (this.state.crowd) {
         // Single scheduled round. The passage length marks the finish.
+        if (pos !== this.state.text.length) {
+          // Bound outstanding samples on a stalled connection.
+          if (this.samples.length === 32) this.samples.shift();
+          this.samples.push({ pos, sent, wait });
+        }
         write = this.control.write(Uint8Array.of(pos));
       } else {
         const seq = ++this.sequence;
@@ -427,7 +445,9 @@
     previous?.close();
     const ws = socket;
     snapshot = null;
-    round = position = sentAt = acknowledged = 0;
+    round = position = acknowledged = 0;
+    sentAt = pacedAt = -Infinity;
+    queuedAt = null;
     status = id === "match" ? "Finding another racer…" : "Connecting…";
     pendingDelta = null;
     pending = { status };
@@ -439,7 +459,9 @@
       if (state.room) return connect(state.room);
       if (round !== state.round) {
         round = state.round;
-        position = sentAt = 0;
+        position = 0;
+        sentAt = pacedAt = -Infinity;
+        queuedAt = null;
       }
       acknowledged = state.players.find((p) => p.id === state.me).pos;
       status = "";
@@ -467,6 +489,7 @@
     };
   }
   window.kayberRoom = (action, pos) => {
+    if (action === "timing") return socket?.timing ?? "";
     if (action === "poll" || action === "pollBinary") {
       if (!pending) return action === "poll" ? "" : null;
       const data = action === "pollBinary" && pendingDelta ? pendingDelta : JSON.stringify(pending);
@@ -496,16 +519,26 @@
       !snapshot.ended
     ) {
       const now = performance.now();
-      const interval = snapshot.crowd ? 1000 : 200;
+      // Target at most 50k submissions/s up to 50k entrants. Preserve the
+      // existing one-second limit above that and 200 ms in private rooms.
+      const interval = Math.max(200, Math.min(1000, Math.ceil((snapshot.crowd || 0) / 50)));
+      // Small events can bank one extra send while idle. Two quick keys
+      // then go out immediately, with the same sustained rate as before.
+      const burst = snapshot.crowd && snapshot.crowd <= 10000;
+      const due = burst ? pacedAt : sentAt + interval;
+      if (pos === position) queuedAt = null;
+      else queuedAt ??= now;
       if (
         pos !== acknowledged &&
         ((pos !== position &&
-          (now - sentAt >= interval || pos === snapshot.text.length)) ||
-          now - sentAt >= interval * 2)
+          (now >= due || pos === snapshot.text.length)) ||
+          (pos === position && now - sentAt >= interval * 2))
       ) {
-        if (quic) socket.send(round, pos);
+        if (quic) socket.send(round, pos, now, Math.round(now - (queuedAt ?? now)));
         else socket.send(round + ":" + pos);
+        queuedAt = null;
         position = pos;
+        pacedAt = burst ? Math.max(now, pacedAt + interval) : now + interval;
         sentAt = now;
       }
     }

@@ -6,7 +6,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test("binary event frames survive fragmentation, coalescing and stale datagrams", async () => {
   const sent = [];
-  let control, progress;
+  let control, progress, now = 2000;
   function pipe(set) {
     return {
       readable: new ReadableStream({ start: set }),
@@ -21,7 +21,7 @@ test("binary event frames survive fragmentation, coalescing and stale datagrams"
   }
   const window = { addEventListener() {} };
   vm.runInNewContext(fs.readFileSync(__dirname + "/../web/rooms.js", "utf8"), {
-    window, WebTransport, TextDecoder, Uint8Array, performance: { now: () => 2000 },
+    window, WebTransport, TextDecoder, Uint8Array, performance: { now: () => now },
     location: { hostname: "localhost", hash: "#event=1234567890" },
     document: { documentElement: { dataset: { racePin: "[42]" } } },
   });
@@ -55,9 +55,43 @@ test("binary event frames survive fragmentation, coalescing and stale datagrams"
   await tick();
   assert.deepEqual(room("pollBinary"), next);
   room("progress", 2);
+  now += 53;
+  control.enqueue(Uint8Array.of(8,0,231,129,2,2,1,0,160,134));
+  await tick();
+  assert.equal(room("timing"), "Round trip 53 ms · Queued 0 ms");
+  now = 2100;
+  room("progress", 1);
+  now = 2999;
+  room("progress", 1);
+  await tick();
+  assert.deepEqual(sent.slice(1), [[2]]);
+  now = 3000;
+  room("progress", 1);
+  now += 53;
+  // The first small-event reply still honors the preceding large-event send.
+  control.enqueue(Uint8Array.of(8,0,232,1,1,2,1,0,2,0));
+  await tick();
+  assert.equal(room("timing"), "Round trip 53 ms · Queued 900 ms");
+  room("progress", 2);
+  now = 3999;
+  room("progress", 2);
+  await tick();
+  assert.deepEqual(sent.slice(1), [[2],[1]]);
+  now = 4000;
+  room("progress", 2);
+  now = 4400;
+  room("progress", 0);
+  now = 4420;
+  room("progress", 2);
+  now = 4599;
+  room("progress", 0);
+  await tick();
+  assert.deepEqual(sent.slice(1), [[2],[1],[2],[0],[2]]);
+  now = 4600;
+  room("progress", 0);
   room("progress", 3);
   await tick();
-  assert.deepEqual(sent.slice(1), [[2],[3]]);
+  assert.deepEqual(sent.slice(1), [[2],[1],[2],[0],[2],[0],[3]]);
   const end = Buffer.from(frame.subarray(0,32));
   end[0] = 30;
   end[3] = 3;

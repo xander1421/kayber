@@ -1597,6 +1597,8 @@ impl eframe::App for KeybrApp {
         self.key_event_this_frame = false;
         self.detector.update(&mut self.profile.settings.cyber_fx);
         self.process_raw_typing_events(ui.ctx(), palette);
+        #[cfg(target_arch = "wasm32")]
+        crate::rooms::submit_progress(self);
         if self.key_event_this_frame {
             self.pending_key_present_start = Some(frame_start);
         }
