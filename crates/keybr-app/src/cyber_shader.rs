@@ -3,6 +3,7 @@
 //! radial studio softbox falloff, hairline etched optical reticle grid, subtle travelling WPM
 //! telemetry sweep, keystroke radial energy pulse, and controlled tactical red alert wash on error.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use glow::HasContext;
@@ -40,6 +41,7 @@ pub struct CyberShaderRenderer {
     u_glitch: Option<glow::UniformLocation>,
     u_intensity: Option<glow::UniformLocation>,
     u_theme_mode: Option<glow::UniformLocation>,
+    u_skin: Option<glow::UniformLocation>,
 }
 
 const VERT_BODY: &str = r#"
@@ -66,6 +68,7 @@ uniform float u_pulse;
 uniform float u_glitch;
 uniform float u_intensity;
 uniform float u_theme_mode;
+uniform float u_skin;
 
 float ign_dither(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
@@ -106,6 +109,21 @@ void main() {
         c_base = vec3(0.047, 0.039, 0.047);   // Crimson
         c_glow = vec3(0.125, 0.086, 0.102);
         c_pri = vec3(0.957, 0.361, 0.455);
+    }
+
+    int sk = int(floor(u_skin + 0.5));
+    if (sk > 0 && light_mode < 0.5) {
+        if (sk == 1)      { c_base = vec3(0.032, 0.048, 0.068); c_glow = vec3(0.082, 0.132, 0.175); c_pri = vec3(0.220, 0.745, 0.973); }
+        else if (sk == 2) { c_base = vec3(0.028, 0.044, 0.038); c_glow = vec3(0.064, 0.112, 0.092); c_pri = vec3(0.063, 0.725, 0.506); }
+        else if (sk == 3) { c_base = vec3(0.045, 0.032, 0.068); c_glow = vec3(0.124, 0.072, 0.162); c_pri = vec3(0.957, 0.247, 0.557); }
+        else if (sk == 4) { c_base = vec3(0.036, 0.040, 0.062); c_glow = vec3(0.098, 0.106, 0.155); c_pri = vec3(0.840, 0.650, 0.310); }
+        else if (sk == 5) { c_base = vec3(0.048, 0.030, 0.028); c_glow = vec3(0.138, 0.068, 0.045); c_pri = vec3(1.000, 0.302, 0.110); }
+        else if (sk == 6) { c_base = vec3(0.046, 0.040, 0.026); c_glow = vec3(0.138, 0.114, 0.062); c_pri = vec3(0.984, 0.749, 0.141); }
+        else if (sk == 7) { c_base = vec3(0.042, 0.042, 0.060); c_glow = vec3(0.118, 0.110, 0.158); c_pri = vec3(0.910, 0.475, 0.976); }
+        else if (sk == 8) { c_base = vec3(0.020, 0.022, 0.030); c_glow = vec3(0.102, 0.078, 0.068); c_pri = vec3(1.000, 0.667, 0.361); }
+        else if (sk == 9) { c_base = vec3(0.036, 0.052, 0.072); c_glow = vec3(0.108, 0.155, 0.205); c_pri = vec3(0.729, 0.902, 0.992); }
+        else if (sk == 10){ c_base = vec3(0.044, 0.046, 0.056); c_glow = vec3(0.150, 0.142, 0.118); c_pri = vec3(0.980, 0.800, 0.082); }
+        else if (sk == 11){ c_base = vec3(0.026, 0.034, 0.066); c_glow = vec3(0.088, 0.116, 0.205); c_pri = vec3(0.376, 0.647, 0.980); }
     }
 
     // 1. Seamless studio photography cyclorama sweep: soft overhead key & hardware stage pool
@@ -182,6 +200,7 @@ impl CyberShaderRenderer {
                 u_glitch: gl.get_uniform_location(program, "u_glitch"),
                 u_intensity: gl.get_uniform_location(program, "u_intensity"),
                 u_theme_mode: gl.get_uniform_location(program, "u_theme_mode"),
+                u_skin: gl.get_uniform_location(program, "u_skin"),
                 program,
                 vao,
             })
@@ -211,6 +230,10 @@ impl CyberShaderRenderer {
             }
             if let Some(loc) = &self.u_theme_mode {
                 gl.uniform_1_f32(Some(loc), u.theme_mode);
+            }
+            if let Some(loc) = &self.u_skin {
+                let sk = crate::cyber_mesh_3d::ACTIVE_MEGA_SKIN.load(Ordering::Relaxed) as f32;
+                gl.uniform_1_f32(Some(loc), sk);
             }
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);

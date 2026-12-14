@@ -19,6 +19,24 @@ use std::sync::{Arc, Mutex};
 /// Active Post-Quantum Vault Mega Skin shader ID (`0 = Default`, `1..=11 = Mega Skins`).
 pub static ACTIVE_MEGA_SKIN: AtomicU32 = AtomicU32::new(0);
 
+/// Harmonized studio accent colors per Mega Skin ID (`1..=11`).
+fn skin_accents(skin_id: u32) -> Option<([f32; 3], [f32; 3])> {
+    match skin_id {
+        1 => Some(([0.220, 0.745, 0.973], [0.729, 0.902, 0.992])), // Cryo Glacier
+        2 => Some(([0.063, 0.725, 0.506], [0.431, 0.906, 0.718])), // Emerald Circuit
+        3 => Some(([0.957, 0.247, 0.557], [0.133, 0.827, 0.933])), // Synthwave Chrome
+        4 => Some(([0.840, 0.650, 0.310], [0.506, 0.549, 0.973])), // Royal Damascus
+        5 => Some(([1.000, 0.302, 0.110], [0.961, 0.620, 0.043])), // Obsidian Magma
+        6 => Some(([0.984, 0.749, 0.141], [0.996, 0.941, 0.541])), // 24K Sovereign Gold
+        7 => Some(([0.910, 0.475, 0.976], [0.220, 0.741, 0.973])), // Prismatic Holo Diamond
+        8 => Some(([1.000, 0.667, 0.361], [0.447, 0.745, 0.753])), // Event Horizon Singularity
+        9 => Some(([0.729, 0.902, 0.992], [0.941, 0.976, 1.000])), // Crystal Glass
+        10 => Some(([0.980, 0.800, 0.082], [0.945, 0.961, 0.976])), // Genesis Patron (1/1)
+        11 => Some(([0.376, 0.647, 0.980], [0.984, 0.749, 0.141])), // Eternal Founder
+        _ => None,
+    }
+}
+
 pub fn set_active_mega_skin(skin_id: u32) {
     ACTIVE_MEGA_SKIN.store(skin_id.min(11), Ordering::Relaxed);
 }
@@ -1192,108 +1210,219 @@ void main() {
         }
     }
 
-    // Live Post-Quantum Vault Mega Skin PBR transformation on chassis & keycaps (`u_skin = 1..8`)
+    // 4-Layer Hardware Foundry Mega Skin PBR System (`u_skin = 1..11`)
+    // Separates CNC case (kid == -1), recessed PCB plate (-2), hardware metal/screws (-4/-5),
+    // and sculpted keycaps (kid >= 0: top dish vs bevel chamfer vs skirt) so legends & target
+    // highlights ALWAYS stay crystal clear.
     int sk = int(floor(u_skin + 0.5));
     if (sk > 0 && kid != -6) {
-        float is_key = (kid >= 0) ? 1.0 : 0.0;
-        float keep = mix(0.14, 0.42, is_key);
-        float rim_fres = pow(1.0 - NoV, 2.7);
         vec3 wp = v_world_pos;
-        if (sk == 1) {
-            float facet = 0.5 + 0.5 * sin(wp.x * 4.5 + wp.z * 5.2 - wp.y * 6.0);
-            vec3 ice = mix(vec3(0.16, 0.56, 0.78), vec3(0.76, 0.96, 1.0), facet * 0.65);
-            albedo = mix(ice, albedo * vec3(0.75, 1.06, 1.18), keep);
-            metallic = max(metallic, 0.56);
-            rough = min(rough, 0.18);
-            emissive += vec3(0.22, 0.80, 1.0) * rim_fres * 0.42;
-        } else if (sk == 2) {
-            vec2 cg = abs(fract(wp.xz * 1.45 + wp.y * 0.7) - 0.5);
-            float bus = smoothstep(0.42, 0.49, max(cg.x, cg.y));
-            float scan = 0.55 + 0.45 * sin(wp.x * 1.8 - u_time * 3.0 + wp.z * 1.8);
-            albedo = mix(vec3(0.05, 0.16, 0.11), albedo * vec3(0.55, 1.15, 0.78), keep);
-            metallic = max(metallic, 0.48);
-            rough = 0.26;
-            emissive += vec3(0.08, 0.94, 0.56) * (bus * 0.52 * scan + rim_fres * 0.34);
-        } else if (sk == 3) {
-            vec3 R = reflect(-V, N);
-            float horiz = smoothstep(-0.35, 0.45, R.y + 0.12 * sin(u_time * 0.9 + wp.x * 0.5));
-            vec3 chrome = mix(vec3(0.98, 0.20, 0.58), vec3(0.14, 0.88, 0.98), horiz);
-            albedo = mix(chrome, albedo * 0.9 + chrome * 0.35, keep);
-            metallic = 0.94;
-            rough = 0.12;
-            emissive += chrome * rim_fres * 0.40;
-        } else if (sk == 4) {
-            float wv = sin(wp.x * 6.5 + wp.z * 5.2 + sin(wp.z * 4.8 - wp.x * 3.2) * 2.2);
-            float band = smoothstep(-0.2, 0.65, wv);
-            vec3 steel = mix(vec3(0.15, 0.17, 0.36), vec3(0.86, 0.64, 0.28), band * 0.72);
-            albedo = mix(steel, albedo * 0.8 + steel * 0.38, keep);
-            metallic = 0.88;
-            rough = mix(0.28, 0.14, band);
-            emissive += vec3(0.52, 0.56, 0.98) * rim_fres * 0.30;
-        } else if (sk == 5) {
-            float n1 = sin(wp.x * 3.2 + sin(wp.z * 2.8 + wp.y * 2.4) * 1.8);
-            float n2 = cos(wp.z * 3.8 - sin(wp.x * 3.1 - wp.y * 2.2) * 1.6);
-            float crack = 1.0 - smoothstep(0.0, 0.24, abs(n1 + n2 * 0.7));
-            float pulse_m = 0.72 + 0.28 * sin(u_time * 2.4 + wp.x * 1.4);
-            albedo = mix(vec3(0.07, 0.06, 0.07), albedo * vec3(1.12, 0.62, 0.46), keep);
-            metallic = 0.34;
-            rough = 0.40;
-            emissive += mix(vec3(1.15, 0.24, 0.04), vec3(1.35, 0.78, 0.12), crack) * (crack * 1.05 * pulse_m + rim_fres * 0.34);
-        } else if (sk == 6) {
-            float brush = 0.92 + 0.08 * sin(wp.x * 46.0 + wp.z * 14.0);
-            vec3 gold = vec3(1.00, 0.78, 0.24) * brush;
-            albedo = mix(gold, albedo * vec3(1.15, 0.96, 0.55), keep * 0.85);
+        vec3 R = reflect(-V, N);
+        float rim_fres = pow(1.0 - NoV, 2.7);
+        float softbox1 = pow(max(dot(R, normalize(vec3(-0.34, 0.88, 0.44))), 0.0), 28.0);
+        float softbox2 = pow(max(dot(R, normalize(vec3(0.55, 0.62, -0.56))), 0.0), 18.0);
+
+        if (kid == -2) {
+            // Recessed switch plate / cable: ALWAYS deep matte negative space
+            albedo = mix(vec3(0.032, 0.036, 0.044), u_accent_sec * 0.07, 0.25);
+            metallic = 0.16;
+            rough = 0.76;
+            if (part < 0.5 && sk == 2) {
+                vec2 cg = abs(fract(wp.xz * 1.6) - 0.5);
+                float tr = smoothstep(0.47, 0.495, max(cg.x, cg.y));
+                emissive += vec3(0.06, 0.86, 0.54) * tr * 0.22 * fx;
+            }
+        } else if (kid == -4 || kid == -5) {
+            // Precision machined connectors, rotary knobs & case screws
             metallic = 0.96;
-            rough = 0.14;
-            emissive += vec3(1.0, 0.76, 0.22) * rim_fres * 0.32;
-        } else if (sk == 7) {
-            float phase = NoV * 1.25 + dot(wp, vec3(0.14, 0.20, 0.16)) - u_time * 0.22;
-            vec3 irid = 0.55 + 0.45 * cos(6.28318 * (phase + vec3(0.0, 0.33, 0.67)));
-            albedo = mix(irid, albedo * 0.65 + irid * 0.55, keep);
-            metallic = 0.92;
-            rough = 0.11;
-            emissive += irid * (0.16 + rim_fres * 0.66);
-        } else if (sk == 8) {
-            float doppler = smoothstep(-0.7, 0.7, N.x + 0.25 * sin(u_time * 1.2));
-            vec3 photon = mix(vec3(1.18, 0.64, 0.22), vec3(0.28, 0.86, 0.90), doppler);
-            albedo = mix(vec3(0.025, 0.028, 0.038), albedo * 0.48, keep);
-            metallic = 0.84;
-            rough = 0.12;
-            emissive += photon * (pow(1.0 - NoV, 2.1) * 1.15 + 0.07);
-        } else if (sk == 9) {
-            // 9: Crystal Glass — transparent optical dielectric keycaps & case + chromatic dispersion
-            vec3 R = reflect(-V, N);
-            vec3 refr = refract(-V, N, 0.66);
-            float disp = dot(refr, vec3(0.7, 0.5, 0.5)) * 5.0 + dot(wp, vec3(0.6, 0.5, 0.7));
-            vec3 caust = vec3(
-                0.5 + 0.5 * sin(disp + 0.35 + u_time * 0.7),
-                0.5 + 0.5 * sin(disp + 0.00 + u_time * 0.7),
-                0.5 + 0.5 * sin(disp - 0.35 + u_time * 0.7)
-            );
-            float glass_fres = pow(1.0 - NoV, 2.4);
-            float env_streak = pow(max(dot(R, normalize(vec3(-0.3, 0.85, 0.45))), 0.0), 14.0);
-            vec3 interior = mix(vec3(0.09, 0.16, 0.23), vec3(0.76, 0.93, 1.00), glass_fres * 0.72 + caust.b * 0.16);
-            albedo = mix(interior, albedo * 0.42 + interior * 0.62, keep);
-            metallic = 0.12;
-            rough = 0.06;
-            emissive += vec3(0.78, 0.94, 1.0) * (glass_fres * 0.72 + env_streak * 0.88) + caust * (0.12 + glass_fres * 0.22);
-        } else if (sk == 10) {
-            // 10: Genesis Patron (1/1 First Pro Subscriber) — liquid imperial platinum + solar-crown gold filigree
-            float fil = smoothstep(0.68, 0.92, sin(wp.x * 5.8 + sin(wp.z * 4.6 + wp.y * 4.2) * 2.1 + u_time * 0.9));
-            vec3 plat = mix(vec3(0.86, 0.89, 0.96), vec3(1.00, 0.84, 0.26), fil * 0.85);
-            albedo = mix(plat, albedo * 0.55 + plat * 0.52, keep * 0.75);
-            metallic = 0.98;
-            rough = 0.09;
-            emissive += mix(vec3(0.95, 0.98, 1.0), vec3(1.15, 0.88, 0.24), fil) * (rim_fres * 0.48 + fil * 0.30);
-        } else if (sk == 11) {
-            // 11: Eternal Founder (Lifetime Supporter) — astral titanium + sapphire-gold starlight core
-            float star1 = pow(max(0.0, sin(wp.x * 10.0 + wp.z * 14.0) * cos(wp.z * 12.0 - wp.x * 9.0)), 8.0);
-            float nebula = 0.5 + 0.5 * sin(wp.x * 2.1 + wp.z * 1.9 - u_time * 0.8);
-            vec3 astral = mix(vec3(0.07, 0.10, 0.24), vec3(0.24, 0.44, 0.86), nebula * 0.7);
-            albedo = mix(astral, albedo * 0.60 + astral * 0.52, keep);
-            metallic = 0.86;
-            rough = 0.14;
-            emissive += vec3(0.38, 0.68, 1.0) * rim_fres * 0.48 + vec3(1.15, 0.84, 0.28) * (star1 * 1.35 + rim_fres * 0.20);
+            rough = 0.16;
+            if (sk == 1 || sk == 7 || sk == 9) albedo = vec3(0.84, 0.90, 0.96);
+            else if (sk == 2)                  albedo = vec3(0.18, 0.72, 0.52);
+            else if (sk == 3)                  albedo = vec3(0.86, 0.44, 0.76);
+            else if (sk == 4 || sk == 11)      albedo = vec3(0.88, 0.70, 0.34);
+            else if (sk == 5)                  albedo = vec3(0.32, 0.26, 0.25);
+            else if (sk == 6 || sk == 10)      albedo = vec3(1.00, 0.82, 0.28);
+            else if (sk == 8)                  albedo = vec3(0.95, 0.62, 0.32);
+        } else if (kid == -1) {
+            // CNC machined keyboard chassis
+            if (sk == 1) {
+                float brush = 0.96 + 0.04 * sin(wp.x * 58.0 + wp.z * 12.0);
+                albedo = vec3(0.18, 0.28, 0.38) * brush;
+                metallic = 0.76;
+                rough = 0.22;
+                emissive += vec3(0.30, 0.78, 1.0) * rim_fres * 0.20;
+            } else if (sk == 2) {
+                albedo = vec3(0.058, 0.088, 0.076);
+                metallic = 0.64;
+                rough = 0.26;
+                emissive += vec3(0.06, 0.86, 0.54) * rim_fres * 0.22;
+            } else if (sk == 3) {
+                float horiz = smoothstep(-0.25, 0.42, R.y);
+                vec3 refl = mix(vec3(0.68, 0.16, 0.44), vec3(0.12, 0.68, 0.84), horiz);
+                albedo = mix(vec3(0.10, 0.08, 0.16), refl, 0.42);
+                metallic = 0.94;
+                rough = 0.11;
+                emissive += refl * (rim_fres * 0.26 + softbox1 * 0.22);
+            } else if (sk == 4) {
+                // Fine low-contrast Swedish Damasteel billet (14% tonal delta, champagne rim)
+                float fold = sin(wp.x * 14.0 + wp.z * 11.0 + sin(wp.z * 6.5 - wp.x * 4.5) * 1.8);
+                float grain = smoothstep(-0.35, 0.55, fold);
+                albedo = mix(vec3(0.095, 0.112, 0.172), vec3(0.215, 0.238, 0.318), grain);
+                metallic = 0.90;
+                rough = mix(0.27, 0.15, grain);
+                emissive += vec3(0.84, 0.66, 0.32) * (rim_fres * 0.20 + softbox1 * 0.12);
+            } else if (sk == 5) {
+                float n1 = sin(wp.x * 2.8 + sin(wp.z * 2.4 + wp.y * 2.0) * 1.5);
+                float n2 = cos(wp.z * 3.2 - sin(wp.x * 2.6 - wp.y * 1.8) * 1.4);
+                float crack = 1.0 - smoothstep(0.0, 0.085, abs(n1 + n2 * 0.72));
+                float pulse_m = 0.76 + 0.24 * sin(u_time * 2.0 + wp.x * 1.0);
+                albedo = vec3(0.072, 0.064, 0.068);
+                metallic = 0.36;
+                rough = 0.42;
+                emissive += mix(vec3(1.05, 0.24, 0.05), vec3(1.25, 0.62, 0.12), crack)
+                    * (crack * 0.68 * pulse_m + rim_fres * 0.22);
+            } else if (sk == 6) {
+                // Solid CNC-brushed 24K Sovereign Gold chassis (pairs with obsidian keycaps!)
+                float brush = 0.94 + 0.06 * sin(wp.x * 58.0 + wp.z * 14.0);
+                albedo = vec3(0.88, 0.67, 0.20) * brush;
+                metallic = 0.96;
+                rough = 0.16;
+                emissive += vec3(1.0, 0.78, 0.26) * (rim_fres * 0.18 + softbox1 * 0.18);
+            } else if (sk == 7) {
+                float phase = NoV * 1.35 + dot(wp, vec3(0.06, 0.09, 0.06)) - u_time * 0.16;
+                vec3 irid = 0.52 + 0.48 * cos(6.28318 * (phase + vec3(0.0, 0.33, 0.67)));
+                albedo = mix(vec3(0.15, 0.15, 0.21), irid * 0.55, 0.22 + rim_fres * 0.48);
+                metallic = 0.95;
+                rough = 0.10;
+                emissive += irid * (rim_fres * 0.38 + softbox1 * 0.28);
+            } else if (sk == 8) {
+                float doppler = smoothstep(-0.65, 0.65, N.x + 0.18 * sin(u_time * 0.9));
+                vec3 photon = mix(vec3(1.12, 0.62, 0.24), vec3(0.32, 0.80, 0.84), doppler);
+                albedo = vec3(0.028, 0.032, 0.042);
+                metallic = 0.86;
+                rough = 0.13;
+                emissive += photon * pow(1.0 - NoV, 2.3) * 0.80;
+            } else if (sk == 9) {
+                // Smoked optical crystal polycarbonate CNC housing
+                float glass_fres = pow(1.0 - NoV, 2.3);
+                albedo = vec3(0.13, 0.21, 0.29);
+                metallic = 0.14;
+                rough = 0.06;
+                vec3 prism = vec3(0.86, 0.94, 1.0) + vec3(0.14, 0.02, -0.10) * sin(NoV * 7.0 + wp.x * 0.7);
+                emissive += prism * (glass_fres * 0.50 + softbox1 * 0.64 + softbox2 * 0.26);
+            } else if (sk == 10) {
+                // Brushed 950 Imperial Platinum chassis
+                float brush = 0.96 + 0.04 * sin(wp.x * 68.0 + wp.z * 20.0);
+                albedo = vec3(0.76, 0.80, 0.86) * brush;
+                metallic = 0.97;
+                rough = 0.13;
+                emissive += mix(vec3(0.92, 0.95, 1.0), vec3(1.0, 0.84, 0.28), rim_fres) * (rim_fres * 0.24 + softbox1 * 0.20);
+            } else if (sk == 11) {
+                // Forged midnight sapphire titanium + delicate aventurine gold glints
+                vec3 cell = floor(wp * 5.0);
+                float h = fract(sin(dot(cell, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+                float glint = step(0.952, h) * pow(max(0.0, sin(u_time * 1.8 + h * 40.0 + NoV * 6.0)), 6.0);
+                albedo = vec3(0.082, 0.118, 0.228);
+                metallic = 0.88;
+                rough = 0.16;
+                emissive += vec3(0.36, 0.64, 1.0) * rim_fres * 0.24 + vec3(1.10, 0.82, 0.26) * (glint * 0.92 + softbox1 * 0.14);
+            }
+        } else if (kid >= 0 && kid < MAX_KEYS) {
+            // Sculpted mechanical keycaps: preserve target/pressed key cues so WPM speed stays 100% sharp!
+            float kglow = u_key_glow[kid];
+            vec3 ktint = u_key_tint[kid].rgb;
+            float key_sat = max(ktint.r, max(ktint.g, ktint.b)) - min(ktint.r, min(ktint.g, ktint.b));
+            float active_preserve = clamp(max(kglow * 1.25, smoothstep(0.24, 0.58, key_sat) * 0.85), 0.0, 0.90);
+            bool is_top = (part > 1.5);
+            bool is_bevel = (part > 0.5 && part <= 1.5);
+
+            vec3 cap_col = albedo;
+            float cap_metal = metallic;
+            float cap_rough = rough;
+            vec3 cap_em = vec3(0.0);
+
+            if (sk == 1) {
+                cap_col = is_top ? vec3(0.14, 0.23, 0.32) : (is_bevel ? vec3(0.42, 0.74, 0.92) : vec3(0.09, 0.15, 0.22));
+                cap_metal = is_bevel ? 0.68 : 0.24;
+                cap_rough = is_bevel ? 0.12 : 0.20;
+                cap_em = vec3(0.34, 0.82, 1.0) * (rim_fres * 0.28 + (is_bevel ? 0.10 : 0.0) + softbox1 * 0.20);
+            } else if (sk == 2) {
+                cap_col = is_top ? vec3(0.065, 0.095, 0.082) : (is_bevel ? vec3(0.14, 0.56, 0.38) : vec3(0.040, 0.060, 0.052));
+                cap_metal = is_bevel ? 0.72 : 0.18;
+                cap_rough = is_bevel ? 0.16 : 0.36;
+                cap_em = vec3(0.08, 0.92, 0.56) * (rim_fres * 0.24 + (is_bevel ? 0.18 : 0.0));
+            } else if (sk == 3) {
+                float horiz = smoothstep(-0.30, 0.45, R.y);
+                vec3 chr = mix(vec3(0.88, 0.22, 0.52), vec3(0.14, 0.84, 0.94), horiz);
+                cap_col = is_top ? mix(vec3(0.11, 0.09, 0.18), chr, 0.24) : (is_bevel ? chr : vec3(0.07, 0.06, 0.12));
+                cap_metal = is_bevel ? 0.94 : 0.76;
+                cap_rough = is_bevel ? 0.09 : 0.14;
+                cap_em = chr * (rim_fres * 0.26 + softbox1 * 0.24);
+            } else if (sk == 4) {
+                // Royal Damascus keycaps: satin blued-slate PBT top + brushed champagne-gold chamfer bevel!
+                cap_col = is_top ? vec3(0.095, 0.112, 0.178) : (is_bevel ? vec3(0.82, 0.64, 0.32) : vec3(0.060, 0.072, 0.116));
+                cap_metal = is_bevel ? 0.92 : 0.32;
+                cap_rough = is_bevel ? 0.15 : 0.34;
+                cap_em = vec3(0.84, 0.66, 0.32) * (rim_fres * 0.18 + (is_bevel ? 0.08 : 0.0));
+            } else if (sk == 5) {
+                cap_col = is_top ? vec3(0.082, 0.072, 0.076) : (is_bevel ? vec3(0.42, 0.14, 0.08) : vec3(0.052, 0.046, 0.048));
+                cap_metal = is_bevel ? 0.52 : 0.16;
+                cap_rough = is_bevel ? 0.22 : 0.42;
+                float emb = 0.78 + 0.22 * sin(u_time * 2.2 + wp.x * 0.8);
+                cap_em = vec3(1.10, 0.30, 0.06) * ((is_bevel ? 0.22 : 0.0) + rim_fres * 0.24) * emb;
+            } else if (sk == 6) {
+                // Keycult No.2 look: deep satin obsidian keycap top + mirror 24K bullion gold bevels!
+                cap_col = is_top ? vec3(0.088, 0.080, 0.066) : (is_bevel ? vec3(0.96, 0.75, 0.22) : vec3(0.056, 0.050, 0.040));
+                cap_metal = is_bevel ? 0.96 : 0.20;
+                cap_rough = is_bevel ? 0.12 : 0.36;
+                cap_em = vec3(1.0, 0.80, 0.26) * ((is_bevel ? 0.14 : 0.0) + rim_fres * 0.18 + softbox1 * 0.20);
+            } else if (sk == 7) {
+                float phase = NoV * 1.45 + dot(wp, vec3(0.08, 0.10, 0.08)) - u_time * 0.18;
+                vec3 irid = 0.54 + 0.46 * cos(6.28318 * (phase + vec3(0.0, 0.33, 0.67)));
+                cap_col = is_top ? mix(vec3(0.14, 0.14, 0.20), irid, 0.22) : (is_bevel ? mix(vec3(0.75), irid, 0.65) : vec3(0.09, 0.09, 0.14));
+                cap_metal = is_bevel ? 0.94 : 0.68;
+                cap_rough = is_bevel ? 0.08 : 0.14;
+                cap_em = irid * (rim_fres * 0.34 + softbox1 * 0.32);
+            } else if (sk == 8) {
+                float doppler = smoothstep(-0.65, 0.65, N.x + 0.18 * sin(u_time * 0.9));
+                vec3 photon = mix(vec3(1.14, 0.64, 0.24), vec3(0.32, 0.82, 0.86), doppler);
+                cap_col = is_top ? vec3(0.042, 0.046, 0.058) : (is_bevel ? vec3(0.09, 0.09, 0.12) : vec3(0.028, 0.030, 0.040));
+                cap_metal = is_bevel ? 0.88 : 0.42;
+                cap_rough = is_bevel ? 0.10 : 0.18;
+                cap_em = photon * (pow(1.0 - NoV, 2.3) * 0.64 + (is_bevel ? 0.18 : 0.0));
+            } else if (sk == 9) {
+                // True translucent optical crystal glass keycaps!
+                float glass_fres = pow(1.0 - NoV, 2.2);
+                vec3 refr = refract(-V, N, 0.68);
+                float disp = dot(refr, vec3(0.7, 0.5, 0.5)) * 4.2 + dot(wp, vec3(0.3, 0.2, 0.3));
+                vec3 prism = vec3(
+                    0.76 + 0.24 * sin(disp + 0.30 + u_time * 0.45),
+                    0.86 + 0.14 * sin(disp + 0.00 + u_time * 0.45),
+                    0.94 + 0.06 * sin(disp - 0.30 + u_time * 0.45)
+                );
+                cap_col = is_top ? vec3(0.11, 0.18, 0.25) : (is_bevel ? vec3(0.54, 0.78, 0.92) : vec3(0.08, 0.13, 0.19));
+                cap_metal = 0.12;
+                cap_rough = 0.05;
+                cap_em = prism * (glass_fres * 0.62 + (is_bevel ? 0.24 : 0.0) + softbox1 * 0.78 + softbox2 * 0.30);
+            } else if (sk == 10) {
+                // Genesis Patron (1/1): dark pearl-platinum top + mirror 24K gold bevel + platinum skirt
+                cap_col = is_top ? vec3(0.14, 0.15, 0.18) : (is_bevel ? vec3(0.98, 0.82, 0.28) : vec3(0.52, 0.56, 0.64));
+                cap_metal = is_bevel ? 0.97 : 0.56;
+                cap_rough = is_bevel ? 0.10 : 0.22;
+                cap_em = mix(vec3(0.92, 0.95, 1.0), vec3(1.0, 0.84, 0.26), is_bevel ? 0.8 : 0.35)
+                    * (rim_fres * 0.28 + softbox1 * 0.26);
+            } else if (sk == 11) {
+                // Eternal Founder: deep astral sapphire keycap top + aventurine gold bevel rim
+                cap_col = is_top ? vec3(0.075, 0.112, 0.220) : (is_bevel ? vec3(0.86, 0.68, 0.28) : vec3(0.048, 0.072, 0.148));
+                cap_metal = is_bevel ? 0.90 : 0.36;
+                cap_rough = is_bevel ? 0.14 : 0.26;
+                cap_em = vec3(0.38, 0.68, 1.0) * rim_fres * 0.28 + vec3(1.08, 0.82, 0.28) * ((is_bevel ? 0.14 : 0.0) + softbox1 * 0.18);
+            }
+
+            albedo = mix(cap_col, albedo, active_preserve);
+            metallic = mix(cap_metal, metallic, active_preserve * 0.7);
+            rough = mix(cap_rough, rough, active_preserve * 0.6);
+            emissive += cap_em * (1.0 - active_preserve * 0.45);
         }
     }
 
@@ -1470,11 +1599,13 @@ impl CyberMesh3DRenderer {
             if let Some(loc) = &self.u_chassis_col {
                 gl.uniform_3_f32_slice(Some(loc), &u.chassis_col);
             }
+            let active_skin = ACTIVE_MEGA_SKIN.load(Ordering::Relaxed);
+            let (acc_pri, acc_sec) = skin_accents(active_skin).unwrap_or((u.accent_pri, u.accent_sec));
             if let Some(loc) = &self.u_accent_pri {
-                gl.uniform_3_f32_slice(Some(loc), &u.accent_pri);
+                gl.uniform_3_f32_slice(Some(loc), &acc_pri);
             }
             if let Some(loc) = &self.u_accent_sec {
-                gl.uniform_3_f32_slice(Some(loc), &u.accent_sec);
+                gl.uniform_3_f32_slice(Some(loc), &acc_sec);
             }
             if let Some(loc) = &self.u_accent_ter {
                 gl.uniform_3_f32_slice(Some(loc), &u.accent_ter);
@@ -1498,7 +1629,7 @@ impl CyberMesh3DRenderer {
                 gl.uniform_4_f32_slice(Some(loc), u.key_tint.as_flattened());
             }
             if let Some(loc) = &self.u_skin {
-                gl.uniform_1_f32(Some(loc), ACTIVE_MEGA_SKIN.load(Ordering::Relaxed) as f32);
+                gl.uniform_1_f32(Some(loc), active_skin as f32);
             }
 
             gl.bind_vertex_array(Some(self.vao));

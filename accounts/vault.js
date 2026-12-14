@@ -14,7 +14,7 @@ export const MEGA_SKINS = [
     name: "Cryo Glacier",
     rarity: "Rare",
     maxSupply: 0, // 0 = open edition
-    tagline: "Sub-zero crystalline facet shader with glacial cyan Fresnel rim.",
+    tagline: "Bead-blasted arctic sapphire aluminum with translucent glacier-cut facets.",
     palette: ["#09131c", "#142738", "#38bdf8", "#a5f3fc", "#ecfeff"],
     accent: "#38bdf8",
     secondary: "#a5f3fc",
@@ -25,7 +25,7 @@ export const MEGA_SKINS = [
     name: "Emerald Circuit",
     rarity: "Rare",
     maxSupply: 0,
-    tagline: "Matte obsidian PCB traces pulsing with live emerald signal buses.",
+    tagline: "Stealth anodized carbon hardware with surgical emerald bevel inlays.",
     palette: ["#07120d", "#0e2219", "#10b981", "#6ee7b7", "#ecfdf5"],
     accent: "#10b981",
     secondary: "#6ee7b7",
@@ -36,7 +36,7 @@ export const MEGA_SKINS = [
     name: "Synthwave Chrome",
     rarity: "Epic",
     maxSupply: 2500,
-    tagline: "Mirror-polished vapor chrome reflecting neon magenta-cyan horizons.",
+    tagline: "Mirror-grade dark PVD vapor titanium reflecting a rose-cyan studio horizon.",
     palette: ["#12091c", "#241136", "#f43f8e", "#22d3ee", "#fdf4ff"],
     accent: "#f43f8e",
     secondary: "#22d3ee",
@@ -47,10 +47,10 @@ export const MEGA_SKINS = [
     name: "Royal Damascus",
     rarity: "Epic",
     maxSupply: 2500,
-    tagline: "Folded Damascus steel ripple grain anodized in royal indigo & bronze.",
-    palette: ["#0f101d", "#1c1f36", "#818cf8", "#f59e0b", "#eef2ff"],
-    accent: "#818cf8",
-    secondary: "#f59e0b",
+    tagline: "Acid-etched blued Swedish Damasteel billet paired with champagne-gold chamfers.",
+    palette: ["#0f101d", "#1c1f36", "#d4a24c", "#818cf8", "#eef2ff"],
+    accent: "#d4a24c",
+    secondary: "#818cf8",
   },
   {
     id: 5,
@@ -58,7 +58,7 @@ export const MEGA_SKINS = [
     name: "Obsidian Magma",
     rarity: "Legendary",
     maxSupply: 500,
-    tagline: "Fractured volcanic basalt cracked by glowing molten core fissures.",
+    tagline: "Bead-blasted volcanic basalt with recessed hairline ember seams.",
     palette: ["#120908", "#24120e", "#ff4d1c", "#ffb020", "#fff5eb"],
     accent: "#ff4d1c",
     secondary: "#ffb020",
@@ -69,7 +69,7 @@ export const MEGA_SKINS = [
     name: "24K Sovereign Gold",
     rarity: "Legendary",
     maxSupply: 500,
-    tagline: "CNC-brushed 24-karat bullion finish with incandescent solar specular.",
+    tagline: "Satin-brushed 24-karat bullion chassis set against deep obsidian negative space.",
     palette: ["#141006", "#29200c", "#fbbf24", "#fef08a", "#fffbeb"],
     accent: "#fbbf24",
     secondary: "#fef08a",
@@ -80,7 +80,7 @@ export const MEGA_SKINS = [
     name: "Prismatic Holo Diamond",
     rarity: "Mythic",
     maxSupply: 100,
-    tagline: "Thin-film iridescent rainbow diffraction across diamond-cut facets.",
+    tagline: "Optical anti-reflective coated titanium with razor thin-film spectral dispersion.",
     palette: ["#0d0d17", "#1a182e", "#e879f9", "#38bdf8", "#ffffff"],
     accent: "#e879f9",
     secondary: "#38bdf8",
@@ -92,7 +92,7 @@ export const MEGA_SKINS = [
     rarity: "Mythic",
     maxSupply: 100,
     source: "chest",
-    tagline: "Absorptive void core haloed by gold-to-teal relativistic photon fire.",
+    tagline: "Absorptive Vantablack titanium edged by amber-to-teal Doppler photon fire.",
     palette: ["#06070a", "#10131a", "#ffaa5c", "#72bec0", "#fff4de"],
     accent: "#ffaa5c",
     secondary: "#72bec0",
@@ -104,9 +104,9 @@ export const MEGA_SKINS = [
     rarity: "Exclusive",
     maxSupply: 0,
     source: "achievements",
-    unlockHint: "Unlock your first 3 achievements to earn for free across all 5 games.",
-    tagline: "True refractive clear crystal glass with chromatic dispersion & icy Fresnel edges.",
-    palette: ["#0b131b", "#182838", "#e0f2fe", "#7dd3fc", "#ffffff"],
+    unlockHint: "Unlock any 3 achievements to earn for free across all 5 games.",
+    tagline: "Optical refractive crystal glass with dual-softbox reflections and icy dispersion.",
+    palette: ["#0b131b", "#182838", "#bae6fd", "#f0f9ff", "#ffffff"],
     accent: "#bae6fd",
     secondary: "#f0f9ff",
   },
@@ -117,8 +117,8 @@ export const MEGA_SKINS = [
     rarity: "One-of-One",
     maxSupply: 1,
     source: "first_subscription",
-    unlockHint: "Exclusive 1-of-1 minted only to the first person ever to buy a Kayber Pro subscription.",
-    tagline: "One-of-one liquid imperial platinum crowned with living solar-gold filigree.",
+    unlockHint: "Exclusive 1-of-1 minted solely to the first Kayber Pro subscriber in history.",
+    tagline: "One-of-one brushed 950 imperial platinum framed with 24K crown-gold bevels.",
     palette: ["#101116", "#232530", "#fde047", "#f8fafc", "#ffffff"],
     accent: "#fde047",
     secondary: "#f8fafc",
@@ -131,7 +131,7 @@ export const MEGA_SKINS = [
     maxSupply: 0,
     source: "lifetime_license",
     unlockHint: "Minted exclusively for every Lifetime Supporter license holder.",
-    tagline: "Forged astral titanium enclosing a deep-space sapphire-gold starlight core.",
+    tagline: "Forged midnight-sapphire titanium inlaid with aventurine gold starlight glints.",
     palette: ["#090b16", "#151a33", "#60a5fa", "#fbbf24", "#f8fafc"],
     accent: "#60a5fa",
     secondary: "#fbbf24",
@@ -430,76 +430,101 @@ function escSvg(s) {
     .replaceAll('"', "&quot;");
 }
 
-// Renders a crisp standalone ERC-721 collectible SVG card for GET /kayber/api/nft/:id/image.svg
+// Renders a Swiss-watch-style Hardware Foundry Assay Certificate SVG for GET /kayber/api/nft/:id/image.svg
 export function renderNftCardSvg(record) {
   const skin = SKIN_BY_SLUG.get(record.skin_slug) || MEGA_SKINS[0];
   const [bg0, bg1, acc, sec, fg] = skin.palette;
   const editionStr =
     record.max_supply > 0
-      ? `#${record.edition} / ${record.max_supply}`
-      : `#${record.edition}`;
-  const shortHash = (record.payload_sha256 || "").slice(0, 16);
-  const shortPq = (record.pq_sig_b64 || record.signature_b64 || "").slice(0, 22);
+      ? `NO. ${String(record.edition).padStart(3, "0")} / ${String(record.max_supply).padStart(3, "0")}`
+      : `NO. ${String(record.edition).padStart(4, "0")} · OPEN`;
+  const shortHash = (record.payload_sha256 || "").slice(0, 20);
+  const shortPq = (record.pq_sig_b64 || record.signature_b64 || "").slice(0, 24);
   const mintedDate = new Date(record.minted_at || Date.now()).toISOString().slice(0, 10);
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="600" height="840" viewBox="0 0 600 840">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="${bg0}"/>
-      <stop offset="55%" stop-color="${bg1}"/>
-      <stop offset="100%" stop-color="${bg0}"/>
+    <linearGradient id="plate" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#0b0c10"/>
+      <stop offset="52%" stop-color="${bg0}"/>
+      <stop offset="100%" stop-color="#07080b"/>
     </linearGradient>
-    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="${acc}"/>
-      <stop offset="50%" stop-color="${sec}"/>
-      <stop offset="100%" stop-color="${acc}"/>
+    <linearGradient id="swatch" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="${bg1}"/>
+      <stop offset="55%" stop-color="${acc}" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="${sec}" stop-opacity="0.22"/>
     </linearGradient>
-    <radialGradient id="orb" cx="50%" cy="42%" r="48%">
-      <stop offset="0%" stop-color="${fg}" stop-opacity="0.95"/>
-      <stop offset="28%" stop-color="${acc}" stop-opacity="0.85"/>
-      <stop offset="68%" stop-color="${sec}" stop-opacity="0.32"/>
-      <stop offset="100%" stop-color="${bg0}" stop-opacity="0"/>
-    </radialGradient>
-    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
-      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="${sec}" stroke-opacity="0.09" stroke-width="1"/>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="${fg}" stop-opacity="0.85"/>
+      <stop offset="45%" stop-color="${acc}"/>
+      <stop offset="100%" stop-color="${sec}" stop-opacity="0.65"/>
+    </linearGradient>
+    <pattern id="microgrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="${fg}" stroke-opacity="0.035" stroke-width="1"/>
     </pattern>
   </defs>
-  <rect width="600" height="840" rx="28" fill="url(#bg)"/>
-  <rect width="600" height="840" rx="28" fill="url(#grid)"/>
-  <rect x="14" y="14" width="572" height="812" rx="22" fill="none" stroke="url(#rim)" stroke-width="3" stroke-opacity="0.88"/>
-  <rect x="26" y="26" width="548" height="788" rx="16" fill="none" stroke="${sec}" stroke-width="1" stroke-opacity="0.22"/>
 
-  <!-- Top rarity + edition header -->
-  <rect x="44" y="46" width="154" height="32" rx="16" fill="${acc}" fill-opacity="0.18" stroke="${acc}" stroke-width="1.2"/>
-  <text x="121" y="67" text-anchor="middle" fill="${fg}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700" letter-spacing="2">${escSvg(record.rarity.toUpperCase())}</text>
-  <text x="554" y="68" text-anchor="end" fill="${sec}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700">${escSvg(editionStr)}</text>
+  <!-- Architectural dark anodized assay plate -->
+  <rect width="600" height="840" rx="16" fill="url(#plate)"/>
+  <rect width="600" height="840" rx="16" fill="url(#microgrid)"/>
+  <rect x="18" y="18" width="564" height="804" rx="10" fill="none" stroke="${fg}" stroke-opacity="0.14" stroke-width="1"/>
+  <rect x="26" y="26" width="548" height="788" rx="6" fill="none" stroke="${acc}" stroke-opacity="0.28" stroke-width="1"/>
 
-  <!-- Center 3D faceted crystal / totem emblem -->
-  <circle cx="300" cy="316" r="196" fill="url(#orb)"/>
-  <g transform="translate(300,316)">
-    <polygon points="0,-138 118,-68 118,68 0,138 -118,68 -118,-68" fill="${bg0}" fill-opacity="0.72" stroke="url(#rim)" stroke-width="3"/>
-    <polygon points="0,-138 118,-68 0,0" fill="${acc}" fill-opacity="0.46"/>
-    <polygon points="118,-68 118,68 0,0" fill="${sec}" fill-opacity="0.34"/>
-    <polygon points="118,68 0,138 0,0" fill="${acc}" fill-opacity="0.22"/>
-    <polygon points="0,138 -118,68 0,0" fill="${sec}" fill-opacity="0.48"/>
-    <polygon points="-118,68 -118,-68 0,0" fill="${acc}" fill-opacity="0.62"/>
-    <polygon points="-118,-68 0,-138 0,0" fill="${fg}" fill-opacity="0.28"/>
-    <polygon points="0,-72 62,-36 62,36 0,72 -62,36 -62,-36" fill="none" stroke="${fg}" stroke-opacity="0.75" stroke-width="1.8"/>
-    <ellipse cx="0" cy="0" rx="168" ry="48" transform="rotate(-18)" fill="none" stroke="${sec}" stroke-opacity="0.65" stroke-width="2" stroke-dasharray="10 6"/>
-    <ellipse cx="0" cy="0" rx="154" ry="42" transform="rotate(14)" fill="none" stroke="${acc}" stroke-opacity="0.55" stroke-width="1.5"/>
+  <!-- Precision corner registration ticks -->
+  <path d="M40 52 V40 H52 M560 52 V40 H548 M40 788 V800 H52 M560 788 V800 H548" fill="none" stroke="${acc}" stroke-width="1.5" stroke-opacity="0.8"/>
+
+  <!-- Foundry header row -->
+  <text x="52" y="72" fill="${fg}" fill-opacity="0.58" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" letter-spacing="2.4">KAYBER HARDWARE FOUNDRY · ASSAY</text>
+  <text x="548" y="72" text-anchor="end" fill="${acc}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="700" letter-spacing="1.4">${escSvg(editionStr)}</text>
+  <line x1="52" y1="88" x2="548" y2="88" stroke="${fg}" stroke-opacity="0.10" stroke-width="1"/>
+
+  <!-- Central isometric milled architectural monolith specimen -->
+  <rect x="52" y="114" width="496" height="360" rx="8" fill="#08090d" stroke="${fg}" stroke-opacity="0.09" stroke-width="1"/>
+  <rect x="52" y="114" width="496" height="360" rx="8" fill="url(#swatch)" fill-opacity="0.30"/>
+  <g transform="translate(300,294)">
+    <!-- Subtle measurement crosshairs -->
+    <line x1="-195" y1="0" x2="195" y2="0" stroke="${fg}" stroke-opacity="0.07" stroke-width="1"/>
+    <line x1="0" y1="-138" x2="0" y2="138" stroke="${fg}" stroke-opacity="0.07" stroke-width="1"/>
+    <circle cx="0" cy="0" r="126" fill="none" stroke="${acc}" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="3 6"/>
+    <!-- Isometric sculpted block (Keycap / Tetromino silhouette) -->
+    <polygon points="0,-106 96,-52 0,4 -96,-52" fill="${bg1}" stroke="url(#edge)" stroke-width="1.6"/>
+    <polygon points="0,-78 66,-42 0,-6 -66,-42" fill="${acc}" fill-opacity="0.22" stroke="${fg}" stroke-opacity="0.38" stroke-width="1"/>
+    <polygon points="-96,-52 0,4 0,108 -96,52" fill="${bg0}" stroke="${acc}" stroke-opacity="0.55" stroke-width="1.4"/>
+    <polygon points="96,-52 0,4 0,108 96,52" fill="${bg1}" fill-opacity="0.92" stroke="${sec}" stroke-opacity="0.6" stroke-width="1.4"/>
+    <line x1="0" y1="4" x2="0" y2="108" stroke="${fg}" stroke-opacity="0.65" stroke-width="1.2"/>
+    <polygon points="-76,-34 -14,2 -14,76 -76,40" fill="${acc}" fill-opacity="0.10"/>
+    <polygon points="76,-34 14,2 14,76 76,40" fill="${sec}" fill-opacity="0.14"/>
   </g>
+  <text x="68" y="458" fill="${fg}" fill-opacity="0.45" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" letter-spacing="1.6">SHADER ID ${String(skin.id).padStart(2, "0")} · 5-GAME PBR FINISH</text>
+  <text x="532" y="458" text-anchor="end" fill="${acc}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700" letter-spacing="1.8">${escSvg(record.rarity.toUpperCase())}</text>
 
-  <!-- Title & Tagline -->
-  <text x="46" y="556" fill="${sec}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" letter-spacing="2.2">KAYBER × BRICK 3D MEGA SKIN NFT</text>
-  <text x="46" y="602" fill="${fg}" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="36" font-weight="800">${escSvg(skin.name)}</text>
-  <text x="46" y="636" fill="${fg}" fill-opacity="0.75" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="15">${escSvg(skin.tagline.slice(0, 62))}</text>
+  <!-- Specimen title & material spec -->
+  <text x="52" y="528" fill="${fg}" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="38" font-weight="700" letter-spacing="-0.8">${escSvg(skin.name)}</text>
+  <text x="52" y="558" fill="${fg}" fill-opacity="0.64" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="14">${escSvg(skin.tagline.slice(0, 68))}</text>
 
-  <!-- Cryptographic certificate footer -->
-  <rect x="44" y="672" width="512" height="118" rx="12" fill="#080a0e" fill-opacity="0.72" stroke="${sec}" stroke-opacity="0.28"/>
-  <text x="64" y="700" fill="${sec}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">TOKEN: ${escSvg(record.token_id)}  ·  OWNER: ${escSvg(record.owner_handle)}</text>
-  <text x="64" y="726" fill="${fg}" fill-opacity="0.82" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">SHA256: ${escSvg(shortHash)}…  ·  MINTED: ${escSvg(mintedDate)}</text>
-  <text x="64" y="752" fill="${acc}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">ML-DSA-65: ${escSvg(shortPq)}… (3,309B PQ)</text>
-  <text x="64" y="776" fill="${fg}" fill-opacity="0.60" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">POST-QUANTUM FIPS 204 + ED25519 · ALEXPRUTEANU.CLOUD/VAULT</text>
+  <!-- Palette calibration chips -->
+  <rect x="52" y="582" width="38" height="10" rx="2" fill="${bg0}" stroke="${fg}" stroke-opacity="0.2"/>
+  <rect x="96" y="582" width="38" height="10" rx="2" fill="${bg1}" stroke="${fg}" stroke-opacity="0.2"/>
+  <rect x="140" y="582" width="38" height="10" rx="2" fill="${acc}"/>
+  <rect x="184" y="582" width="38" height="10" rx="2" fill="${sec}"/>
+  <rect x="228" y="582" width="38" height="10" rx="2" fill="${fg}"/>
+
+  <!-- Cryptographic Assay Ledger -->
+  <line x1="52" y1="620" x2="548" y2="620" stroke="${fg}" stroke-opacity="0.12" stroke-width="1"/>
+  <text x="52" y="646" fill="${fg}" fill-opacity="0.44" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" letter-spacing="1.4">TOKEN SERIAL</text>
+  <text x="52" y="666" fill="${fg}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="600">${escSvg(record.token_id)}</text>
+
+  <text x="320" y="646" fill="${fg}" fill-opacity="0.44" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" letter-spacing="1.4">HOLDER · DATE</text>
+  <text x="320" y="666" fill="${fg}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">${escSvg(record.owner_handle)} · ${escSvg(mintedDate)}</text>
+
+  <text x="52" y="704" fill="${fg}" fill-opacity="0.44" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" letter-spacing="1.4">SHA-256 PAYLOAD DIGEST</text>
+  <text x="52" y="724" fill="${fg}" fill-opacity="0.82" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">${escSvg(shortHash)}…</text>
+
+  <text x="320" y="704" fill="${fg}" fill-opacity="0.44" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" letter-spacing="1.4">NIST FIPS 204 ML-DSA-65: 3,309 B</text>
+  <text x="320" y="724" fill="${acc}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">${escSvg(shortPq)}…</text>
+
+  <line x1="52" y1="752" x2="548" y2="752" stroke="${fg}" stroke-opacity="0.10" stroke-width="1"/>
+  <text x="52" y="778" fill="${fg}" fill-opacity="0.48" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5" letter-spacing="1.2">POST-QUANTUM FIPS 204 ML-DSA-65 + ED25519 · ALEXPRUTEANU.CLOUD/VAULT</text>
 </svg>`;
 }
