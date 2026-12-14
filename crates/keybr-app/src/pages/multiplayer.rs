@@ -18,7 +18,7 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
     centered_column(ui, SHELL_MAX_W, |ui| {
         #[cfg(target_arch = "wasm32")]
-        if crate::rooms::header(app, ui) {
+        if crate::rooms::header(app, ui, palette) {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
