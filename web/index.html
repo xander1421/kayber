@@ -43,6 +43,83 @@
       height: 100dvh;
     }
 
+    #studio-bar {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      padding: 5px 12px;
+      min-height: 36px;
+      background: #111318;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    #studio-bar::-webkit-scrollbar {
+      display: none;
+    }
+
+    .studio-home {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.28rem;
+      font-family: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      color: #9ba3b4;
+      text-decoration: none;
+      padding: 0.2rem 0.46rem;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      background: #161921;
+      transition: border-color 0.14s ease, color 0.14s ease;
+    }
+
+    .studio-home:hover {
+      color: #f4f5f8;
+      border-color: rgba(249, 115, 22, 0.5);
+    }
+
+    .bar-sep {
+      flex-shrink: 0;
+      width: 1px;
+      height: 16px;
+      background: rgba(255, 255, 255, 0.12);
+    }
+
+    .studio-routes {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.24rem;
+      white-space: nowrap;
+    }
+
+    .studio-tab {
+      font-family: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 0.69rem;
+      font-weight: 500;
+      color: #9ba3b4;
+      text-decoration: none;
+      padding: 0.2rem 0.5rem;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      background: #151820;
+      transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+    }
+
+    .studio-tab:hover {
+      color: #ededef;
+      border-color: rgba(255, 255, 255, 0.24);
+    }
+
+    .studio-tab.active {
+      color: #0c0d10;
+      background: #f97316;
+      border-color: #f97316;
+      font-weight: 700;
+    }
+
     #ad-slot-top-wrap {
       display: flex;
       justify-content: center;
@@ -252,6 +329,22 @@
   <noscript>Kayber requires JavaScript and WebAssembly with WebGL2 enabled to run.</noscript>
 
   <div id="shell">
+    <header id="studio-bar">
+      <a href="/" class="studio-home" title="Back to alexpruteanu.cloud">
+        <span aria-hidden="true">←</span>
+        <span>alexpruteanu</span>
+      </a>
+      <span class="bar-sep" aria-hidden="true"></span>
+      <nav class="studio-routes" aria-label="Arcade &amp; Typing Games">
+        <a href="/kayber/" class="studio-tab active" aria-current="page">Kayber</a>
+        <a href="/classic" class="studio-tab">Classic 9999</a>
+        <a href="/tetris" class="studio-tab">Tetris 100k</a>
+        <a href="/racing" class="studio-tab">Racing</a>
+        <a href="/snake" class="studio-tab">Snake</a>
+        <a href="/bowling" class="studio-tab">Bowling</a>
+        <a href="/benchmarks" class="studio-tab">AI Bench</a>
+      </nav>
+    </header>
     <!-- Optional 970x90 top ad slot (disabled by default; controlled via Settings on Web) -->
     <aside id="ad-slot-top-wrap" class="hidden" aria-label="Advertisement Top">
       <div id="ad-slot-top" class="ad-slot-box" data-slot="keybr_728x90_970x90_ATF"></div>
