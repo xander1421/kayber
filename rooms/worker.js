@@ -12,6 +12,49 @@ const encoder = new TextEncoder();
 const maxPasswordBytes = 64;
 const maxAuthFails = 10;
 const maxRoomBans = 64;
+const LEADERBOARD_GAMES = new Set(["tetris", "racing", "snake", "bowling"]);
+const LEADERBOARD_KINDS = new Set(["human", "agent"]);
+const LEADERBOARD_CAP = 100;
+const LEADERBOARD_SCORE_CAP = {
+  tetris: 9_999_999,
+  racing: 9_999_999,
+  snake: 9_999_999,
+  bowling: 300,
+};
+
+function corsHeaders(req, methods = "GET, POST, OPTIONS") {
+  const origin = req.headers.get("Origin") || "*";
+  const allow =
+    origins.has(origin) ||
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
+      ? origin
+      : "*";
+  return {
+    "Access-Control-Allow-Origin": allow,
+    "Access-Control-Allow-Methods": methods,
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Max-Age": "86400",
+  };
+}
+
+function jsonResponse(req, body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...corsHeaders(req),
+      ...extraHeaders,
+    },
+  });
+}
+
+function cleanText(val, maxLen) {
+  if (typeof val !== "string") return "";
+  return val
+    .replace(/[\u0000-\u001f\u007f<>]/g, "")
+    .trim()
+    .slice(0, maxLen);
+}
 const tetrisSeeds = [
   "9e3779b97f4a7c15",
   "c2b2ae3d27d4eb4f",
@@ -57,6 +100,60 @@ function equalBytes(a, b) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname.startsWith("/api/")) {
+      if (req.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHeaders(req) });
+      }
+      if (url.pathname === "/api/benchmarks/spec" && req.method === "GET") {
+        return jsonResponse(
+          req,
+          {
+            name: "Kayber & Brick 3D Arcade AI Agent Benchmark",
+            version: "1.0",
+            site: "https://www.alexpruteanu.cloud/benchmarks",
+            games: {
+              tetris: {
+                url: "https://www.alexpruteanu.cloud/tetris/",
+                metric: "lines",
+                maxScore: LEADERBOARD_SCORE_CAP.tetris,
+                browserApi: "window.brickBench",
+              },
+              racing: {
+                url: "https://www.alexpruteanu.cloud/racing/",
+                metric: "cars_overtaken",
+                maxScore: LEADERBOARD_SCORE_CAP.racing,
+                browserApi: "window.brickBench",
+              },
+              snake: {
+                url: "https://www.alexpruteanu.cloud/snake/",
+                metric: "apples",
+                maxScore: LEADERBOARD_SCORE_CAP.snake,
+                browserApi: "window.brickBench",
+              },
+              bowling: {
+                url: "https://www.alexpruteanu.cloud/bowling/",
+                metric: "strikes",
+                maxScore: LEADERBOARD_SCORE_CAP.bowling,
+                browserApi: "window.brickBench",
+              },
+            },
+            endpoints: {
+              leaderboard: "GET /api/leaderboard?game=tetris|racing|snake|bowling|all",
+              submit: "POST /api/leaderboard/submit",
+            },
+          },
+          200,
+          { "Cache-Control": "public, max-age=300" },
+        );
+      }
+      if (
+        (url.pathname === "/api/leaderboard" && req.method === "GET") ||
+        (url.pathname === "/api/leaderboard/submit" && req.method === "POST")
+      ) {
+        return env.ROOMS.getByName("leaderboard-v1").fetch(req);
+      }
+      return jsonResponse(req, { error: "Not found" }, 404);
+    }
     if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("WebSocket required", { status: 426 });
     if (
@@ -107,6 +204,136 @@ export class RaceRoom {
   bans = [];
   nextBanId = 0;
   authFails = new Map();
+  submitRates = new Map();
+
+  async handleLeaderboardGet(req, url) {
+    const gameParam = (url.searchParams.get("game") || "all").toLowerCase();
+    if (gameParam === "all") {
+      const games = {};
+      for (const g of LEADERBOARD_GAMES) {
+        const [humans, agents] = await Promise.all([
+          this.storage.get(`lb:${g}:human`),
+          this.storage.get(`lb:${g}:agent`),
+        ]);
+        games[g] = {
+          humans: Array.isArray(humans) ? humans : [],
+          agents: Array.isArray(agents) ? agents : [],
+        };
+      }
+      return jsonResponse(
+        req,
+        { game: "all", cap: LEADERBOARD_CAP, updatedAt: Date.now(), games },
+        200,
+        { "Cache-Control": "public, max-age=5" },
+      );
+    }
+    if (!LEADERBOARD_GAMES.has(gameParam)) {
+      return jsonResponse(req, { error: "Unknown game" }, 400);
+    }
+    const [humans, agents] = await Promise.all([
+      this.storage.get(`lb:${gameParam}:human`),
+      this.storage.get(`lb:${gameParam}:agent`),
+    ]);
+    return jsonResponse(
+      req,
+      {
+        game: gameParam,
+        cap: LEADERBOARD_CAP,
+        updatedAt: Date.now(),
+        humans: Array.isArray(humans) ? humans : [],
+        agents: Array.isArray(agents) ? agents : [],
+      },
+      200,
+      { "Cache-Control": "public, max-age=5" },
+    );
+  }
+
+  async handleLeaderboardSubmit(req) {
+    const ip =
+      req.headers.get("CF-Connecting-IP") ||
+      req.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+      "local";
+    const now = Date.now();
+    const recent = (this.submitRates.get(ip) || []).filter((t) => now - t < 60_000);
+    if (recent.length >= 24) {
+      return jsonResponse(req, { error: "Rate limit exceeded; retry in a minute." }, 429);
+    }
+    recent.push(now);
+    this.submitRates.set(ip, recent);
+
+    let body;
+    try {
+      const raw = await req.text();
+      if (raw.length > 2048) return jsonResponse(req, { error: "Payload too large" }, 413);
+      body = JSON.parse(raw);
+    } catch {
+      return jsonResponse(req, { error: "Invalid JSON" }, 400);
+    }
+
+    const game = typeof body?.game === "string" ? body.game.toLowerCase() : "";
+    const kind = typeof body?.kind === "string" ? body.kind.toLowerCase() : "human";
+    if (!LEADERBOARD_GAMES.has(game)) return jsonResponse(req, { error: "Invalid game" }, 400);
+    if (!LEADERBOARD_KINDS.has(kind)) return jsonResponse(req, { error: "Invalid kind" }, 400);
+
+    const name = cleanText(body?.name, 32);
+    if (name.length < 1) return jsonResponse(req, { error: "Name is required" }, 400);
+
+    const score = Math.floor(Number(body?.score));
+    const maxScore = LEADERBOARD_SCORE_CAP[game];
+    if (!Number.isFinite(score) || score <= 0 || score > maxScore) {
+      return jsonResponse(req, { error: `Score must be 1..${maxScore}` }, 400);
+    }
+
+    const metric = Math.max(0, Math.min(999_999, Math.floor(Number(body?.metric) || 0)));
+    const level = Math.max(0, Math.min(999, Math.floor(Number(body?.level) || 0)));
+    const provider = cleanText(body?.provider, 24);
+    const harness = cleanText(body?.harness, 32);
+    const seed = cleanText(String(body?.seed ?? ""), 24);
+    const ticks = Math.max(0, Math.min(100_000_000, Math.floor(Number(body?.ticks) || 0)));
+    const traceHash =
+      typeof body?.trace_hash === "string" && /^[a-f0-9]{16,64}$/i.test(body.trace_hash.trim())
+        ? body.trace_hash.trim().toLowerCase()
+        : "";
+
+    const entry = {
+      name,
+      score,
+      metric,
+      level,
+      ...(provider ? { provider } : {}),
+      ...(harness ? { harness } : {}),
+      ...(seed ? { seed } : {}),
+      ...(ticks ? { ticks } : {}),
+      ...(traceHash ? { trace_hash: traceHash } : {}),
+      ts: now,
+    };
+
+    const key = `lb:${game}:${kind}`;
+    const norm = name.toLowerCase();
+    const result = await this.storage.transaction(async (txn) => {
+      const existing = await txn.get(key);
+      const list = Array.isArray(existing) ? [...existing] : [];
+      const idx = list.findIndex((e) => (e.name || "").toLowerCase() === norm);
+      let improved = true;
+      if (idx >= 0) {
+        const prev = list[idx];
+        if (score > prev.score || (score === prev.score && metric > (prev.metric || 0))) {
+          list[idx] = entry;
+        } else {
+          improved = false;
+        }
+      } else {
+        list.push(entry);
+      }
+      list.sort((a, b) => b.score - a.score || (b.metric || 0) - (a.metric || 0) || a.ts - b.ts);
+      const trimmed = list.slice(0, LEADERBOARD_CAP);
+      await txn.put(key, trimmed);
+      const rank = trimmed.findIndex((e) => (e.name || "").toLowerCase() === norm) + 1;
+      return { rank, total: trimmed.length, improved, top: trimmed };
+    });
+
+    return jsonResponse(req, { ok: true, game, kind, ...result, entry }, 200);
+  }
 
   isBanned(cid, ip) {
     const pubIp = isLoopbackIp(ip) ? "" : ip;
@@ -133,6 +360,10 @@ export class RaceRoom {
   fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === "/admit") return this.admit();
+    if (url.pathname === "/api/leaderboard" && req.method === "GET")
+      return this.handleLeaderboardGet(req, url);
+    if (url.pathname === "/api/leaderboard/submit" && req.method === "POST")
+      return this.handleLeaderboardSubmit(req);
     if (url.pathname.startsWith("/tetris/") || url.pathname.startsWith("/tetris-stream/"))
       this.isTetris = true;
     if (url.pathname.startsWith("/stream/") || url.pathname.startsWith("/tetris-stream/")) {
