@@ -92,6 +92,8 @@ pub struct H3Conn {
     connect_stream: Option<StreamId>,
     game_stream: Option<StreamId>,
     session_id: u64,
+    game_tx_off: u64,
+    game_rx_off: u64,
     // Allocated ONLY during the ~1 ms CONNECT HEADERS parse, freed immediately after.
     connect_buf: Option<Vec<u8>>,
     // Inline stack buffer for the 3-byte WebTransport bidi stream header (0x40 0x41 session_id).
@@ -106,6 +108,8 @@ impl H3Conn {
             connect_stream: None,
             game_stream: None,
             session_id: 0,
+            game_tx_off: 0,
+            game_rx_off: 0,
             connect_buf: None,
             wt_hdr: [0; 16],
             wt_hdr_len: 0,
@@ -119,6 +123,21 @@ impl H3Conn {
         } else {
             None
         }
+    }
+
+    #[inline]
+    pub fn game_tx_off(&self) -> u64 {
+        self.game_tx_off
+    }
+
+    #[inline]
+    pub fn game_rx_off(&self) -> u64 {
+        self.game_rx_off
+    }
+
+    #[inline]
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     pub fn on_connected(&mut self, conn: &mut Connection) {
@@ -384,6 +403,7 @@ impl H3Conn {
                             match chunks.next(need) {
                                 Ok(Some(chunk)) => {
                                     let n = chunk.bytes.len();
+                                    self.game_rx_off += n as u64;
                                     self.wt_hdr[self.wt_hdr_len as usize..self.wt_hdr_len as usize + n]
                                         .copy_from_slice(&chunk.bytes);
                                     self.wt_hdr_len += n as u8;
@@ -477,6 +497,7 @@ impl H3Conn {
                             match chunks.next(scratch.len() - n) {
                                 Ok(Some(chunk)) => {
                                     let len = chunk.bytes.len();
+                                    self.game_rx_off += len as u64;
                                     scratch[n..n + len].copy_from_slice(&chunk.bytes);
                                     n += len;
                                 }
@@ -509,12 +530,15 @@ impl H3Conn {
     }
 
     #[inline]
-    pub fn write_game(&self, conn: &mut Connection, data: &[u8]) -> bool {
+    pub fn write_game(&mut self, conn: &mut Connection, data: &[u8]) -> bool {
         let Some(id) = self.game_stream() else {
             return false;
         };
         match conn.send_stream(id).write(data) {
-            Ok(written) => written == data.len(),
+            Ok(written) => {
+                self.game_tx_off += written as u64;
+                written == data.len()
+            }
             Err(_) => false,
         }
     }

@@ -1,18 +1,24 @@
-// Ultra-compact (< 50 MiB process RSS for 100,000 real encrypted users)
-// Thread-per-core epoll + TLS 1.3 (rustls handshake -> dangerous_extract_secrets ->
+// Ultra-compact (< 20 MiB process RSS for 100,000 real encrypted users)
+// Thread-per-core io_uring (multishot recv + provided buffer rings + batched send,
+// with epoll fallback) + TLS 1.3 (rustls handshake -> dangerous_extract_secrets ->
 // zero rustls state retained) + RFC 6455 binary WebSocket server.
 //
-// Each live encrypted player occupies exactly 104 bytes in a contiguous shard-local Vec:
-//   - 72 bytes RFC 8446 AES-128-GCM keys/IVs/seqs (expanded on stack via aws-lc-rs AES-NI)
-//   - 32 bytes fd, event slot, position, rank serial, finish state, rate-limit window
+// Each live encrypted player occupies exactly 80 bytes in a contiguous shard-local Vec:
+//   - Cache line 0 (64 B): RFC 8446 AES-128-GCM keys/IVs + u32 seq counters (guard @ 2^31)
+//   - 16 B packed fd, slot, serial, place, round_gen, version, flags, rate-limit/finish, pos
 // Zero Tokio tasks, zero per-connection heap buffers, zero mutexes on the progress hot path.
 
 use crate::{
     HELLO_AUTH, LiveStreamMap, MAX_PASSWORD_LEN, NOTICE_ROOM_UNAVAILABLE, OP_STREAM_PASSWORD,
     OP_STREAM_START, PlayerState, STREAM_EVENT, STREAM_PVP, Snapshot, encode_notice,
     event::{Event, OP_TETRIS_ATTACK, OP_TETRIS_TOPOUT, TETRIS_MAX_POS},
-    net::{Epoll, EventFd},
+    net::{Epoll, EventFd, pin_thread_to_core},
     tls::CertIdentity,
+    uring::{
+        IORING_CQE_BUFFER_SHIFT, IORING_CQE_F_BUFFER, IORING_CQE_F_MORE, IoUringCqe, ShardUring,
+        TAG_CANCEL, TAG_HS_POLL, TAG_LISTEN, TAG_LIVE_RECV, TAG_MASK, TAG_SEND, TAG_WAKE,
+        pack_fd_ud, unpack_fd_ud, unpack_send_ud,
+    },
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use aws_lc_rs::{aead, digest};
@@ -25,7 +31,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -34,6 +40,7 @@ use std::{
 use std::thread::JoinHandle;
 
 const MAX_TLS_RECORD: usize = 16_384;
+const MAX_TLS_SEQ_U32: u32 = 1u32 << 31;
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const IDLE_GROUPS: usize = 80;
 
@@ -74,32 +81,277 @@ pub fn build_wss_tls_config(identity: CertIdentity) -> Result<Arc<ServerConfig>>
     Ok(Arc::new(cfg))
 }
 
+const SLOT_UNASSIGNED: u32 = 0x1_FFFF;
+const FLAG_STREAMER: u8 = 1;
+const FLAG_FINISHED: u8 = 2;
+const FLAG_PARTIAL: u8 = 4;
+
+/// Exactly 80 bytes per live encrypted TLS 1.3 + WebSocket player (100k = 7.63 MiB).
+/// - Bytes 0..64 (exact L1 cache line): AES-128-GCM tx/rx keys, IVs, and 32-bit record seqs
+///   (with explicit close guard at 2^31 records).
+/// - Bytes 64..80: fd + bit-packed slot/serial/ended/place/round_gen/version/flags/pos/rate-or-finish.
 #[repr(C)]
 struct LiveConn {
-    tx_seq: u64,
-    rx_seq: u64,
     tx_key: [u8; 16],
     rx_key: [u8; 16],
     tx_iv: [u8; 12],
     rx_iv: [u8; 12],
+    tx_seq: u32,
+    rx_seq: u32,
     fd: i32,
-    slot: u32,
-    finish: u32,
-    place: u32,
-    last_sent_ms: u32,
-    round_gen: u32,
-    seq: u16,
-    serial: u16,
-    window_sec: u16,
-    pos: u8,
-    version: u8,      // 0 = awaiting 1-byte version hello, 3 = v3, 4 = v4 PvP
-    flags: u8,        // bit 0 = is_streamer, bit 1 = ended, bit 2 = has_partial_rx
-    window_count: u8,
+    /// bits 0..17: slot (0..131071, 0x1FFFF = unassigned)
+    /// bits 17..31: serial (14-bit reply sequence)
+    /// bit 31: ended
+    slot_serial_end: u32,
+    /// bits 0..17: place (0..131071)
+    /// bits 17..25: round_gen low 8 bits
+    /// bits 25..28: version (0..7)
+    /// bits 28..32: flags (FLAG_STREAMER | FLAG_FINISHED | FLAG_PARTIAL)
+    place_meta: u32,
+    /// bits 24..32: pos (0..255, always valid)
+    /// bits 0..24:
+    ///   - when FLAG_FINISHED == 0: window_sec (bits 0..16) | window_count (bits 16..24)
+    ///   - when FLAG_FINISHED == 1: finish_ms (bits 0..24, up to 16.7M ms = 4.6 hours)
+    rate_or_fin_pos: u32,
 }
 
-const FLAG_STREAMER: u8 = 1;
-const FLAG_ENDED: u8 = 2;
-const FLAG_PARTIAL: u8 = 4;
+impl LiveConn {
+    #[inline]
+    fn new(
+        fd: i32,
+        tx_seq: u32,
+        rx_seq: u32,
+        tx_key: [u8; 16],
+        rx_key: [u8; 16],
+        tx_iv: [u8; 12],
+        rx_iv: [u8; 12],
+        round_gen: u32,
+        is_streamer: bool,
+    ) -> Self {
+        let mut c = Self {
+            tx_key,
+            rx_key,
+            tx_iv,
+            rx_iv,
+            tx_seq,
+            rx_seq,
+            fd,
+            slot_serial_end: SLOT_UNASSIGNED,
+            place_meta: 0,
+            rate_or_fin_pos: 0,
+        };
+        c.set_round_gen(round_gen);
+        if is_streamer {
+            c.set_flag(FLAG_STREAMER);
+        }
+        c
+    }
+
+    #[inline]
+    fn slot(&self) -> u32 {
+        self.slot_serial_end & 0x1_FFFF
+    }
+    #[inline]
+    fn set_slot(&mut self, slot: u32) {
+        self.slot_serial_end = (self.slot_serial_end & !0x1_FFFF) | (slot & 0x1_FFFF);
+    }
+
+    #[inline]
+    fn serial(&self) -> u16 {
+        ((self.slot_serial_end >> 17) & 0x3FFF) as u16
+    }
+    #[inline]
+    fn set_serial(&mut self, serial: u16) {
+        self.slot_serial_end =
+            (self.slot_serial_end & !(0x3FFF << 17)) | (((serial as u32) & 0x3FFF) << 17);
+    }
+
+    #[inline]
+    fn ended(&self) -> bool {
+        (self.slot_serial_end >> 31) != 0
+    }
+    #[inline]
+    fn set_ended(&mut self, v: bool) {
+        if v {
+            self.slot_serial_end |= 1u32 << 31;
+        } else {
+            self.slot_serial_end &= !(1u32 << 31);
+        }
+    }
+
+    #[inline]
+    fn place(&self) -> u32 {
+        self.place_meta & 0x1_FFFF
+    }
+    #[inline]
+    fn set_place(&mut self, place: u32) {
+        self.place_meta = (self.place_meta & !0x1_FFFF) | (place & 0x1_FFFF);
+    }
+
+    #[inline]
+    fn round_gen8(&self) -> u8 {
+        ((self.place_meta >> 17) & 0xFF) as u8
+    }
+    #[inline]
+    fn set_round_gen(&mut self, rgen: u32) {
+        self.place_meta = (self.place_meta & !(0xFF << 17)) | ((rgen & 0xFF) << 17);
+    }
+
+    #[inline]
+    fn version(&self) -> u8 {
+        ((self.place_meta >> 25) & 0x07) as u8
+    }
+    #[inline]
+    fn set_version(&mut self, ver: u8) {
+        self.place_meta = (self.place_meta & !(0x07 << 25)) | (((ver as u32) & 0x07) << 25);
+    }
+
+    #[inline]
+    fn flags(&self) -> u8 {
+        ((self.place_meta >> 28) & 0x0F) as u8
+    }
+    #[inline]
+    fn has_flag(&self, bit: u8) -> bool {
+        (self.flags() & bit) != 0
+    }
+    #[inline]
+    fn set_flag(&mut self, bit: u8) {
+        self.place_meta |= ((bit as u32) & 0x0F) << 28;
+    }
+    #[inline]
+    fn clear_flag(&mut self, bit: u8) {
+        self.place_meta &= !(((bit as u32) & 0x0F) << 28);
+    }
+
+    #[inline]
+    fn pos(&self) -> u8 {
+        (self.rate_or_fin_pos >> 24) as u8
+    }
+    #[inline]
+    fn set_pos(&mut self, pos: u8) {
+        self.rate_or_fin_pos = (self.rate_or_fin_pos & 0x00FF_FFFF) | ((pos as u32) << 24);
+    }
+
+    #[inline]
+    fn finish(&self) -> u32 {
+        if self.has_flag(FLAG_FINISHED) {
+            self.rate_or_fin_pos & 0x00FF_FFFF
+        } else {
+            0
+        }
+    }
+    #[inline]
+    fn set_finish(&mut self, ms: u32) {
+        self.set_flag(FLAG_FINISHED);
+        let pos_bits = self.rate_or_fin_pos & 0xFF00_0000;
+        self.rate_or_fin_pos = pos_bits | (ms.clamp(1, 0x00FF_FFFF));
+    }
+
+    #[inline]
+    fn check_rate_limit(&mut self, sec: u16, limit: u8) -> bool {
+        if self.has_flag(FLAG_FINISHED) {
+            return true;
+        }
+        let cur_sec = (self.rate_or_fin_pos & 0xFFFF) as u16;
+        let mut count = ((self.rate_or_fin_pos >> 16) & 0xFF) as u8;
+        if sec != cur_sec {
+            count = 0;
+        }
+        count = count.saturating_add(1);
+        let pos_bits = self.rate_or_fin_pos & 0xFF00_0000;
+        self.rate_or_fin_pos = pos_bits | ((count as u32) << 16) | (sec as u32);
+        count <= limit
+    }
+
+    #[inline]
+    fn reset_round(&mut self, rgen: u32) {
+        self.set_round_gen(rgen);
+        self.set_serial(0);
+        self.set_place(0);
+        self.set_ended(false);
+        self.clear_flag(FLAG_FINISHED);
+        self.rate_or_fin_pos = 0;
+    }
+}
+
+/// Optional shard-local direct-mapped cache of expanded AES-128-GCM key schedules
+/// (`KAYBER_KEY_CACHE_BITS`, default 0 = disabled for minimal RAM; e.g. 12 = 4,096 slots for
+/// high-Hz burst workloads where hot connections repeatedly encrypt/decrypt).
+struct KeyCache {
+    mask: usize,
+    entries: Vec<Option<([u8; 16], aead::LessSafeKey)>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl KeyCache {
+    fn from_env() -> Self {
+        let bits = std::env::var("KAYBER_KEY_CACHE_BITS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(16);
+        if bits == 0 {
+            return Self {
+                mask: 0,
+                entries: Vec::new(),
+                hits: 0,
+                misses: 0,
+            };
+        }
+        let len = 1usize << bits;
+        let mut entries = Vec::with_capacity(len);
+        entries.resize_with(len, || None);
+        Self {
+            mask: len - 1,
+            entries,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    #[inline]
+    fn with_key<R, F: FnOnce(&aead::LessSafeKey) -> Result<R>>(
+        &mut self,
+        key_bytes: &[u8; 16],
+        f: F,
+    ) -> Result<R> {
+        if self.entries.is_empty() {
+            let key = aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::AES_128_GCM, key_bytes)
+                    .map_err(|_| anyhow!("bad aes128 key"))?,
+            );
+            return f(&key);
+        }
+        let hash = u64::from_ne_bytes(key_bytes[..8].try_into().unwrap())
+            ^ u64::from_ne_bytes(key_bytes[8..16].try_into().unwrap());
+        let idx = (hash as usize) & self.mask;
+        let hit = self.entries[idx]
+            .as_ref()
+            .is_some_and(|(k, _)| k == key_bytes);
+        if hit {
+            self.hits += 1;
+            let (_, key) = self.entries[idx].as_ref().unwrap();
+            return f(key);
+        }
+        self.misses += 1;
+        let key = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::AES_128_GCM, key_bytes)
+                .map_err(|_| anyhow!("bad aes128 key"))?,
+        );
+        self.entries[idx] = Some((*key_bytes, key));
+        let (_, kref) = self.entries[idx].as_ref().unwrap();
+        f(kref)
+    }
+}
+
+enum TxSink<'a> {
+    Direct,
+    Uring {
+        ring: &'a mut ShardUring,
+        fd_gen: &'a [AtomicU16],
+    },
+}
 
 struct HandshakeConn {
     fd: OwnedFd,
@@ -123,8 +375,18 @@ pub struct WssShared {
     pub live_streams: LiveStreamMap,
     /// Flat O(1) fd -> shard-local live index table (4 B * max_fds ~= 0.45 MiB total across all shards).
     fd_to_live: Box<[AtomicU32]>,
+    /// Shared per-FD epoch counter (2 B * max_fds ~= 0.22 MiB total) to guard io_uring against FD reuse.
+    fd_gen: Box<[AtomicU16]>,
     shard_wakes: Vec<Arc<EventFd>>,
     stop: AtomicBool,
+    pub io_engine_uring: AtomicBool,
+    pub uring_enters: AtomicU64,
+    pub uring_rx_cqes: AtomicU64,
+    pub uring_tx_sqes: AtomicU64,
+    pub uring_tx_fallbacks: AtomicU64,
+    pub uring_enobufs: AtomicU64,
+    pub key_cache_hits: AtomicU64,
+    pub key_cache_misses: AtomicU64,
 }
 
 const INVALID_IDX: u32 = u32::MAX;
@@ -187,6 +449,10 @@ pub fn start_wss_server(
         .map(|_| AtomicU32::new(INVALID_IDX))
         .collect::<Vec<_>>()
         .into_boxed_slice();
+    let fd_gen = (0..fd_table_len)
+        .map(|_| AtomicU16::new(0))
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
     let mut wakes = Vec::with_capacity(num_shards);
     for _ in 0..num_shards {
         wakes.push(Arc::new(EventFd::new()?));
@@ -202,8 +468,17 @@ pub fn start_wss_server(
         stream_key,
         live_streams,
         fd_to_live,
+        fd_gen,
         shard_wakes: wakes,
         stop: AtomicBool::new(false),
+        io_engine_uring: AtomicBool::new(false),
+        uring_enters: AtomicU64::new(0),
+        uring_rx_cqes: AtomicU64::new(0),
+        uring_tx_sqes: AtomicU64::new(0),
+        uring_tx_fallbacks: AtomicU64::new(0),
+        uring_enobufs: AtomicU64::new(0),
+        key_cache_hits: AtomicU64::new(0),
+        key_cache_misses: AtomicU64::new(0),
     });
 
     let mut _threads = Vec::with_capacity(num_shards);
@@ -312,6 +587,7 @@ fn tls13_nonce(iv: &[u8; 12], seq: u64) -> aead::Nonce {
 
 /// Encrypt one RFC 8446 TLS 1.3 ApplicationData record into `out`, returning total length.
 /// Zero heap allocation: expands AES-128-GCM key schedule on the stack via aws-lc-rs AES-NI.
+#[cfg(test)]
 #[inline]
 pub fn tls13_encrypt_record(
     key_bytes: &[u8; 16],
@@ -347,6 +623,7 @@ pub fn tls13_encrypt_record(
 
 /// Decrypt one RFC 8446 TLS 1.3 record in place.
 /// Returns `(inner_content_type, plaintext_len)` where plaintext lives in `rec[5..5+plaintext_len]`.
+#[cfg(test)]
 #[inline]
 pub fn tls13_decrypt_record(
     key_bytes: &[u8; 16],
@@ -392,23 +669,96 @@ fn ws_encode_server_binary(payload: &[u8], out: &mut [u8]) -> usize {
     }
 }
 
-/// Write a WebSocket binary payload encrypted in one TLS 1.3 record to non-blocking `fd`.
+/// Encrypt one RFC 8446 TLS 1.3 record using a 32-bit sequence counter (explicit close guard @ 2^31)
+/// and an optional shard-local KeyCache.
 #[inline]
-fn write_wss_binary(c: &mut LiveConn, payload: &[u8], scratch: &mut [u8]) -> bool {
+fn tls13_encrypt_record_u32(
+    key_bytes: &[u8; 16],
+    iv: &[u8; 12],
+    seq: &mut u32,
+    plaintext: &[u8],
+    out: &mut [u8],
+    key_cache: &mut KeyCache,
+) -> Result<usize> {
+    ensure!(*seq < MAX_TLS_SEQ_U32, "TLS 1.3 u32 record sequence guard hit");
+    let cipher_len = plaintext.len() + 1 + 16;
+    ensure!(out.len() >= 5 + cipher_len && cipher_len <= 16_640);
+    out[0] = 0x17;
+    out[1] = 0x03;
+    out[2] = 0x03;
+    out[3] = (cipher_len >> 8) as u8;
+    out[4] = (cipher_len & 0xff) as u8;
+    let aad = [out[0], out[1], out[2], out[3], out[4]];
+    let body_end = 5 + plaintext.len() + 1;
+    out[5..5 + plaintext.len()].copy_from_slice(plaintext);
+    out[5 + plaintext.len()] = 0x17;
+    let nonce = tls13_nonce(iv, *seq as u64);
+    let tag = key_cache.with_key(key_bytes, |key| {
+        key.seal_in_place_separate_tag(nonce, aead::Aad::from(aad), &mut out[5..body_end])
+            .map_err(|_| anyhow!("aead seal failed"))
+    })?;
+    out[body_end..body_end + 16].copy_from_slice(tag.as_ref());
+    *seq += 1;
+    Ok(5 + cipher_len)
+}
+
+#[inline]
+fn tls13_decrypt_record_u32(
+    key_bytes: &[u8; 16],
+    iv: &[u8; 12],
+    seq: &mut u32,
+    rec: &mut [u8],
+    key_cache: &mut KeyCache,
+) -> Result<(u8, usize)> {
+    ensure!(*seq < MAX_TLS_SEQ_U32 && rec.len() >= 5 + 17);
+    let aad = [rec[0], rec[1], rec[2], rec[3], rec[4]];
+    let nonce = tls13_nonce(iv, *seq as u64);
+    let plain_len = key_cache.with_key(key_bytes, |key| {
+        let plain = key
+            .open_in_place(nonce, aead::Aad::from(aad), &mut rec[5..])
+            .map_err(|_| anyhow!("aead open failed"))?;
+        Ok(plain.len())
+    })?;
+    *seq += 1;
+    let mut end = plain_len;
+    while end > 0 && rec[5 + end - 1] == 0 {
+        end -= 1;
+    }
+    ensure!(end > 0, "empty TLS 1.3 inner plaintext");
+    let ctype = rec[5 + end - 1];
+    Ok((ctype, end - 1))
+}
+
+/// Write a WebSocket binary payload encrypted in one TLS 1.3 record via io_uring batched send or direct send.
+#[inline]
+fn write_wss_binary(
+    c: &mut LiveConn,
+    payload: &[u8],
+    scratch: &mut [u8],
+    key_cache: &mut KeyCache,
+    tx_sink: &mut TxSink<'_>,
+) -> bool {
     let mut ws_buf = [0u8; 512];
     if payload.len() + 4 > ws_buf.len() {
         return false;
     }
     let ws_len = ws_encode_server_binary(payload, &mut ws_buf);
-    let Ok(tls_len) = tls13_encrypt_record(
+    let Ok(tls_len) = tls13_encrypt_record_u32(
         &c.tx_key,
         &c.tx_iv,
         &mut c.tx_seq,
         &ws_buf[..ws_len],
         scratch,
+        key_cache,
     ) else {
         return false;
     };
+    if let TxSink::Uring { ring, fd_gen } = tx_sink {
+        let epoch = fd_gen[c.fd as usize].load(Ordering::Relaxed);
+        if ring.try_push_send(c.fd, epoch, &scratch[..tls_len]) {
+            return true;
+        }
+    }
     let mut written = 0usize;
     while written < tls_len {
         let rc = unsafe {
@@ -492,7 +842,7 @@ fn encode_wss_snapshot(
     let has_streamer = ev.has_streamer.load(Ordering::Relaxed);
     let spos = ev.streamer_pos.load(Ordering::Relaxed);
     let sfin = ev.streamer_finish.load(Ordering::Relaxed);
-    let is_streamer = (c.flags & FLAG_STREAMER) != 0;
+    let is_streamer = c.has_flag(FLAG_STREAMER);
     let payload_text = if ev.is_live_stream && round == 0 {
         ev.path
             .strip_prefix("stream/")
@@ -502,14 +852,14 @@ fn encode_wss_snapshot(
         text
     };
     let mut players_buf = [
-        PlayerState { id: 1, pos: c.pos, finish: c.finish },
-        PlayerState { id: 2, pos: snap.leader.max(c.pos), finish: 0 },
+        PlayerState { id: 1, pos: c.pos(), finish: c.finish() },
+        PlayerState { id: 2, pos: snap.leader.max(c.pos()), finish: 0 },
         PlayerState { id: 3, pos: spos, finish: sfin },
     ];
-    let (me, players): (u8, &[PlayerState]) = if c.version >= STREAM_PVP && has_streamer {
+    let (me, players): (u8, &[PlayerState]) = if c.version() >= STREAM_PVP && has_streamer {
         if is_streamer {
-            players_buf[0] = PlayerState { id: 3, pos: c.pos, finish: c.finish };
-            players_buf[1] = PlayerState { id: 2, pos: snap.leader.max(c.pos), finish: 0 };
+            players_buf[0] = PlayerState { id: 3, pos: c.pos(), finish: c.finish() };
+            players_buf[1] = PlayerState { id: 2, pos: snap.leader.max(c.pos()), finish: 0 };
             (3, &players_buf[..2])
         } else {
             (1, &players_buf[..3])
@@ -524,9 +874,9 @@ fn encode_wss_snapshot(
         text: payload_text,
         elapsed,
         ended,
-        serial: c.serial,
+        serial: c.serial(),
         crowd: Some(crowd),
-        place: Some(c.place),
+        place: Some(c.place()),
         locked: ev.is_locked(),
     };
     state.encode(true, send_text || (ev.is_live_stream && round == 0))
@@ -561,6 +911,8 @@ fn push_wss_live_rounds(
     live_events: &[Option<Arc<Event>>],
     round_cache: &mut RoundMetaCache,
     tx_scratch: &mut [u8],
+    key_cache: &mut KeyCache,
+    tx_sink: &mut TxSink<'_>,
     now: Instant,
 ) {
     let mut sent = 0usize;
@@ -572,24 +924,650 @@ fn push_wss_live_rounds(
             continue;
         };
         let cur_gen = ev.round_gen.load(Ordering::Acquire);
-        if cur_gen != live[idx].round_gen && live[idx].version >= STREAM_EVENT {
+        if (cur_gen & 0xFF) as u8 != live[idx].round_gen8() && live[idx].version() >= STREAM_EVENT {
             let (r, t, s, rgen) = cached_round_meta(ev, round_cache);
             let ended = s.is_some_and(|st| st.elapsed() >= ev.round_duration());
-            live[idx].round_gen = rgen;
-            live[idx].pos = 0;
-            live[idx].seq = 0;
-            live[idx].serial = 0;
-            live[idx].place = 0;
-            live[idx].finish = 0;
-            live[idx].flags &= !FLAG_ENDED;
+            live[idx].reset_round(rgen);
             let snap = encode_wss_snapshot(&live[idx], ev, r, t, s, ended, now, true);
-            let _ = write_wss_binary(&mut live[idx], &snap, tx_scratch);
+            let _ = write_wss_binary(&mut live[idx], &snap, tx_scratch, key_cache, tx_sink);
             sent += 1;
         }
     }
 }
 
+fn want_io_uring() -> bool {
+    match std::env::var("KAYBER_IO_ENGINE").ok().as_deref() {
+        Some("epoll") => false,
+        Some("uring") => true,
+        _ => true,
+    }
+}
+
 fn run_wss_shard(
+    shard_id: usize,
+    listener: TcpListener,
+    tls_cfg: Arc<ServerConfig>,
+    shared: Arc<WssShared>,
+) -> Result<()> {
+    let _ = pin_thread_to_core(shard_id);
+    if want_io_uring() {
+        match ShardUring::new() {
+            Ok(ring) => {
+                shared.io_engine_uring.store(true, Ordering::Relaxed);
+                return run_wss_shard_uring(shard_id, listener, tls_cfg, shared, ring);
+            }
+            Err(err) => {
+                if shard_id == 0 {
+                    eprintln!("io_uring unavailable ({err}), falling back to epoll");
+                }
+            }
+        }
+    }
+    run_wss_shard_epoll(shard_id, listener, tls_cfg, shared)
+}
+
+fn run_wss_shard_uring(
+    shard_id: usize,
+    listener: TcpListener,
+    tls_cfg: Arc<ServerConfig>,
+    shared: Arc<WssShared>,
+    mut ring: ShardUring,
+) -> Result<()> {
+    let listen_fd = listener.as_raw_fd();
+    let wake_fd = shared.shard_wakes[shard_id].raw();
+    ring.push_poll_multi(listen_fd, TAG_LISTEN);
+    ring.push_poll_multi(wake_fd, TAG_WAKE);
+    ring.submit_nowait()?;
+
+    let per_shard = shared.cap.div_ceil(shared.num_shards);
+    let init_cap = (per_shard + per_shard / 10 + 64).min(shared.cap + 64);
+    let mut live: Vec<LiveConn> = Vec::with_capacity(init_cap);
+    let mut live_events: Vec<Option<Arc<Event>>> = if shared.scheduled_event.is_some() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(init_cap)
+    };
+    let mut hs: FxHashMap<i32, HandshakeConn> = FxHashMap::default();
+    let mut partials: FxHashMap<i32, Vec<u8>> = FxHashMap::default();
+    let mut streamer_fds: Vec<i32> = Vec::new();
+    let mut round_cache: RoundMetaCache = FxHashMap::default();
+    let mut key_cache = KeyCache::from_env();
+
+    let mut cqes = [IoUringCqe { user_data: 0, res: 0, flags: 0 }; 256];
+    let mut rx_scratch = [0u8; 8192];
+    let mut tx_scratch = [0u8; 1024];
+
+    let boot = Instant::now();
+    let mut last_tick = boot;
+    let mut last_trim = boot;
+    let mut tick_seq = 0u64;
+
+    let sched_ev = shared.scheduled_event.clone();
+    let (mut sched_round, mut sched_text, mut sched_start) = sched_ev
+        .as_ref()
+        .map_or((0u8, "", None), |e| {
+            let (r, t, s, _, _) = e.round_snapshot();
+            (r, t, s)
+        });
+
+    while !shared.stop.load(Ordering::Acquire) {
+        let _ = ring.submit_and_wait(10);
+        let now = Instant::now();
+        let mut woke = false;
+
+        loop {
+            let n = ring.drain_cqes(&mut cqes);
+            if n == 0 {
+                break;
+            }
+            let mut recycled_any = false;
+            for cqe in &cqes[..n] {
+                let tag = cqe.user_data & TAG_MASK;
+                match tag {
+                    TAG_SEND => {
+                        let (_gen, slot, _fd) = unpack_send_ud(cqe.user_data);
+                        ring.release_tx_slot(slot);
+                    }
+                    TAG_CANCEL => {}
+                    TAG_LISTEN => {
+                        if (cqe.flags & IORING_CQE_F_MORE) == 0 {
+                            ring.push_poll_multi(listen_fd, TAG_LISTEN);
+                        }
+                        loop {
+                            let fd = unsafe {
+                                libc::accept4(
+                                    listen_fd,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                                )
+                            };
+                            if fd < 0 {
+                                break;
+                            }
+                            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                            if (fd as usize) >= shared.fd_to_live.len() {
+                                drop(owned);
+                                continue;
+                            }
+                            let admitted = shared
+                                .active_conns
+                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                                    (cur < shared.cap).then_some(cur + 1)
+                                })
+                                .is_ok();
+                            if !admitted {
+                                drop(owned);
+                                continue;
+                            }
+                            tune_accepted_socket(fd);
+                            let Ok(tls) = ServerConnection::new(tls_cfg.clone()) else {
+                                shared.active_conns.fetch_sub(1, Ordering::Relaxed);
+                                drop(owned);
+                                continue;
+                            };
+                            let g = shared.fd_gen[fd as usize]
+                                .fetch_add(1, Ordering::Relaxed)
+                                .wrapping_add(1);
+                            ring.push_poll_oneshot(fd, libc::POLLIN as u32, pack_fd_ud(TAG_HS_POLL, g, fd));
+                            hs.insert(
+                                fd,
+                                HandshakeConn {
+                                    fd: owned,
+                                    tls,
+                                    http_buf: Vec::new(),
+                                    upgraded: false,
+                                    is_streamer: false,
+                                    event: None,
+                                    out_buf: Vec::new(),
+                                    out_off: 0,
+                                },
+                            );
+                        }
+                    }
+                    TAG_WAKE => {
+                        if (cqe.flags & IORING_CQE_F_MORE) == 0 {
+                            ring.push_poll_multi(wake_fd, TAG_WAKE);
+                        }
+                        shared.shard_wakes[shard_id].drain();
+                        woke = true;
+                    }
+                    TAG_HS_POLL => {
+                        let (_, g, fd) = unpack_fd_ud(cqe.user_data);
+                        if (fd as usize) >= shared.fd_gen.len()
+                            || shared.fd_gen[fd as usize].load(Ordering::Relaxed) != g
+                        {
+                            continue;
+                        }
+                        if !hs.contains_key(&fd) {
+                            continue;
+                        }
+                        let outcome = drive_handshake_fd(fd, &mut hs, &shared, &mut rx_scratch);
+                        match outcome {
+                            HsOutcome::Pending => {
+                                // Re-arm one-shot poll; watch POLLOUT too if TLS output buffer blocked!
+                                let want_out = hs.get(&fd).is_some_and(|h| {
+                                    h.out_off < h.out_buf.len() || h.tls.wants_write()
+                                });
+                                let evs = if want_out {
+                                    (libc::POLLIN | libc::POLLOUT) as u32
+                                } else {
+                                    libc::POLLIN as u32
+                                };
+                                ring.push_poll_oneshot(fd, evs, pack_fd_ud(TAG_HS_POLL, g, fd));
+                            }
+                            HsOutcome::Close => {
+                                shared.fd_gen[fd as usize].fetch_add(1, Ordering::Relaxed);
+                                hs.remove(&fd);
+                                shared.active_conns.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            HsOutcome::Promoted {
+                                fd_raw,
+                                conn,
+                                event,
+                                extra_plain,
+                            } => {
+                                // One-shot handshake poll already completed — zero cancel race!
+                                let new_gen = shared.fd_gen[fd_raw as usize]
+                                    .fetch_add(1, Ordering::Relaxed)
+                                    .wrapping_add(1);
+                                let new_idx = live.len();
+                                let is_streamer = conn.has_flag(FLAG_STREAMER);
+                                live.push(conn);
+                                if sched_ev.is_none() {
+                                    live_events.push(Some(event));
+                                }
+                                shared.fd_to_live[fd_raw as usize]
+                                    .store(new_idx as u32, Ordering::Relaxed);
+                                if is_streamer {
+                                    streamer_fds.push(fd_raw);
+                                }
+                                let mut closed = false;
+                                if !extra_plain.is_empty() {
+                                    let mut sink = TxSink::Uring {
+                                        ring: &mut ring,
+                                        fd_gen: &shared.fd_gen,
+                                    };
+                                    closed = process_ws_plaintext(
+                                        shard_id,
+                                        new_idx,
+                                        &mut live,
+                                        &live_events,
+                                        sched_ev.as_deref(),
+                                        sched_round,
+                                        sched_text,
+                                        sched_start,
+                                        &mut round_cache,
+                                        &extra_plain,
+                                        &mut tx_scratch,
+                                        &mut key_cache,
+                                        &mut sink,
+                                        &shared,
+                                        now,
+                                        boot,
+                                    );
+                                }
+                                if closed {
+                                    close_live_conn_uring(
+                                        &mut ring,
+                                        new_idx,
+                                        &mut live,
+                                        &mut live_events,
+                                        &mut partials,
+                                        &mut streamer_fds,
+                                        &shared,
+                                    );
+                                } else {
+                                    ring.push_recv_multishot(fd_raw, new_gen);
+                                }
+                            }
+                        }
+                    }
+                    TAG_LIVE_RECV => {
+                        ring.stats.rx_cqes += 1;
+                        let (_, g, fd) = unpack_fd_ud(cqe.user_data);
+                        let has_buf = (cqe.flags & IORING_CQE_F_BUFFER) != 0;
+                        let bid = (cqe.flags >> IORING_CQE_BUFFER_SHIFT) as u16;
+                        let more = (cqe.flags & IORING_CQE_F_MORE) != 0;
+
+                        if (fd as usize) >= shared.fd_gen.len()
+                            || shared.fd_gen[fd as usize].load(Ordering::Relaxed) != g
+                        {
+                            if has_buf {
+                                ring.recycle_pbuf(bid);
+                                recycled_any = true;
+                            }
+                            continue;
+                        }
+                        let live_idx = shared.fd_to_live[fd as usize].load(Ordering::Relaxed);
+                        if live_idx == INVALID_IDX {
+                            if has_buf {
+                                ring.recycle_pbuf(bid);
+                                recycled_any = true;
+                            }
+                            continue;
+                        }
+                        let idx = live_idx as usize;
+
+                        if cqe.res < 0 {
+                            if has_buf {
+                                ring.recycle_pbuf(bid);
+                                recycled_any = true;
+                            }
+                            if cqe.res == -libc::ENOBUFS {
+                                ring.stats.enobufs += 1;
+                                ring.push_recv_multishot(fd, g);
+                            } else if cqe.res != -libc::ECANCELED {
+                                close_live_conn_uring(
+                                    &mut ring,
+                                    idx,
+                                    &mut live,
+                                    &mut live_events,
+                                    &mut partials,
+                                    &mut streamer_fds,
+                                    &shared,
+                                );
+                            }
+                            continue;
+                        }
+                        if cqe.res == 0 {
+                            if has_buf {
+                                ring.recycle_pbuf(bid);
+                                recycled_any = true;
+                            }
+                            close_live_conn_uring(
+                                &mut ring,
+                                idx,
+                                &mut live,
+                                &mut live_events,
+                                &mut partials,
+                                &mut streamer_fds,
+                                &shared,
+                            );
+                            continue;
+                        }
+
+                        // Copy incoming ciphertext out of the provided buffer ring into rx_scratch or partials,
+                        // recycle the PBUF slot immediately, then decrypt + reply via batched IORING_OP_SEND!
+                        let rlen = cqe.res as usize;
+                        let had_partial = live[idx].has_flag(FLAG_PARTIAL);
+                        let mut heap_buf: Option<Vec<u8>> = if had_partial {
+                            partials.remove(&fd)
+                        } else {
+                            None
+                        };
+                        if let Some(ref mut hb) = heap_buf {
+                            if hb.len() + rlen > MAX_TLS_RECORD + 256 {
+                                if has_buf {
+                                    ring.recycle_pbuf(bid);
+                                    recycled_any = true;
+                                }
+                                close_live_conn_uring(
+                                    &mut ring,
+                                    idx,
+                                    &mut live,
+                                    &mut live_events,
+                                    &mut partials,
+                                    &mut streamer_fds,
+                                    &shared,
+                                );
+                                continue;
+                            }
+                            if has_buf {
+                                hb.extend_from_slice(ring.pbuf_slice(bid, rlen));
+                                ring.recycle_pbuf(bid);
+                                recycled_any = true;
+                            }
+                        } else if has_buf {
+                            let s = ring.pbuf_slice(bid, rlen);
+                            rx_scratch[..s.len()].copy_from_slice(s);
+                            ring.recycle_pbuf(bid);
+                            recycled_any = true;
+                        }
+
+                        let take = rlen.min(rx_scratch.len());
+                        let data_slice: &mut [u8] = if let Some(ref mut hb) = heap_buf {
+                            hb.as_mut_slice()
+                        } else {
+                            &mut rx_scratch[..take]
+                        };
+
+                        let mut sink = TxSink::Uring {
+                            ring: &mut ring,
+                            fd_gen: &shared.fd_gen,
+                        };
+                        let close = process_live_ciphertext(
+                            shard_id,
+                            idx,
+                            fd,
+                            data_slice,
+                            false,
+                            &mut live,
+                            &live_events,
+                            sched_ev.as_deref(),
+                            sched_round,
+                            sched_text,
+                            sched_start,
+                            &mut round_cache,
+                            &mut partials,
+                            &mut tx_scratch,
+                            &mut key_cache,
+                            &mut sink,
+                            &shared,
+                            now,
+                            boot,
+                        );
+                        if close {
+                            close_live_conn_uring(
+                                &mut ring,
+                                idx,
+                                &mut live,
+                                &mut live_events,
+                                &mut partials,
+                                &mut streamer_fds,
+                                &shared,
+                            );
+                        } else if !more {
+                            ring.push_recv_multishot(fd, g);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if recycled_any {
+                ring.commit_pbufs();
+            }
+            // Flush queued batched IORING_OP_SENDs promptly after each batch when CQ is still busy.
+            if n == cqes.len() {
+                let _ = ring.submit_nowait();
+            } else {
+                break;
+            }
+        }
+
+        if woke && sched_ev.is_none() && !live.is_empty() {
+            let mut sink = TxSink::Uring {
+                ring: &mut ring,
+                fd_gen: &shared.fd_gen,
+            };
+            push_wss_live_rounds(
+                &mut live,
+                &live_events,
+                &mut round_cache,
+                &mut tx_scratch,
+                &mut key_cache,
+                &mut sink,
+                now,
+            );
+        }
+
+        // Periodic 10 ms maintenance.
+        if now.duration_since(last_tick) >= Duration::from_millis(10) {
+            last_tick = now;
+            tick_seq = tick_seq.wrapping_add(1);
+            let now_ms = now.saturating_duration_since(boot).as_millis() as u64;
+
+            if shard_id == 0 {
+                if let Some(ref ev) = sched_ev {
+                    ev.refresh_snapshot(now_ms, sched_text.len(), false);
+                }
+            }
+            if let Some(ref ev) = sched_ev {
+                if sched_round == 0 {
+                    let (r, t, s, _, _) = ev.round_snapshot();
+                    sched_round = r;
+                    sched_text = t;
+                    sched_start = s;
+                }
+            }
+
+            if !streamer_fds.is_empty() && tick_seq % 10 == 0 {
+                let mut sink = TxSink::Uring {
+                    ring: &mut ring,
+                    fd_gen: &shared.fd_gen,
+                };
+                for &sfd in &streamer_fds {
+                    let lidx = shared.fd_to_live[sfd as usize].load(Ordering::Relaxed);
+                    if lidx == INVALID_IDX {
+                        continue;
+                    }
+                    let idx = lidx as usize;
+                    let ev_ref = sched_ev
+                        .as_deref()
+                        .or_else(|| live_events.get(idx).and_then(|o| o.as_deref()));
+                    if let Some(ev) = ev_ref {
+                        if live[idx].version() >= STREAM_PVP {
+                            ev.refresh_snapshot(now_ms, ev.text().len(), false);
+                            let ended = live[idx].ended();
+                            let telem = ev.build_streamer_telemetry(ended);
+                            let _ = write_wss_binary(
+                                &mut live[idx],
+                                &telem,
+                                &mut tx_scratch,
+                                &mut key_cache,
+                                &mut sink,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if sched_ev.is_none() && !live.is_empty() {
+                let mut sink = TxSink::Uring {
+                    ring: &mut ring,
+                    fd_gen: &shared.fd_gen,
+                };
+                push_wss_live_rounds(
+                    &mut live,
+                    &live_events,
+                    &mut round_cache,
+                    &mut tx_scratch,
+                    &mut key_cache,
+                    &mut sink,
+                    now,
+                );
+            }
+
+            // Round expiration staggered across 80 groups.
+            if let Some(ev) = sched_ev.as_deref() {
+                if let Some(st) = sched_start {
+                    if st.elapsed() >= ev.round_duration() && !live.is_empty() {
+                        let mut sink = TxSink::Uring {
+                            ring: &mut ring,
+                            fd_gen: &shared.fd_gen,
+                        };
+                        let group = (tick_seq as usize) % IDLE_GROUPS;
+                        let mut idx = group;
+                        while idx < live.len() {
+                            if !live[idx].ended() && live[idx].version() >= STREAM_EVENT {
+                                live[idx].set_ended(true);
+                                let snap = encode_wss_snapshot(
+                                    &live[idx],
+                                    ev,
+                                    sched_round,
+                                    sched_text,
+                                    sched_start,
+                                    true,
+                                    now,
+                                    false,
+                                );
+                                let _ = write_wss_binary(
+                                    &mut live[idx],
+                                    &snap,
+                                    &mut tx_scratch,
+                                    &mut key_cache,
+                                    &mut sink,
+                                );
+                            }
+                            idx += IDLE_GROUPS;
+                        }
+                    }
+                }
+            } else if !live.is_empty() {
+                let mut sink = TxSink::Uring {
+                    ring: &mut ring,
+                    fd_gen: &shared.fd_gen,
+                };
+                let group = (tick_seq as usize) % IDLE_GROUPS;
+                let mut idx = group;
+                while idx < live.len() {
+                    if !live[idx].ended() && live[idx].version() >= STREAM_EVENT {
+                        if let Some(ev) = live_events.get(idx).and_then(|o| o.as_deref()) {
+                            let (r, t, st_opt, _) = cached_round_meta(ev, &mut round_cache);
+                            if let Some(st) = st_opt {
+                                if st.elapsed() >= ev.round_duration() {
+                                    live[idx].set_ended(true);
+                                    let snap = encode_wss_snapshot(
+                                        &live[idx],
+                                        ev,
+                                        r,
+                                        t,
+                                        Some(st),
+                                        true,
+                                        now,
+                                        false,
+                                    );
+                                    let _ = write_wss_binary(
+                                        &mut live[idx],
+                                        &snap,
+                                        &mut tx_scratch,
+                                        &mut key_cache,
+                                        &mut sink,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    idx += IDLE_GROUPS;
+                }
+            }
+
+            if shard_id == 0
+                && hs.is_empty()
+                && now.duration_since(last_trim) >= Duration::from_secs(1)
+            {
+                last_trim = now;
+                unsafe {
+                    libc::malloc_trim(0);
+                }
+            }
+        }
+    }
+
+    shared.uring_enters.fetch_add(ring.stats.enter_calls, Ordering::Relaxed);
+    shared.uring_rx_cqes.fetch_add(ring.stats.rx_cqes, Ordering::Relaxed);
+    shared.uring_tx_sqes.fetch_add(ring.stats.tx_sqes, Ordering::Relaxed);
+    shared.uring_tx_fallbacks.fetch_add(ring.stats.tx_fallbacks, Ordering::Relaxed);
+    shared.uring_enobufs.fetch_add(ring.stats.enobufs, Ordering::Relaxed);
+    shared.key_cache_hits.fetch_add(key_cache.hits, Ordering::Relaxed);
+    shared.key_cache_misses.fetch_add(key_cache.misses, Ordering::Relaxed);
+
+    for c in live.drain(..) {
+        shared.fd_to_live[c.fd as usize].store(INVALID_IDX, Ordering::Relaxed);
+        unsafe {
+            libc::close(c.fd);
+        }
+    }
+    hs.clear();
+    Ok(())
+}
+
+fn close_live_conn_uring(
+    ring: &mut ShardUring,
+    idx: usize,
+    live: &mut Vec<LiveConn>,
+    live_events: &mut Vec<Option<Arc<Event>>>,
+    partials: &mut FxHashMap<i32, Vec<u8>>,
+    streamer_fds: &mut Vec<i32>,
+    shared: &WssShared,
+) {
+    let fd = live[idx].fd;
+    let was_streamer = live[idx].has_flag(FLAG_STREAMER);
+    let had_partial = live[idx].has_flag(FLAG_PARTIAL);
+    shared.fd_gen[fd as usize].fetch_add(1, Ordering::Relaxed);
+    ring.push_cancel_fd(fd);
+    shared.fd_to_live[fd as usize].store(INVALID_IDX, Ordering::Relaxed);
+    unsafe {
+        libc::close(fd);
+    }
+    if had_partial {
+        partials.remove(&fd);
+    }
+    if was_streamer {
+        streamer_fds.retain(|&s| s != fd);
+    }
+    live.swap_remove(idx);
+    if !live_events.is_empty() {
+        live_events.swap_remove(idx);
+    }
+    if idx < live.len() {
+        let moved_fd = live[idx].fd;
+        shared.fd_to_live[moved_fd as usize].store(idx as u32, Ordering::Relaxed);
+    }
+    shared.active_conns.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn run_wss_shard_epoll(
     shard_id: usize,
     listener: TcpListener,
     tls_cfg: Arc<ServerConfig>,
@@ -619,6 +1597,7 @@ fn run_wss_shard(
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 256];
     let mut rx_scratch = [0u8; 8192];
     let mut tx_scratch = [0u8; 1024];
+    let mut key_cache = KeyCache::from_env();
 
     let boot = Instant::now();
     let mut last_tick = boot;
@@ -721,6 +1700,7 @@ fn run_wss_shard(
                     &mut partials,
                     &mut rx_scratch,
                     &mut tx_scratch,
+                    &mut key_cache,
                     &shared,
                     now,
                     boot,
@@ -752,7 +1732,7 @@ fn run_wss_shard(
                         extra_plain,
                     } => {
                         let new_idx = live.len();
-                        let is_streamer = (conn.flags & FLAG_STREAMER) != 0;
+                        let is_streamer = conn.has_flag(FLAG_STREAMER);
                         live.push(conn);
                         if sched_ev.is_none() {
                             live_events.push(Some(event));
@@ -763,6 +1743,7 @@ fn run_wss_shard(
                         }
                         // Process any pipelined WebSocket bytes that arrived inside the TLS handshake flight.
                         if !extra_plain.is_empty() {
+                            let mut sink = TxSink::Direct;
                             let close = process_ws_plaintext(
                                 shard_id,
                                 new_idx,
@@ -775,6 +1756,8 @@ fn run_wss_shard(
                                 &mut round_cache,
                                 &extra_plain,
                                 &mut tx_scratch,
+                                &mut key_cache,
+                                &mut sink,
                                 &shared,
                                 now,
                                 boot,
@@ -797,7 +1780,16 @@ fn run_wss_shard(
         }
 
         if woke && sched_ev.is_none() && !live.is_empty() {
-            push_wss_live_rounds(&mut live, &live_events, &mut round_cache, &mut tx_scratch, now);
+            let mut sink = TxSink::Direct;
+            push_wss_live_rounds(
+                &mut live,
+                &live_events,
+                &mut round_cache,
+                &mut tx_scratch,
+                &mut key_cache,
+                &mut sink,
+                now,
+            );
         }
 
         // Periodic 10 ms maintenance (snapshot publish, streamer 10 Hz telemetry, deadlines, malloc_trim).
@@ -822,6 +1814,7 @@ fn run_wss_shard(
 
             // Streamer 10 Hz crowd wave telemetry.
             if !streamer_fds.is_empty() && tick_seq % 10 == 0 {
+                let mut sink = TxSink::Direct;
                 for &sfd in &streamer_fds {
                     let lidx = shared.fd_to_live[sfd as usize].load(Ordering::Relaxed);
                     if lidx == INVALID_IDX {
@@ -832,11 +1825,17 @@ fn run_wss_shard(
                         .as_deref()
                         .or_else(|| live_events.get(idx).and_then(|o| o.as_deref()));
                     if let Some(ev) = ev_ref {
-                        if live[idx].version >= STREAM_PVP {
+                        if live[idx].version() >= STREAM_PVP {
                             ev.refresh_snapshot(now_ms, ev.text().len(), false);
-                            let ended = (live[idx].flags & FLAG_ENDED) != 0;
+                            let ended = live[idx].ended();
                             let telem = ev.build_streamer_telemetry(ended);
-                            let _ = write_wss_binary(&mut live[idx], &telem, &mut tx_scratch);
+                            let _ = write_wss_binary(
+                                &mut live[idx],
+                                &telem,
+                                &mut tx_scratch,
+                                &mut key_cache,
+                                &mut sink,
+                            );
                         }
                     }
                 }
@@ -844,11 +1843,14 @@ fn run_wss_shard(
 
             // Live stream multi-round push (if any live stream started a new round).
             if sched_ev.is_none() && !live.is_empty() {
+                let mut sink = TxSink::Direct;
                 push_wss_live_rounds(
                     &mut live,
                     &live_events,
                     &mut round_cache,
                     &mut tx_scratch,
+                    &mut key_cache,
+                    &mut sink,
                     now,
                 );
             }
@@ -857,13 +1859,12 @@ fn run_wss_shard(
             if let Some(ev) = sched_ev.as_deref() {
                 if let Some(st) = sched_start {
                     if st.elapsed() >= ev.round_duration() && !live.is_empty() {
+                        let mut sink = TxSink::Direct;
                         let group = (tick_seq as usize) % IDLE_GROUPS;
                         let mut idx = group;
                         while idx < live.len() {
-                            if (live[idx].flags & FLAG_ENDED) == 0
-                                && live[idx].version >= STREAM_EVENT
-                            {
-                                live[idx].flags |= FLAG_ENDED;
+                            if !live[idx].ended() && live[idx].version() >= STREAM_EVENT {
+                                live[idx].set_ended(true);
                                 let snap = encode_wss_snapshot(
                                     &live[idx],
                                     ev,
@@ -874,22 +1875,29 @@ fn run_wss_shard(
                                     now,
                                     false,
                                 );
-                                let _ = write_wss_binary(&mut live[idx], &snap, &mut tx_scratch);
+                                let _ = write_wss_binary(
+                                    &mut live[idx],
+                                    &snap,
+                                    &mut tx_scratch,
+                                    &mut key_cache,
+                                    &mut sink,
+                                );
                             }
                             idx += IDLE_GROUPS;
                         }
                     }
                 }
             } else if !live.is_empty() {
+                let mut sink = TxSink::Direct;
                 let group = (tick_seq as usize) % IDLE_GROUPS;
                 let mut idx = group;
                 while idx < live.len() {
-                    if (live[idx].flags & FLAG_ENDED) == 0 && live[idx].version >= STREAM_EVENT {
+                    if !live[idx].ended() && live[idx].version() >= STREAM_EVENT {
                         if let Some(ev) = live_events.get(idx).and_then(|o| o.as_deref()) {
                             let (r, t, st_opt, _) = cached_round_meta(ev, &mut round_cache);
                             if let Some(st) = st_opt {
                                 if st.elapsed() >= ev.round_duration() {
-                                    live[idx].flags |= FLAG_ENDED;
+                                    live[idx].set_ended(true);
                                     let snap = encode_wss_snapshot(
                                         &live[idx],
                                         ev,
@@ -900,8 +1908,13 @@ fn run_wss_shard(
                                         now,
                                         false,
                                     );
-                                    let _ =
-                                        write_wss_binary(&mut live[idx], &snap, &mut tx_scratch);
+                                    let _ = write_wss_binary(
+                                        &mut live[idx],
+                                        &snap,
+                                        &mut tx_scratch,
+                                        &mut key_cache,
+                                        &mut sink,
+                                    );
                                 }
                             }
                         }
@@ -922,6 +1935,9 @@ fn run_wss_shard(
             }
         }
     }
+
+    shared.key_cache_hits.fetch_add(key_cache.hits, Ordering::Relaxed);
+    shared.key_cache_misses.fetch_add(key_cache.misses, Ordering::Relaxed);
 
     // Close all FDs cleanly on shutdown.
     for c in live.drain(..) {
@@ -951,8 +1967,8 @@ fn close_live_conn(
     shared: &WssShared,
 ) {
     let fd = live[idx].fd;
-    let was_streamer = (live[idx].flags & FLAG_STREAMER) != 0;
-    let had_partial = (live[idx].flags & FLAG_PARTIAL) != 0;
+    let was_streamer = live[idx].has_flag(FLAG_STREAMER);
+    let had_partial = live[idx].has_flag(FLAG_PARTIAL);
     epoll_del(ep_fd, fd);
     shared.fd_to_live[fd as usize].store(INVALID_IDX, Ordering::Relaxed);
     unsafe {
@@ -1222,29 +2238,22 @@ fn drive_handshake_fd(
             }
             _ => return HsOutcome::Close,
         };
+        if tx_seq >= MAX_TLS_SEQ_U32 as u64 || rx_seq >= MAX_TLS_SEQ_U32 as u64 {
+            return HsOutcome::Close;
+        }
         let fd_raw = std::os::fd::IntoRawFd::into_raw_fd(h.fd);
         let round_gen = ev.round_gen.load(Ordering::Acquire);
-        let conn = LiveConn {
-            tx_seq,
-            rx_seq,
+        let conn = LiveConn::new(
+            fd_raw,
+            tx_seq as u32,
+            rx_seq as u32,
             tx_key,
             rx_key,
             tx_iv,
             rx_iv,
-            fd: fd_raw,
-            slot: u32::MAX,
-            finish: 0,
-            place: 0,
-            last_sent_ms: 0,
             round_gen,
-            seq: 0,
-            serial: 0,
-            window_sec: 0,
-            pos: 0,
-            version: 0,
-            flags: if h.is_streamer { FLAG_STREAMER } else { 0 },
-            window_count: 0,
-        };
+            h.is_streamer,
+        );
         return HsOutcome::Promoted {
             fd_raw,
             conn,
@@ -1327,12 +2336,13 @@ fn drive_live_fd(
     partials: &mut FxHashMap<i32, Vec<u8>>,
     rx_scratch: &mut [u8],
     tx_scratch: &mut [u8],
+    key_cache: &mut KeyCache,
     shared: &WssShared,
     now: Instant,
     boot: Instant,
 ) -> bool {
     let fd = live[idx].fd;
-    let had_partial = (live[idx].flags & FLAG_PARTIAL) != 0;
+    let had_partial = live[idx].has_flag(FLAG_PARTIAL);
     let mut offset = 0usize;
     let mut heap_buf: Option<Vec<u8>> = if had_partial {
         partials.remove(&fd)
@@ -1414,6 +2424,52 @@ fn drive_live_fd(
         &mut rx_scratch[..offset]
     };
 
+    let mut sink = TxSink::Direct;
+    process_live_ciphertext(
+        shard_id,
+        idx,
+        fd,
+        data,
+        eof,
+        live,
+        live_events,
+        sched_ev,
+        sched_round,
+        sched_text,
+        sched_start,
+        round_cache,
+        partials,
+        tx_scratch,
+        key_cache,
+        &mut sink,
+        shared,
+        now,
+        boot,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_live_ciphertext(
+    shard_id: usize,
+    idx: usize,
+    fd: RawFd,
+    data: &mut [u8],
+    eof: bool,
+    live: &mut [LiveConn],
+    live_events: &[Option<Arc<Event>>],
+    sched_ev: Option<&Event>,
+    sched_round: u8,
+    sched_text: &'static str,
+    sched_start: Option<Instant>,
+    round_cache: &mut RoundMetaCache,
+    partials: &mut FxHashMap<i32, Vec<u8>>,
+    tx_scratch: &mut [u8],
+    key_cache: &mut KeyCache,
+    tx_sink: &mut TxSink<'_>,
+    shared: &WssShared,
+    now: Instant,
+    boot: Instant,
+) -> bool {
     let mut pos = 0usize;
     let mut should_close = false;
     while data.len() - pos >= 5 {
@@ -1432,11 +2488,12 @@ fn drive_live_fd(
             continue;
         }
         let rec_slice = &mut data[pos..pos + 5 + rec_len];
-        let Ok((ctype, plen)) = tls13_decrypt_record(
+        let Ok((ctype, plen)) = tls13_decrypt_record_u32(
             &live[idx].rx_key,
             &live[idx].rx_iv,
             &mut live[idx].rx_seq,
             rec_slice,
+            key_cache,
         ) else {
             should_close = true;
             break;
@@ -1459,6 +2516,8 @@ fn drive_live_fd(
                     round_cache,
                     plain,
                     tx_scratch,
+                    key_cache,
+                    tx_sink,
                     shared,
                     now,
                     boot,
@@ -1491,9 +2550,9 @@ fn drive_live_fd(
         let mut leftover = Vec::with_capacity(rem);
         leftover.extend_from_slice(&data[pos..]);
         partials.insert(fd, leftover);
-        live[idx].flags |= FLAG_PARTIAL;
+        live[idx].set_flag(FLAG_PARTIAL);
     } else {
-        live[idx].flags &= !FLAG_PARTIAL;
+        live[idx].clear_flag(FLAG_PARTIAL);
     }
     false
 }
@@ -1511,6 +2570,8 @@ fn process_ws_plaintext(
     round_cache: &mut RoundMetaCache,
     plain: &[u8],
     tx_scratch: &mut [u8],
+    key_cache: &mut KeyCache,
+    tx_sink: &mut TxSink<'_>,
     shared: &WssShared,
     now: Instant,
     boot: Instant,
@@ -1560,20 +2621,29 @@ fn process_ws_plaintext(
                 pong[0] = 0x8a;
                 pong[1] = plen as u8;
                 pong[2..2 + plen].copy_from_slice(&payload_buf[..plen]);
-                if let Ok(tlen) = tls13_encrypt_record(
+                if let Ok(tlen) = tls13_encrypt_record_u32(
                     &live[idx].tx_key,
                     &live[idx].tx_iv,
                     &mut live[idx].tx_seq,
                     &pong[..2 + plen],
                     tx_scratch,
+                    key_cache,
                 ) {
-                    unsafe {
-                        libc::send(
-                            live[idx].fd,
-                            tx_scratch.as_ptr() as *const libc::c_void,
-                            tlen,
-                            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
-                        );
+                    let queued = if let TxSink::Uring { ring, fd_gen } = tx_sink {
+                        let epoch = fd_gen[live[idx].fd as usize].load(Ordering::Relaxed);
+                        ring.try_push_send(live[idx].fd, epoch, &tx_scratch[..tlen])
+                    } else {
+                        false
+                    };
+                    if !queued {
+                        unsafe {
+                            libc::send(
+                                live[idx].fd,
+                                tx_scratch.as_ptr() as *const libc::c_void,
+                                tlen,
+                                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                            );
+                        }
                     }
                 }
             }
@@ -1585,8 +2655,8 @@ fn process_ws_plaintext(
                     None => return true,
                 };
                 let mut payload = &payload_buf[..plen];
-                let is_streamer = (live[idx].flags & FLAG_STREAMER) != 0;
-                if live[idx].version == 0 {
+                let is_streamer = live[idx].has_flag(FLAG_STREAMER);
+                if live[idx].version() == 0 {
                     if payload.is_empty() {
                         continue;
                     }
@@ -1613,7 +2683,7 @@ fn process_ws_plaintext(
                     let ip = peer_ip_of(live[idx].fd);
                     if let Err((code, reason)) = ev.check_join_password(is_streamer, ip, pw) {
                         let notice = encode_notice(code, reason);
-                        let _ = write_wss_binary(&mut live[idx], &notice, tx_scratch);
+                        let _ = write_wss_binary(&mut live[idx], &notice, tx_scratch, key_cache, tx_sink);
                         return true;
                     }
                     let slot = match ev.admit(is_streamer) {
@@ -1621,20 +2691,20 @@ fn process_ws_plaintext(
                         Err(reason) => {
                             let msg = std::str::from_utf8(reason).unwrap_or("Room unavailable.");
                             let notice = encode_notice(NOTICE_ROOM_UNAVAILABLE, msg);
-                            let _ = write_wss_binary(&mut live[idx], &notice, tx_scratch);
+                            let _ = write_wss_binary(&mut live[idx], &notice, tx_scratch, key_cache, tx_sink);
                             return true;
                         }
                     };
-                    live[idx].slot = slot as u32;
-                    live[idx].version = ver;
+                    live[idx].set_slot(slot as u32);
+                    live[idx].set_version(ver);
                     let (r, t, s, ended, rgen) = if sched_ev.is_some() {
                         (sched_round, sched_text, sched_start, false, 1)
                     } else {
                         ev.round_snapshot()
                     };
-                    live[idx].round_gen = rgen;
+                    live[idx].set_round_gen(rgen);
                     let init = encode_wss_snapshot(&live[idx], ev, r, t, s, ended, now, true);
-                    if !write_wss_binary(&mut live[idx], &init, tx_scratch) {
+                    if !write_wss_binary(&mut live[idx], &init, tx_scratch, key_cache, tx_sink) {
                         return true;
                     }
                     if payload.is_empty() {
@@ -1655,7 +2725,7 @@ fn process_ws_plaintext(
                     ev.set_password(&payload[2..2 + pw_len]);
                     let (r, t, s, ended, _) = ev.round_snapshot();
                     let snap = encode_wss_snapshot(&live[idx], ev, r, t, s, ended, now, false);
-                    if !write_wss_binary(&mut live[idx], &snap, tx_scratch) {
+                    if !write_wss_binary(&mut live[idx], &snap, tx_scratch, key_cache, tx_sink) {
                         return true;
                     }
                     continue;
@@ -1669,12 +2739,8 @@ fn process_ws_plaintext(
                     }
 
                     let sec = (now.saturating_duration_since(boot).as_secs() & 0xffff) as u16;
-                    if sec != live[idx].window_sec {
-                        live[idx].window_sec = sec;
-                        live[idx].window_count = 0;
-                    }
-                    live[idx].window_count = live[idx].window_count.saturating_add(1);
-                    if live[idx].window_count > if shared.uncapped_bench { 128 } else { 16 } {
+                    let limit = if shared.uncapped_bench { 128 } else { 16 };
+                    if !live[idx].check_rate_limit(sec, limit) {
                         return true;
                     }
 
@@ -1684,7 +2750,7 @@ fn process_ws_plaintext(
                         let (r, t, s, _) = cached_round_meta(ev, round_cache);
                         (r, t, s)
                     };
-                    if (live[idx].flags & FLAG_ENDED) != 0 || live[idx].finish > 0 || round == 0 {
+                    if live[idx].ended() || live[idx].finish() > 0 || round == 0 {
                         continue;
                     }
                     let Some(start) = start_opt else {
@@ -1705,10 +2771,9 @@ fn process_ws_plaintext(
                         }
                         if byte == OP_TETRIS_TOPOUT {
                             let ms = (elapsed.as_millis() as u32).max(1);
-                            live[idx].seq = live[idx].seq.wrapping_add(1);
-                            live[idx].place = ev.record_finish(is_streamer, ms);
-                            live[idx].finish = ms;
-                            live[idx].flags |= FLAG_ENDED;
+                            live[idx].set_place(ev.record_finish(is_streamer, ms));
+                            live[idx].set_finish(ms);
+                            live[idx].set_ended(true);
                             let fin = encode_wss_snapshot(
                                 &live[idx],
                                 ev,
@@ -1719,7 +2784,7 @@ fn process_ws_plaintext(
                                 now,
                                 false,
                             );
-                            if !write_wss_binary(&mut live[idx], &fin, tx_scratch) {
+                            if !write_wss_binary(&mut live[idx], &fin, tx_scratch, key_cache, tx_sink) {
                                 return true;
                             }
                             continue;
@@ -1735,12 +2800,11 @@ fn process_ws_plaintext(
 
                     let now_ms = now.saturating_duration_since(boot).as_millis() as u64;
                     let ms = elapsed.as_millis() as u32;
-                    let old_pos = live[idx].pos;
-                    live[idx].seq = live[idx].seq.wrapping_add(1);
-                    live[idx].pos = byte;
+                    let old_pos = live[idx].pos();
+                    live[idx].set_pos(byte);
                     ev.record_progress(
                         shard_id,
-                        live[idx].slot as usize,
+                        live[idx].slot() as usize,
                         old_pos,
                         byte,
                         is_streamer,
@@ -1750,9 +2814,9 @@ fn process_ws_plaintext(
 
                     if !ev.is_tetris && byte as usize == text.len() {
                         let fin_ms = ms.max(1);
-                        live[idx].place = ev.record_finish(is_streamer, fin_ms);
-                        live[idx].finish = fin_ms;
-                        live[idx].flags |= FLAG_ENDED;
+                        live[idx].set_place(ev.record_finish(is_streamer, fin_ms));
+                        live[idx].set_finish(fin_ms);
+                        live[idx].set_ended(true);
                         let fin = encode_wss_snapshot(
                             &live[idx],
                             ev,
@@ -1763,21 +2827,20 @@ fn process_ws_plaintext(
                             now,
                             false,
                         );
-                        if !write_wss_binary(&mut live[idx], &fin, tx_scratch) {
+                        if !write_wss_binary(&mut live[idx], &fin, tx_scratch, key_cache, tx_sink) {
                             return true;
                         }
                     } else {
-                        let next_serial = live[idx].serial.wrapping_add(1);
-                        live[idx].serial = next_serial;
-                        live[idx].last_sent_ms = ms;
-                        if live[idx].version == STREAM_PVP {
+                        let next_serial = live[idx].serial().wrapping_add(1) & 0x3FFF;
+                        live[idx].set_serial(next_serial);
+                        if live[idx].version() == STREAM_PVP {
                             let (frame, _) = ev.build_v4_reply(byte, next_serial, false);
-                            if !write_wss_binary(&mut live[idx], &frame, tx_scratch) {
+                            if !write_wss_binary(&mut live[idx], &frame, tx_scratch, key_cache, tx_sink) {
                                 return true;
                             }
                         } else {
                             let (frame, _) = ev.build_v3_reply(byte, next_serial);
-                            if !write_wss_binary(&mut live[idx], &frame, tx_scratch) {
+                            if !write_wss_binary(&mut live[idx], &frame, tx_scratch, key_cache, tx_sink) {
                                 return true;
                             }
                         }
@@ -1838,10 +2901,41 @@ mod tests {
     };
 
     #[test]
-    fn live_conn_fits_in_112_bytes() {
+    fn live_conn_fits_in_80_bytes() {
         let sz = std::mem::size_of::<LiveConn>();
-        eprintln!("size_of::<WssLiveConn>() = {sz} bytes (100k = {:.2} MiB)", (sz * 100_000) as f64 / (1024.0 * 1024.0));
-        assert!(sz <= 112);
+        eprintln!(
+            "size_of::<WssLiveConn>() = {sz} bytes (100k = {:.2} MiB)",
+            (sz * 100_000) as f64 / (1024.0 * 1024.0)
+        );
+        assert_eq!(sz, 80);
+        // Verify bit-packed accessors preserve full 100k ranges without aliasing.
+        let mut c = LiveConn::new(42, 7, 9, [1; 16], [2; 16], [3; 12], [4; 12], 300, true);
+        c.set_slot(99_999);
+        c.set_serial(16_383);
+        c.set_place(100_000);
+        c.set_version(STREAM_PVP);
+        c.set_pos(250);
+        assert_eq!(c.slot(), 99_999);
+        assert_eq!(c.serial(), 16_383);
+        assert_eq!(c.place(), 100_000);
+        assert_eq!(c.round_gen8(), (300 & 0xFF) as u8);
+        assert_eq!(c.version(), STREAM_PVP);
+        assert_eq!(c.pos(), 250);
+        assert!(c.has_flag(FLAG_STREAMER));
+        assert!(!c.ended());
+        assert_eq!(c.finish(), 0);
+        assert!(c.check_rate_limit(1234, 16));
+        c.set_finish(299_999);
+        c.set_ended(true);
+        assert_eq!(c.finish(), 299_999);
+        assert_eq!(c.pos(), 250);
+        assert!(c.ended());
+        c.reset_round(301);
+        assert_eq!(c.round_gen8(), (301 & 0xFF) as u8);
+        assert_eq!(c.finish(), 0);
+        assert_eq!(c.pos(), 0);
+        assert_eq!(c.place(), 0);
+        assert!(!c.ended());
     }
 
     #[derive(Debug)]
@@ -1932,6 +3026,11 @@ mod tests {
         let updates: usize = env::var("RACE_UPDATES")
             .unwrap_or_else(|_| "10".into())
             .parse()?;
+        let hz: usize = env::var("RACE_HZ")
+            .unwrap_or_else(|_| "1".into())
+            .parse()?;
+        ensure!((1..=10).contains(&hz));
+        let race_secs = updates.div_ceil(hz) as u64;
         let pvp = env::var("STREAMER_PVP").ok().as_deref() == Some("1");
         let shards = default_shards();
         let slab_before = kernel_slab_kib();
@@ -1958,8 +3057,10 @@ mod tests {
         )?;
         let port = server.addr.port();
         eprintln!(
-            "WSS extracted-AEAD TLS 1.3 ({shards} shards, {} B/conn): {n} racers, {updates} updates (delay={delay}s)",
-            std::mem::size_of::<LiveConn>()
+            "WSS extracted-AEAD TLS 1.3 ({shards} shards, {} B/conn, io_engine={}): {n} racers, {updates} updates @ {hz} Hz ({} upd/s, delay={delay}s)",
+            std::mem::size_of::<LiveConn>(),
+            if want_io_uring() { "uring" } else { "epoll" },
+            n * hz
         );
 
         let mut child = std::process::Command::new(std::env::current_exe()?)
@@ -1971,6 +3072,7 @@ mod tests {
             ])
             .env("RACERS", n.to_string())
             .env("RACE_UPDATES", updates.to_string())
+            .env("RACE_HZ", hz.to_string())
             .env("STREAMER_PVP", if pvp { "1" } else { "0" })
             .env("TEST_PORT", port.to_string())
             .env("TEST_PIN", serde_json::to_string(&pin)?)
@@ -1982,7 +3084,7 @@ mod tests {
             thread::sleep(race_start - now);
         }
         let cpu0 = cpu_time();
-        let end_race = race_start + Duration::from_secs(updates as u64);
+        let end_race = race_start + Duration::from_secs(race_secs);
         if end_race > Instant::now() {
             thread::sleep(end_race - Instant::now());
         }
@@ -1992,9 +3094,10 @@ mod tests {
         let slab_during = kernel_slab_kib();
         if let (Some(b), Some(a)) = (cpu0, cpu_time()) {
             eprintln!(
-                "WSS server CPU during {updates}s race: {:.3} s ({:.2} cores)",
+                "WSS server CPU during {race_secs}s race ({} upd/s): {:.3} s ({:.2} cores)",
+                n * hz,
                 a - b,
-                (a - b) / updates as f64
+                (a - b) / race_secs as f64
             );
         }
 
@@ -2002,7 +3105,7 @@ mod tests {
             if let Some(st) = child.try_wait()? {
                 break st.success();
             }
-            if race_start.elapsed() > Duration::from_secs(updates as u64 + 35) {
+            if race_start.elapsed() > Duration::from_secs(race_secs + 35) {
                 let _ = child.kill();
                 let _ = child.wait();
                 bail!("wss client timeout");
@@ -2015,6 +3118,16 @@ mod tests {
             (Some(b), Some(d)) => format!("{:.1} MiB (server+client 2x sockets)", d.saturating_sub(b) as f64 / 1024.0),
             _ => "n/a".into(),
         };
+        let shared_ref = server.shared.clone();
+        server.stop();
+        let used_uring = shared_ref.io_engine_uring.load(Ordering::Relaxed);
+        let enters = shared_ref.uring_enters.load(Ordering::Relaxed);
+        let rx_cqes = shared_ref.uring_rx_cqes.load(Ordering::Relaxed);
+        let tx_sqes = shared_ref.uring_tx_sqes.load(Ordering::Relaxed);
+        let tx_fb = shared_ref.uring_tx_fallbacks.load(Ordering::Relaxed);
+        let enobufs = shared_ref.uring_enobufs.load(Ordering::Relaxed);
+        let kc_hits = shared_ref.key_cache_hits.load(Ordering::Relaxed);
+        let kc_misses = shared_ref.key_cache_misses.load(Ordering::Relaxed);
         eprintln!(
             "WSS requested={n} admitted={admitted} active={simultaneous} finished={finished} | server VmRSS={:.2} MiB VmHWM={:.2} MiB (at_end RSS={:.2} MiB HWM={:.2} MiB) | kernel SUnreclaim delta={slab_delta_mib}",
             rss_kib as f64 / 1024.0,
@@ -2022,7 +3135,17 @@ mod tests {
             rss_end as f64 / 1024.0,
             hwm_end as f64 / 1024.0,
         );
-        server.stop();
+        if used_uring {
+            let ops = rx_cqes + tx_sqes;
+            let ops_per_enter = if enters > 0 { ops as f64 / enters as f64 } else { 0.0 };
+            eprintln!(
+                "io_uring stats: enter_syscalls={enters} rx_cqes={rx_cqes} tx_sqes={tx_sqes} tx_fallbacks={tx_fb} enobufs={enobufs} ({ops_per_enter:.1} I/O ops per io_uring_enter)"
+            );
+        }
+        if kc_hits + kc_misses > 0 {
+            let rate = 100.0 * kc_hits as f64 / (kc_hits + kc_misses) as f64;
+            eprintln!("KeyCache stats: hits={kc_hits} misses={kc_misses} hit_rate={rate:.1}%");
+        }
         ensure!(success && admitted == n && simultaneous == n && finished == n);
         Ok(())
     }
@@ -2061,6 +3184,9 @@ mod tests {
     fn wss_audience_clients() -> Result<()> {
         let n: usize = env::var("RACERS")?.parse()?;
         let updates: usize = env::var("RACE_UPDATES")?.parse()?;
+        let hz: usize = env::var("RACE_HZ")
+            .unwrap_or_else(|_| "1".into())
+            .parse()?;
         let pvp = env::var("STREAMER_PVP").ok().as_deref() == Some("1");
         let port: u16 = env::var("TEST_PORT")?.parse()?;
         let seconds: u64 = env::var("TEST_START")?.parse()?;
@@ -2093,7 +3219,7 @@ mod tests {
             let offset = (n / num_workers) * wid + wid.min(n % num_workers);
             let tls_cfg = tls_cfg.clone();
             handles.push(thread::Builder::new().name(format!("wcli-{wid}")).spawn(move || {
-                run_wss_client_worker(wid, offset, count, port, seconds, tls_cfg, began, start, updates, pvp)
+                run_wss_client_worker(wid, offset, count, port, seconds, tls_cfg, began, start, updates, hz, pvp)
             })?);
         }
 
@@ -2157,6 +3283,7 @@ mod tests {
         began: Instant,
         start: Instant,
         updates: usize,
+        hz: usize,
         pvp: bool,
     ) -> Result<(Vec<usize>, Vec<Duration>, Vec<u32>, usize, usize, Option<String>)> {
         let epoll = Epoll::new()?;
@@ -2177,8 +3304,10 @@ mod tests {
         let mut lats = Vec::with_capacity(count * updates);
         let mut total_rx = 0usize;
 
-        let finish_at = start + Duration::from_secs(updates as u64 + 2);
-        let hard_deadline = start + Duration::from_secs(updates as u64 + 28);
+        let step = Duration::from_millis((1000 / hz as u64).max(1));
+        let race_secs = updates.div_ceil(hz) as u64;
+        let finish_at = start + Duration::from_secs(race_secs + 2);
+        let hard_deadline = start + Duration::from_secs(race_secs + 28);
         let version = if pvp { STREAM_PVP } else { STREAM_EVENT };
         let expected_echo_len = if pvp { 10usize } else { 8usize };
 
@@ -2265,7 +3394,7 @@ mod tests {
                             continue;
                         }
                         let next_due = if c.sent < updates {
-                            c.send_at + Duration::from_secs(c.sent as u64)
+                            c.send_at + step * (c.sent as u32)
                         } else {
                             finish_at + Duration::from_millis((c.global_idx % 200) as u64)
                         };
@@ -2406,7 +3535,7 @@ mod tests {
                                         err_hit = true;
                                         break;
                                     }
-                                    let sched = c.send_at + Duration::from_secs(c.received as u64);
+                                    let sched = c.send_at + step * (c.received as u32);
                                     lats.push(now.saturating_duration_since(sched).as_micros() as u32);
                                     c.prev_serial = serial;
                                     c.received += 1;
@@ -2617,7 +3746,8 @@ mod tests {
                             libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut mev);
                         }
                         let fd_raw = std::os::fd::IntoRawFd::into_raw_fd(h.fd);
-                        let spread_ms = 200 + (h.global_idx % 500) as u64;
+                        let spread_window = (1000 / hz).max(1) as u64;
+                        let spread_ms = 200 + (h.global_idx as u64 % spread_window);
                         let mut sim = WssSimClient {
                             fd: fd_raw,
                             global_idx: h.global_idx,

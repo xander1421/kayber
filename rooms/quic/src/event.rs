@@ -143,6 +143,96 @@ impl SnapshotRing {
     }
 }
 
+/// Local region state exported at 20 Hz to the cluster coordinator.
+#[derive(Clone, Debug)]
+pub struct LocalRegionState {
+    pub counts: [u32; 256],
+    pub crowd: u32,
+    pub finished: u32,
+    pub has_streamer: bool,
+    pub streamer_pos: u8,
+    pub streamer_finish: u32,
+    pub garbage_seq: u32,
+    pub round_gen: u32,
+    pub is_tetris: bool,
+    pub text_len: u16,
+}
+
+/// Compute exact ranking, leader, median, streamer PvP counters, and normalized 32-bin crowd wave
+/// from a 256-bucket position histogram. Shared by single-node `Event` and `ClusterCoordinator`.
+pub fn compute_rank_snapshot(
+    total: &[u32; 256],
+    crowd: u32,
+    finished: u32,
+    with_wave: bool,
+    streamer_pos: u8,
+    streamer_finish: u32,
+    is_tetris: bool,
+    text_len: usize,
+    snap: &mut RankSnapshot,
+) {
+    let mut above = 0u32;
+    let mut leader = 0u8;
+    for p in (0..256).rev() {
+        if p > 0 && leader == 0 && total[p] > 0 {
+            leader = p as u8;
+        }
+        snap.ranks[p] = 1 + above;
+        if p > 0 {
+            above += total[p];
+        }
+    }
+    let srank = snap.ranks[streamer_pos as usize];
+
+    if with_wave {
+        // Compute median position + 32-bin normalized crowd wave histogram.
+        let mut wave_raw = [0u32; 32];
+        let len = if is_tetris {
+            (leader as usize).max(32)
+        } else {
+            text_len.max(1)
+        };
+        let at_start = crowd.saturating_sub(above);
+        wave_raw[0] = at_start;
+        let mut cum = at_start;
+        let half = crowd / 2;
+        let mut median = 0u8;
+        let mut found_median = cum >= half;
+        for p in 1..=len.min(255) {
+            let c = total[p];
+            if c > 0 {
+                let bin = ((p * 31) / len).min(31);
+                wave_raw[bin] += c;
+                cum += c;
+                if !found_median && cum >= half {
+                    median = p as u8;
+                    found_median = true;
+                }
+            }
+        }
+        let peak = wave_raw.iter().copied().max().unwrap_or(1).max(1);
+        for i in 0..32 {
+            snap.wave[i] = if wave_raw[i] == 0 {
+                0
+            } else {
+                (((wave_raw[i] as u64 * 255) / peak as u64).max(1)) as u8
+            };
+        }
+        snap.median = median;
+    } else {
+        snap.wave = [0; 32];
+        snap.median = 0;
+    }
+
+    snap.leader = leader;
+    snap.streamer_pos = streamer_pos;
+    snap.streamer_finish = streamer_finish;
+    snap.streamer_rank = srank;
+    snap.beating_streamer = srank.saturating_sub(1);
+    snap.crowd = crowd;
+    snap.finished = finished;
+}
+
 pub struct RoundState {
     pub round: u8,
     pub text: &'static str,
@@ -167,6 +257,12 @@ pub struct Event {
     pub streamer_finish: AtomicU32,
     pub garbage_seq: AtomicU32,
     pub round_gen: AtomicU32,
+    /// True once a streamer actually connects/acts locally on this edge node.
+    local_streamer: AtomicBool,
+    /// Optional multi-region cluster overrides (inactive in single-node mode).
+    cluster_active: AtomicBool,
+    cluster_crowd: AtomicU32,
+    cluster_finished: AtomicU32,
     counts_dirty: AtomicBool,
     round_state: Mutex<RoundState>,
     password: Mutex<Option<PasswordLock>>,
@@ -210,6 +306,10 @@ impl Event {
             streamer_finish: AtomicU32::new(0),
             garbage_seq: AtomicU32::new(0),
             round_gen: AtomicU32::new(1),
+            local_streamer: AtomicBool::new(false),
+            cluster_active: AtomicBool::new(false),
+            cluster_crowd: AtomicU32::new(0),
+            cluster_finished: AtomicU32::new(0),
             counts_dirty: AtomicBool::new(false),
             round_state: Mutex::new(RoundState {
                 round: 1,
@@ -267,6 +367,10 @@ impl Event {
             streamer_finish: AtomicU32::new(0),
             garbage_seq: AtomicU32::new(0),
             round_gen: AtomicU32::new(0),
+            local_streamer: AtomicBool::new(false),
+            cluster_active: AtomicBool::new(false),
+            cluster_crowd: AtomicU32::new(0),
+            cluster_finished: AtomicU32::new(0),
             counts_dirty: AtomicBool::new(false),
             round_state: Mutex::new(RoundState {
                 round: 0,
@@ -289,7 +393,92 @@ impl Event {
 
     #[inline]
     pub fn record_garbage_attack(&self) -> u32 {
+        self.local_streamer.store(true, Ordering::Relaxed);
         self.garbage_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    #[inline]
+    pub fn has_local_streamer(&self) -> bool {
+        self.local_streamer.load(Ordering::Relaxed) && self.has_streamer.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn effective_crowd(&self) -> u32 {
+        if self.cluster_active.load(Ordering::Acquire) {
+            self.cluster_crowd.load(Ordering::Relaxed)
+        } else {
+            self.joined.load(Ordering::Relaxed)
+        }
+    }
+
+    #[inline]
+    pub fn effective_finished(&self) -> u32 {
+        if self.cluster_active.load(Ordering::Acquire) {
+            self.cluster_finished.load(Ordering::Relaxed)
+        } else {
+            self.finished.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Snapshot this edge node's local sharded histogram + metadata for 20 Hz coordinator fanout.
+    pub fn local_region_report(&self) -> LocalRegionState {
+        let mut counts = [0u32; 256];
+        for sc in self.shard_counts.iter() {
+            for p in 1..256 {
+                counts[p] += sc.counts[p].load(Ordering::Relaxed);
+            }
+        }
+        let has_local_streamer = self.has_local_streamer();
+        let text_len = self
+            .round_state
+            .lock()
+            .unwrap()
+            .text
+            .len()
+            .min(u16::MAX as usize) as u16;
+        LocalRegionState {
+            counts,
+            crowd: self.joined.load(Ordering::Relaxed),
+            finished: self.finished.load(Ordering::Relaxed),
+            has_streamer: has_local_streamer,
+            streamer_pos: if has_local_streamer {
+                self.streamer_pos.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            streamer_finish: if has_local_streamer {
+                self.streamer_finish.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            garbage_seq: if has_local_streamer {
+                self.garbage_seq.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            round_gen: self.round_gen.load(Ordering::Relaxed),
+            is_tetris: self.is_tetris,
+            text_len,
+        }
+    }
+
+    /// Publish a global `RankSnapshot` received from the cluster coordinator into the triple-buffered
+    /// ring so all local viewers and OBS telemetry seamlessly serve global ranks, crowd & streamer state.
+    pub fn apply_cluster_snapshot(&self, snap: RankSnapshot, global_garbage_seq: u32) {
+        self.cluster_crowd.store(snap.crowd, Ordering::Relaxed);
+        self.cluster_finished.store(snap.finished, Ordering::Relaxed);
+        if !self.has_local_streamer() {
+            self.streamer_pos.store(snap.streamer_pos, Ordering::Relaxed);
+            self.streamer_finish
+                .store(snap.streamer_finish, Ordering::Relaxed);
+            self.garbage_seq.store(global_garbage_seq, Ordering::Relaxed);
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.ring.last_publish_ms.store(now_ms, Ordering::Relaxed);
+        self.ring.force_publish_with(|dst| *dst = snap);
+        self.cluster_active.store(true, Ordering::Release);
     }
 
     pub fn is_locked(&self) -> bool {
@@ -402,11 +591,12 @@ impl Event {
             sc.clear();
         }
         self.finished.store(0, Ordering::Relaxed);
+        self.cluster_finished.store(0, Ordering::Relaxed);
         self.streamer_pos.store(0, Ordering::Relaxed);
         self.streamer_finish.store(0, Ordering::Relaxed);
         self.garbage_seq.store(0, Ordering::Relaxed);
         self.round_gen.store(rs.rgen, Ordering::Release);
-        let crowd = self.joined.load(Ordering::Relaxed);
+        let crowd = self.effective_crowd();
         self.ring.force_publish_with(|snap| {
             *snap = RankSnapshot {
                 crowd,
@@ -426,6 +616,7 @@ impl Event {
         }
         if is_streamer {
             self.has_streamer.store(true, Ordering::Relaxed);
+            self.local_streamer.store(true, Ordering::Relaxed);
         }
         let Ok(index) = self
             .joined
@@ -466,7 +657,12 @@ impl Event {
             self.counts_dirty.store(true, Ordering::Relaxed);
         }
         if is_streamer {
+            self.has_streamer.store(true, Ordering::Relaxed);
+            self.local_streamer.store(true, Ordering::Relaxed);
             self.streamer_pos.store(new_pos, Ordering::Relaxed);
+        }
+        if self.cluster_active.load(Ordering::Relaxed) {
+            return;
         }
         // Keep exact 0 ms freshness for small crowds (<= 512) and 10 ms (100 Hz)
         // lock-free batching for massive crowds up to 100,000.
@@ -475,7 +671,7 @@ impl Event {
             self.refresh_snapshot(now_ms, text_len, true);
         } else {
             let last = self.ring.last_publish_ms.load(Ordering::Relaxed);
-            if now_ms >= last + 10 {
+            if now_ms >= last.saturating_add(10) {
                 self.refresh_snapshot(now_ms, text_len, false);
             }
         }
@@ -485,12 +681,17 @@ impl Event {
     pub fn record_finish(&self, is_streamer: bool, finish_ms: u32) -> u32 {
         let place = self.finished.fetch_add(1, Ordering::Relaxed) + 1;
         if is_streamer {
+            self.has_streamer.store(true, Ordering::Relaxed);
+            self.local_streamer.store(true, Ordering::Relaxed);
             self.streamer_finish.store(finish_ms, Ordering::Relaxed);
         }
         place
     }
 
     pub fn refresh_snapshot(&self, now_ms: u64, text_len: usize, force: bool) {
+        if self.cluster_active.load(Ordering::Relaxed) {
+            return;
+        }
         if !force && !self.counts_dirty.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -502,67 +703,21 @@ impl Event {
                     total[p] += sc.counts[p].load(Ordering::Relaxed);
                 }
             }
-            let mut above = 0u32;
-            let mut leader = 0u8;
-            for p in (0..256).rev() {
-                if p > 0 && leader == 0 && total[p] > 0 {
-                    leader = p as u8;
-                }
-                snap.ranks[p] = 1 + above;
-                if p > 0 {
-                    above += total[p];
-                }
-            }
             let crowd = self.joined.load(Ordering::Relaxed);
             let finished = self.finished.load(Ordering::Relaxed);
             let spos = self.streamer_pos.load(Ordering::Relaxed);
             let sfin = self.streamer_finish.load(Ordering::Relaxed);
-            let srank = snap.ranks[spos as usize];
-
-            if with_wave {
-                // Compute median position + 32-bin normalized crowd wave histogram.
-                let mut wave_raw = [0u32; 32];
-                let len = if self.is_tetris {
-                    (leader as usize).max(32)
-                } else {
-                    text_len.max(1)
-                };
-                let at_start = crowd.saturating_sub(above);
-                wave_raw[0] = at_start;
-                let mut cum = at_start;
-                let half = crowd / 2;
-                let mut median = 0u8;
-                let mut found_median = cum >= half;
-                for p in 1..=len.min(255) {
-                    let c = total[p];
-                    if c > 0 {
-                        let bin = ((p * 31) / len).min(31);
-                        wave_raw[bin] += c;
-                        cum += c;
-                        if !found_median && cum >= half {
-                            median = p as u8;
-                            found_median = true;
-                        }
-                    }
-                }
-                let peak = wave_raw.iter().copied().max().unwrap_or(1).max(1);
-                for i in 0..32 {
-                    snap.wave[i] = if wave_raw[i] == 0 {
-                        0
-                    } else {
-                        (((wave_raw[i] as u64 * 255) / peak as u64).max(1)) as u8
-                    };
-                }
-                snap.median = median;
-            }
-
-            snap.leader = leader;
-            snap.streamer_pos = spos;
-            snap.streamer_finish = sfin;
-            snap.streamer_rank = srank;
-            snap.beating_streamer = srank.saturating_sub(1);
-            snap.crowd = crowd;
-            snap.finished = finished;
+            compute_rank_snapshot(
+                &total,
+                crowd,
+                finished,
+                with_wave,
+                spos,
+                sfin,
+                self.is_tetris,
+                text_len,
+                snap,
+            );
         };
 
         self.ring.last_publish_ms.store(now_ms, Ordering::Relaxed);
@@ -582,7 +737,7 @@ impl Event {
     #[inline]
     pub fn build_v3_reply(&self, pos: u8, serial: u16) -> ([u8; 10], [u8; 8]) {
         let snap = self.snapshot();
-        let crowd = self.joined.load(Ordering::Relaxed);
+        let crowd = self.effective_crowd();
         let leader = snap.leader.max(pos);
         let rank = snap.ranks[pos as usize];
         let body = pack_compact(serial, pos, leader, rank, crowd);
@@ -596,7 +751,7 @@ impl Event {
     #[inline]
     pub fn build_v4_reply(&self, pos: u8, serial: u16, ended: bool) -> ([u8; 12], [u8; 10]) {
         let snap = self.snapshot();
-        let crowd = self.joined.load(Ordering::Relaxed);
+        let crowd = self.effective_crowd();
         let leader = snap.leader.max(pos);
         let rank = snap.ranks[pos as usize];
         let spos = self.streamer_pos.load(Ordering::Relaxed);
@@ -623,8 +778,8 @@ impl Event {
     /// for the 100k OBS Crowd Wave & Beat-the-Streamer scoreboard.
     pub fn build_streamer_telemetry(&self, ended: bool) -> [u8; 50] {
         let snap = self.snapshot();
-        let crowd = self.joined.load(Ordering::Relaxed);
-        let finished = self.finished.load(Ordering::Relaxed);
+        let crowd = self.effective_crowd();
+        let finished = self.effective_finished();
         let mut frame = [0u8; 50];
         frame[0] = 48;
         frame[1] = 0;

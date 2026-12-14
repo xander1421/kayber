@@ -9,18 +9,26 @@ use quinn_proto::{
 };
 use rcgen::{CertificateParams, DistinguishedName, DnType, PKCS_ECDSA_P256_SHA256};
 use rustls::{
-    crypto::CryptoProvider,
+    CipherSuiteCommon, SupportedCipherSuite, Tls13CipherSuite,
+    crypto::{
+        ActiveKeyExchange, CryptoProvider,
+        cipher::{AeadKey, Iv},
+        hmac,
+        tls13::{Hkdf, HkdfExpander, OkmBlock},
+    },
     quic::{self as rquic, KeyChange, Secrets, Suite, Version},
     server::NoServerSessionStorage,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
 use std::{
     any::Any,
+    cell::RefCell,
     io,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
+    time::{Duration, Instant},
 };
 
 pub static LIVE_RUSTLS_CONNS: AtomicUsize = AtomicUsize::new(0);
@@ -85,10 +93,429 @@ pub fn sha256_der(der: &[u8]) -> [u8; 32] {
     out
 }
 
+#[derive(Clone, Copy)]
+struct OneRttRawKeys {
+    tx_key: [u8; 16],
+    rx_key: [u8; 16],
+    tx_iv: [u8; 12],
+    rx_iv: [u8; 12],
+    tx_hp: [u8; 16],
+    rx_hp: [u8; 16],
+    tx_secret: [u8; 32],
+    rx_secret: [u8; 32],
+}
+
+/// Extracted 1-RTT QUIC AES-128-GCM keys, traffic secrets (for RFC 9001 §6 Key Update),
+/// CIDs, and packet numbers ready for promoting a live connection from `quinn-proto`
+/// into `SlimQuicConn`.
+#[derive(Clone, Copy)]
+pub struct CapturedOneRtt {
+    pub local_cid: u64,
+    pub peer_cid: [u8; 20],
+    pub peer_cid_len: u8,
+    pub tx_key: [u8; 16],
+    pub rx_key: [u8; 16],
+    pub tx_iv: [u8; 12],
+    pub rx_iv: [u8; 12],
+    pub tx_hp: [u8; 16],
+    pub rx_hp: [u8; 16],
+    pub tx_secret: [u8; 32],
+    pub rx_secret: [u8; 32],
+    pub tx_pn_next: u64,
+    pub rx_max_pn: u64,
+}
+
+/// Short-lived handshake/pre-promotion tap shared between `SlimTlsSession` and
+/// its 1-RTT `TapPacketKey` pair. Dropped completely when the connection is
+/// promoted to `SlimQuicConn`.
+pub struct QuicTap {
+    keys: Mutex<Option<OneRttRawKeys>>,
+    keys_ready: AtomicBool,
+    key_updated: AtomicBool,
+    local_cid_set: AtomicBool,
+    local_cid: AtomicU64,
+    peer_cid_words: [AtomicU64; 3],
+    peer_cid_len: AtomicU8, // 0xFF = unset, 0..=20 = valid
+    tx_pn_next: AtomicU64,
+    rx_max_pn_plus_1: AtomicU64,
+    tx_unacked_bits: AtomicU64,
+    high_unacked_pn_plus_1: AtomicU64,
+    largest_acked_plus_1: AtomicU64,
+}
+
+impl QuicTap {
+    fn new() -> Self {
+        Self {
+            keys: Mutex::new(None),
+            keys_ready: AtomicBool::new(false),
+            key_updated: AtomicBool::new(false),
+            local_cid_set: AtomicBool::new(false),
+            local_cid: AtomicU64::new(0),
+            peer_cid_words: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            peer_cid_len: AtomicU8::new(0xFF),
+            tx_pn_next: AtomicU64::new(0),
+            rx_max_pn_plus_1: AtomicU64::new(0),
+            tx_unacked_bits: AtomicU64::new(0),
+            high_unacked_pn_plus_1: AtomicU64::new(0),
+            largest_acked_plus_1: AtomicU64::new(0),
+        }
+    }
+
+    fn set_one_rtt_keys(&self, raw: OneRttRawKeys) {
+        *self.keys.lock().unwrap() = Some(raw);
+        self.keys_ready.store(true, Relaxed);
+    }
+
+    fn mark_key_updated(&self) {
+        self.key_updated.store(true, Relaxed);
+    }
+
+    fn record_local_cid(&self, cid: u64) {
+        self.local_cid.store(cid, Relaxed);
+        self.local_cid_set.store(true, Relaxed);
+    }
+
+    fn record_peer_cid(&self, cid: &[u8]) {
+        let len = cid.len().min(20);
+        let mut padded = [0u8; 24];
+        padded[..len].copy_from_slice(&cid[..len]);
+        self.peer_cid_words[0].store(u64::from_ne_bytes(padded[0..8].try_into().unwrap()), Relaxed);
+        self.peer_cid_words[1].store(u64::from_ne_bytes(padded[8..16].try_into().unwrap()), Relaxed);
+        self.peer_cid_words[2].store(u64::from_ne_bytes(padded[16..24].try_into().unwrap()), Relaxed);
+        self.peer_cid_len.store(len as u8, Relaxed);
+    }
+
+    fn record_tx_packet(&self, pn: u64, ack_eliciting: bool) {
+        self.tx_pn_next.fetch_max(pn.saturating_add(1), Relaxed);
+        if ack_eliciting {
+            if pn < 64 {
+                self.tx_unacked_bits.fetch_or(1u64 << pn, Relaxed);
+            } else {
+                self.high_unacked_pn_plus_1
+                    .fetch_max(pn.saturating_add(1), Relaxed);
+            }
+        }
+    }
+
+    fn record_rx_packet(&self, pn: u64, largest_acked: Option<u64>, acked_mask_64: u64) {
+        self.rx_max_pn_plus_1
+            .fetch_max(pn.saturating_add(1), Relaxed);
+        if acked_mask_64 != 0 {
+            self.tx_unacked_bits.fetch_and(!acked_mask_64, Relaxed);
+        }
+        if let Some(la) = largest_acked {
+            self.largest_acked_plus_1
+                .fetch_max(la.saturating_add(1), Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn tx_pn_next(&self) -> u64 {
+        self.tx_pn_next.load(Relaxed)
+    }
+
+    /// True once 1-RTT AES-128-GCM keys, CIDs, and ACKs covering `init_last_tx_pn`
+    /// have all been observed without key rotation.
+    #[inline]
+    pub fn ready_for_promotion(
+        &self,
+        init_last_tx_pn: u64,
+        init_sent_at: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if !self.keys_ready.load(Relaxed)
+            || self.key_updated.load(Relaxed)
+            || !self.local_cid_set.load(Relaxed)
+            || self.peer_cid_len.load(Relaxed) > 20
+            || self.rx_max_pn_plus_1.load(Relaxed) == 0
+        {
+            return false;
+        }
+        let tx_next = self.tx_pn_next.load(Relaxed);
+        let la_p1 = self.largest_acked_plus_1.load(Relaxed);
+        if la_p1 <= init_last_tx_pn {
+            return false;
+        }
+        let high_unacked = self.high_unacked_pn_plus_1.load(Relaxed);
+        if high_unacked > la_p1 {
+            return false;
+        }
+        if self.tx_unacked_bits.load(Relaxed) == 0 {
+            return true;
+        }
+        // Fallback when an early packet was lost and retransmitted under a higher PN:
+        // once the highest transmitted PN is ACKed and 200 ms have elapsed with no
+        // pending retransmits in quinn-proto, promotion is safe.
+        la_p1 >= tx_next
+            && init_sent_at.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(200))
+    }
+
+    pub fn snapshot(&self) -> Option<CapturedOneRtt> {
+        if !self.keys_ready.load(Relaxed)
+            || self.key_updated.load(Relaxed)
+            || !self.local_cid_set.load(Relaxed)
+        {
+            return None;
+        }
+        let peer_cid_len = self.peer_cid_len.load(Relaxed);
+        if peer_cid_len > 20 {
+            return None;
+        }
+        let rx_p1 = self.rx_max_pn_plus_1.load(Relaxed);
+        if rx_p1 == 0 {
+            return None;
+        }
+        let raw = (*self.keys.lock().unwrap())?;
+        let mut padded = [0u8; 24];
+        padded[0..8].copy_from_slice(&self.peer_cid_words[0].load(Relaxed).to_ne_bytes());
+        padded[8..16].copy_from_slice(&self.peer_cid_words[1].load(Relaxed).to_ne_bytes());
+        padded[16..24].copy_from_slice(&self.peer_cid_words[2].load(Relaxed).to_ne_bytes());
+        let mut peer_cid = [0u8; 20];
+        peer_cid.copy_from_slice(&padded[..20]);
+        Some(CapturedOneRtt {
+            local_cid: self.local_cid.load(Relaxed),
+            peer_cid,
+            peer_cid_len,
+            tx_key: raw.tx_key,
+            rx_key: raw.rx_key,
+            tx_iv: raw.tx_iv,
+            rx_iv: raw.rx_iv,
+            tx_hp: raw.tx_hp,
+            rx_hp: raw.rx_hp,
+            tx_secret: raw.tx_secret,
+            rx_secret: raw.rx_secret,
+            tx_pn_next: self.tx_pn_next.load(Relaxed),
+            rx_max_pn: rx_p1 - 1,
+        })
+    }
+}
+
+/// Extract the `QuicTap` attached to a server `quinn_proto::Connection`, if any.
+#[inline]
+pub fn connection_tap(conn: &quinn_proto::Connection) -> Option<Arc<QuicTap>> {
+    conn.crypto_session()
+        .peer_identity()?
+        .downcast::<Arc<QuicTap>>()
+        .ok()
+        .map(|b| *b)
+}
+
+struct CaptureBuf {
+    tap: Arc<QuicTap>,
+    hp: [[u8; 16]; 2],
+    hp_n: usize,
+    pkt_key: [[u8; 16]; 2],
+    pkt_iv: [[u8; 12]; 2],
+    pkt_n: usize,
+    secrets: [[u8; 32]; 2],
+    sec_n: usize,
+}
+
+thread_local! {
+    static TLS_QUIC_CAPTURE: RefCell<Option<CaptureBuf>> = const { RefCell::new(None) };
+}
+
+struct TapPacketKey {
+    inner: Box<dyn rquic::PacketKey>,
+    tap: Arc<QuicTap>,
+    is_tx: bool,
+}
+
+impl rquic::PacketKey for TapPacketKey {
+    fn encrypt_in_place(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<rquic::Tag, rustls::Error> {
+        let is_short = self.is_tx && !header.is_empty() && (header[0] & 0x80) == 0;
+        let ack_eliciting = if is_short {
+            crate::slim_quic::is_ack_eliciting(payload)
+        } else {
+            false
+        };
+        let tag = self.inner.encrypt_in_place(packet_number, header, payload)?;
+        if is_short {
+            if (header[0] & 0x04) != 0 {
+                self.tap.mark_key_updated();
+            }
+            let pn_len = ((header[0] & 0x03) as usize) + 1;
+            if header.len() >= 1 + pn_len {
+                let dcid = &header[1..header.len() - pn_len];
+                if dcid.len() <= 20 {
+                    self.tap.record_peer_cid(dcid);
+                }
+            }
+            self.tap.record_tx_packet(packet_number, ack_eliciting);
+        }
+        Ok(tag)
+    }
+
+    fn decrypt_in_place<'a>(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        payload: &'a mut [u8],
+    ) -> Result<&'a [u8], rustls::Error> {
+        let plain = self.inner.decrypt_in_place(packet_number, header, payload)?;
+        if !self.is_tx && !header.is_empty() && (header[0] & 0x80) == 0 {
+            if (header[0] & 0x04) != 0 {
+                self.tap.mark_key_updated();
+            }
+            let pn_len = ((header[0] & 0x03) as usize) + 1;
+            if header.len() == 1 + 8 + pn_len {
+                let dcid = u64::from_ne_bytes(header[1..9].try_into().unwrap());
+                self.tap.record_local_cid(dcid);
+            }
+            let (largest_acked, acked_mask_64) = crate::slim_quic::scan_rx_acks(plain);
+            self.tap
+                .record_rx_packet(packet_number, largest_acked, acked_mask_64);
+        }
+        Ok(plain)
+    }
+
+    fn tag_len(&self) -> usize {
+        self.inner.tag_len()
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        self.inner.confidentiality_limit()
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        self.inner.integrity_limit()
+    }
+}
+
+struct TapQuicAes128Alg {
+    inner: &'static dyn rquic::Algorithm,
+}
+
+impl rquic::Algorithm for TapQuicAes128Alg {
+    fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn rquic::PacketKey> {
+        let mut attach: Option<(Arc<QuicTap>, bool)> = None;
+        TLS_QUIC_CAPTURE.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(ref mut cap) = *guard {
+                    if cap.pkt_n < 2 && key.as_ref().len() == 16 && iv.as_ref().len() == 12 {
+                        let idx = cap.pkt_n;
+                        cap.pkt_key[idx].copy_from_slice(key.as_ref());
+                        cap.pkt_iv[idx].copy_from_slice(iv.as_ref());
+                        cap.pkt_n += 1;
+                        attach = Some((cap.tap.clone(), idx == 0));
+                    }
+                }
+            }
+        });
+        let inner = self.inner.packet_key(key, iv);
+        match attach {
+            Some((tap, is_tx)) => Box::new(TapPacketKey { inner, tap, is_tx }),
+            None => inner,
+        }
+    }
+
+    fn header_protection_key(&self, key: AeadKey) -> Box<dyn rquic::HeaderProtectionKey> {
+        TLS_QUIC_CAPTURE.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(ref mut cap) = *guard {
+                    if cap.hp_n < 2 && key.as_ref().len() == 16 {
+                        let idx = cap.hp_n;
+                        cap.hp[idx].copy_from_slice(key.as_ref());
+                        cap.hp_n += 1;
+                    }
+                }
+            }
+        });
+        self.inner.header_protection_key(key)
+    }
+
+    fn aead_key_len(&self) -> usize {
+        self.inner.aead_key_len()
+    }
+
+    fn fips(&self) -> bool {
+        self.inner.fips()
+    }
+}
+
+struct TapHkdf {
+    inner: &'static dyn Hkdf,
+}
+
+impl Hkdf for TapHkdf {
+    fn extract_from_zero_ikm(&self, salt: Option<&[u8]>) -> Box<dyn HkdfExpander> {
+        self.inner.extract_from_zero_ikm(salt)
+    }
+
+    fn extract_from_secret(&self, salt: Option<&[u8]>, secret: &[u8]) -> Box<dyn HkdfExpander> {
+        self.inner.extract_from_secret(salt, secret)
+    }
+
+    fn extract_from_kx_shared_secret(
+        &self,
+        salt: Option<&[u8]>,
+        kx: Box<dyn ActiveKeyExchange>,
+        peer_pub_key: &[u8],
+    ) -> Result<Box<dyn HkdfExpander>, rustls::Error> {
+        self.inner
+            .extract_from_kx_shared_secret(salt, kx, peer_pub_key)
+    }
+
+    fn expander_for_okm(&self, okm: &OkmBlock) -> Box<dyn HkdfExpander> {
+        TLS_QUIC_CAPTURE.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(ref mut cap) = *guard {
+                    if cap.sec_n < 2 && okm.as_ref().len() == 32 {
+                        let idx = cap.sec_n;
+                        cap.secrets[idx].copy_from_slice(okm.as_ref());
+                        cap.sec_n += 1;
+                    }
+                }
+            }
+        });
+        self.inner.expander_for_okm(okm)
+    }
+
+    fn hmac_sign(&self, key: &OkmBlock, message: &[u8]) -> hmac::Tag {
+        self.inner.hmac_sign(key, message)
+    }
+
+    fn fips(&self) -> bool {
+        self.inner.fips()
+    }
+}
+
+fn slim_aes128_cipher_suite() -> SupportedCipherSuite {
+    static SUITE: OnceLock<&'static Tls13CipherSuite> = OnceLock::new();
+    let suite = *SUITE.get_or_init(|| {
+        let base = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .expect("TLS13_AES_128_GCM_SHA256 is TLS 1.3");
+        let inner_quic = base.quic.expect("TLS13_AES_128_GCM_SHA256 has QUIC alg");
+        let tap_alg: &'static TapQuicAes128Alg = Box::leak(Box::new(TapQuicAes128Alg {
+            inner: inner_quic,
+        }));
+        let tap_hkdf: &'static TapHkdf = Box::leak(Box::new(TapHkdf {
+            inner: base.hkdf_provider,
+        }));
+        Box::leak(Box::new(Tls13CipherSuite {
+            common: CipherSuiteCommon {
+                suite: base.common.suite,
+                hash_provider: base.common.hash_provider,
+                confidentiality_limit: base.common.confidentiality_limit,
+            },
+            hkdf_provider: tap_hkdf,
+            aead_alg: base.aead_alg,
+            quic: Some(tap_alg),
+        }))
+    });
+    SupportedCipherSuite::Tls13(suite)
+}
+
 pub fn slim_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = vec![
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        slim_aes128_cipher_suite(),
         rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
         rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
     ];
@@ -213,8 +640,10 @@ impl crypto::ServerConfig for SlimServerConfig {
             got_handshake_data: false,
             params_read: AtomicBool::new(false),
             next_secrets: None,
+            next_keys_calls: 0,
             inner: Mutex::new(Some(rquic::Connection::Server(conn))),
             suite: self.initial,
+            tap: Some(Arc::new(QuicTap::new())),
         })
     }
 }
@@ -225,10 +654,13 @@ struct SlimTlsSession {
     got_handshake_data: bool,
     params_read: AtomicBool,
     next_secrets: Option<Secrets>,
+    next_keys_calls: u8,
     // Dropped once handshake finishes and transport parameters have been read.
     // Never touched on the 1-RTT hot path.
     inner: Mutex<Option<rquic::Connection>>,
     suite: Suite,
+    // Short-lived tap for extracting 1-RTT AES-128-GCM keys into SlimQuicConn.
+    tap: Option<Arc<QuicTap>>,
 }
 
 impl SlimTlsSession {
@@ -268,7 +700,9 @@ impl crypto::Session for SlimTlsSession {
     }
 
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
-        None
+        self.tap
+            .as_ref()
+            .map(|t| -> Box<dyn Any> { Box::new(t.clone()) })
     }
 
     fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
@@ -349,14 +783,47 @@ impl crypto::Session for SlimTlsSession {
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
         let before = buf.len();
+        let mut captured_buf: Option<CaptureBuf> = None;
         let key_change = {
             let mut guard = self.inner.lock().unwrap();
-            let kc = guard.as_mut()?.write_hs(buf);
-            kc
+            let conn = guard.as_mut()?;
+            if let Some(ref tap) = self.tap {
+                TLS_QUIC_CAPTURE.with(|slot| {
+                    *slot.borrow_mut() = Some(CaptureBuf {
+                        tap: tap.clone(),
+                        hp: [[0; 16]; 2],
+                        hp_n: 0,
+                        pkt_key: [[0; 16]; 2],
+                        pkt_iv: [[0; 12]; 2],
+                        pkt_n: 0,
+                        secrets: [[0; 32]; 2],
+                        sec_n: 0,
+                    });
+                });
+                let kc = conn.write_hs(buf);
+                captured_buf = TLS_QUIC_CAPTURE.with(|slot| slot.borrow_mut().take());
+                kc
+            } else {
+                conn.write_hs(buf)
+            }
         };
         let keys = match key_change {
             Some(KeyChange::Handshake { keys }) => Some(keys),
             Some(KeyChange::OneRtt { keys, next }) => {
+                if let (Some(tap), Some(cap)) = (&self.tap, captured_buf) {
+                    if cap.hp_n == 2 && cap.pkt_n == 2 && cap.sec_n == 2 {
+                        tap.set_one_rtt_keys(OneRttRawKeys {
+                            tx_key: cap.pkt_key[0],
+                            rx_key: cap.pkt_key[1],
+                            tx_iv: cap.pkt_iv[0],
+                            rx_iv: cap.pkt_iv[1],
+                            tx_hp: cap.hp[0],
+                            rx_hp: cap.hp[1],
+                            tx_secret: cap.secrets[0],
+                            rx_secret: cap.secrets[1],
+                        });
+                    }
+                }
                 self.next_secrets = Some(next);
                 Some(keys)
             }
@@ -379,6 +846,15 @@ impl crypto::Session for SlimTlsSession {
     }
 
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        // quinn-proto precomputes the first future key update immediately upon
+        // receiving 1-RTT keys (call #1); a real key update only occurs on call #2+
+        // or when the Short Header key phase bit flips.
+        self.next_keys_calls = self.next_keys_calls.saturating_add(1);
+        if self.next_keys_calls > 1 {
+            if let Some(ref tap) = self.tap {
+                tap.mark_key_updated();
+            }
+        }
         let secrets = self.next_secrets.as_mut()?;
         let keys = secrets.next_packet_keys();
         Some(KeyPair {
@@ -540,8 +1016,10 @@ pub mod client {
                 got_handshake_data: false,
                 params_read: AtomicBool::new(false),
                 next_secrets: None,
+                next_keys_calls: 0,
                 inner: Mutex::new(Some(rquic::Connection::Client(conn))),
                 suite: self.initial,
+                tap: None,
             }))
         }
     }

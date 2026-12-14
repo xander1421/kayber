@@ -53,6 +53,16 @@ fn race_hz() -> Result<usize> {
     Ok(hz)
 }
 
+fn kernel_slab_kib() -> Option<u64> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("SUnreclaim:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
 #[test]
 #[ignore = "manual local load test"]
 fn loopback_audience() -> Result<()> {
@@ -64,6 +74,7 @@ fn loopback_audience() -> Result<()> {
     let hz = race_hz()?;
     let pvp = env::var("STREAMER_PVP").ok().as_deref() == Some("1");
     let shards = default_shards();
+    let slab_before = kernel_slab_kib();
 
     let identity = CertIdentity::self_signed(&["127.0.0.1"])?;
     let pin = identity.sha256;
@@ -127,7 +138,23 @@ fn loopback_audience() -> Result<()> {
     let cpu = cpu_time();
     sleep_until(race_start + Duration::from_secs(race_secs));
     let simultaneous = server.shared.active_connections();
+    let slab_during = kernel_slab_kib();
+    let status_during = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let rss_during = status_during
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))
+        .unwrap_or("");
+    let hwm_during = status_during
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))
+        .unwrap_or("");
     server.shared.print_mem_diag();
+    if let (Some(b), Some(d)) = (slab_before, slab_during) {
+        eprintln!(
+            "during_race server {rss_during} ({hwm_during}) | kernel SUnreclaim delta={:.2} MiB",
+            d.saturating_sub(b) as f64 / 1024.0
+        );
+    }
     let admitted = event.joined.load(Relaxed) as usize;
     let progressed = event
         .slots

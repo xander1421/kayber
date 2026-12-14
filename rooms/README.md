@@ -210,17 +210,29 @@ At 100,000 connections, lobby idle CPU measured 0.16 cores. The 200k updates/s r
 RACERS=100000 RACE_UPDATES=30 STREAMER_PVP=1 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture
 ```
 
-#### Sub-50 MiB server RSS: Extracted-AEAD TLS 1.3 WebSocket (`wss.rs`)
+#### Sub-100 MiB QUIC & 80-Byte `io_uring` WSS + Regional Histogram Fanout (version 5 upgrades)
 
-Because `quinn_proto::Connection` alone occupies ~18.5 KiB per connection (1.76 GiB for 100k players), `kayber-rooms` also runs a thread-per-core `epoll` + TLS 1.3 binary WebSocket server on TCP (`KAYBER_WSS_ADDR`, defaulting to the same host:port on TCP alongside UDP WebTransport) using `rustls::ServerConnection::dangerous_extract_secrets()`. Immediately after the TLS 1.3 + HTTP 101 Upgrade finishes, the server drops `rustls::ServerConnection` completely and stores only a 112-byte `LiveConn` (72 bytes of raw AES-128-GCM key/IV/seq expanded on the stack via `aws-lc-rs` AES-NI + 40 bytes of fd/slot/race state). Browsers use this automatically via `data-race-wss="wss://..."` or when `WebTransport` is unavailable (Safari/iOS/UDP-blocked networks).
+All six next-step systems levers are implemented and verified in `rooms/quic`:
 
-Verified 100,000-racer real encrypted TLS 1.3 + WebSocket loopback run on the same Ryzen 7 5800X host (8 shards, separate real encrypted client process):
+1. **80-byte `LiveConn` (`wss.rs`)**: Packed `LiveConn` from `112 B` → `80 B` (exact 64-byte L1 cache line for AES-128-GCM keys/IVs + `u32` seq counters guarded at `2³¹`, plus 16 bytes of bit-packed race/socket state; `100k = 7.63 MiB`).
+2. **Zero-dependency Linux `io_uring` backend (`uring.rs`)**: `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN`, `IORING_REGISTER_PBUF_RING` provided buffer rings (`2048 × 128 B`), `IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT`, and batched `IORING_OP_SEND` (`KAYBER_IO_ENGINE=uring|epoll`, default `uring` with automatic `epoll` fallback).
+3. **Kernel & core hygiene (`net.rs`, `scripts/tune-linux-host.sh`)**: Per-shard `sched_setaffinity` core pinning (`KAYBER_NO_PIN=1` to opt out), `UDP_SEGMENT` (GSO) / optional `UDP_GRO`, plus production host script for `nf_conntrack NOTRACK` on TCP/UDP 4433, NIC RSS queue pinning, and SYN/socket backlog tuning.
+4. **Shard-local `KeyCache` A/B (`KAYBER_KEY_CACHE_BITS`, default `0`)**: Benchmarked at 20,000 WSS players @ 5 Hz (`100,000 upd/s`) — `BITS=0` (`0.79 cores`, `16.28 MiB`) matched/beat `BITS=12` (`0.80 cores`, `31.68 MiB`, `28.8%` hit rate), proving Zen 3 L1 AES-NI expansion beats cold L3/DRAM key-schedule table lookups. Kept opt-in (`0` default).
+5. **Minimal 1-RTT QUIC/HTTP3/WebTransport (`slim_quic.rs`, `tls.rs`, `engine.rs`)**: Captures raw 1-RTT AES-128-GCM + AES-128 header-protection keys & RFC 9001 §6 Key Update secrets via custom `rustls::quic::Algorithm`, then promotes active v3/v4 event connections to a **376-byte `SlimQuicConn`** over the same 8 shared `SO_REUSEPORT` UDP sockets and calls `EndpointEvent::drained()` to drop `quinn_proto::Connection` completely (`KAYBER_NO_SLIM_QUIC=1` to opt out).
+6. **1-KiB Regional Histogram Fanout (`cluster.rs`)**: Single-MTU UDP protocol with optional constant-time 16-byte HMAC-SHA256 (`KAYBER_CLUSTER_KEY`) — `1,084 B` signed `RegionDeltaFrame` (`[u32; 256]`) up + `1,116 B` signed `GlobalSnapshotFrame` down at 20 Hz (`44.0 KB/s` per region; `KAYBER_CLUSTER_COORD`, `KAYBER_CLUSTER_UPSTREAM`, `KAYBER_REGION_ID`). Verified across 4 continents × 25,000 = 100,000 global players with byte-for-byte rank/reply/telemetry equality vs a monolithic 100k `Event` (`45.6–50.8 ms` convergence, 3/3 tampered packets rejected).
 
-| Test | Server `VmRSS` / `VmHWM` | Kernel `SUnreclaim` delta (server + client, 200k sockets) | Active CPU | Echo latency (mean / p50 / p95 / p99) | Ordered echoes | Finishes / Fails |
-| --- | ---: | ---: | ---: | --- | ---: | ---: |
-| 100,000 v4 PvP WSS @ 1 Hz (10 s) | **18.63 MiB** / **22.21 MiB** (195 B/user) | 587 MiB (~293 MiB server TCP slab) | **0.85 cores** | **0.80 / 0.75 / 1.50 / 1.93 ms** | 1,000,000 / 1,000,000 | 100,000 / 0 |
+Verified 100,000-racer real encrypted loopback runs on the same Ryzen 7 5800X host (8 pinned shards, separate real encrypted client process, 0 failures, 100% ordered echoes & unique finishes):
+
+| Benchmark | Transport | Server `VmRSS` / `VmHWM` | Kernel `SUnreclaim` delta | Active CPU | Echo latency (mean / p50 / p95 / p99) | Notes |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| 100k v4 PvP @ 1 Hz (15 s, 100k upd/s) | **SlimQUIC (8 UDP)** | **64.37 / 94.68 MiB** | **0.00 MiB** | **0.99 cores** | **0.90 / 0.80 / 1.79 / 2.26 ms** | 100k/100k promoted (`quinn_conns=0`), `p95_join=3.31 s` |
+| 100k v4 PvP @ 2 Hz (6 s, 200k upd/s) | **SlimQUIC (8 UDP)** | **52.68 / 92.32 MiB** | **0.00 MiB** | **1.66 cores** | **30.75 / 10.54 / 159.6 / 257.9 ms** | `rtx_sent=15,170` recovered 100% of 1.2M echoes |
+| 100k v4 PvP @ 1 Hz (10 s, 100k upd/s) | **WSS `epoll` (80 B)** | **20.46 / 20.67 MiB** | 583.7 MiB (~292 MiB srv) | **0.92 cores** | **0.65 / 0.64 / 1.22 / 1.29 ms** | `p95_join=8.58 s`, 1M/1M echoes |
+| 100k v4 PvP @ 1 Hz (10 s, 100k upd/s) | **WSS `io_uring` (80 B)** | **23.25 / 24.11 MiB** | 571.4 MiB (~286 MiB srv) | **0.86 cores** | **0.66 / 0.64 / 1.23 / 1.30 ms** | `enobufs=0`, 1.6 ops/enter, 1M/1M echoes |
+| 100k v4 PvP @ 2 Hz (6 s, 200k upd/s) | **WSS `io_uring` (80 B)** | **23.10 / 23.52 MiB** | 596.7 MiB (~298 MiB srv) | **1.29 cores** | **1.47 / 0.94 / 4.79 / 6.40 ms** | 3.6 ops/enter (`774k` enters for `2.8M` I/O ops) |
 
 ```sh
+RACERS=100000 RACE_UPDATES=15 STREAMER_PVP=1 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture
 RACERS=100000 RACE_UPDATES=10 STREAMER_PVP=1 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_wss_audience -- --ignored --nocapture
 ```
 

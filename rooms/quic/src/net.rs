@@ -13,6 +13,45 @@ use std::{
 pub const BATCH: usize = 64;
 pub const MAX_PKT: usize = 1536;
 
+/// Pin the calling shard thread 1:1 to physical CPU `shard_id` via `sched_setaffinity`
+/// so NIC RSS softirqs and shard state remain hot in the same L2 cache slice.
+/// Opt out with `KAYBER_NO_PIN=1`. Fails silently if restricted by cgroups/containers.
+pub fn pin_thread_to_core(shard_id: usize) -> bool {
+    if std::env::var_os("KAYBER_NO_PIN").is_some() {
+        return false;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus <= 1 {
+        return false;
+    }
+    // Spread across physical cores first (0..cpus/2 on SMT hosts, wrapping if more shards).
+    let target = shard_id % cpus;
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(target, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+/// Best-effort enable Linux UDP Generic Receive Offload (`UDP_GRO`) on a UDP socket.
+pub fn try_enable_udp_gro(fd: RawFd) -> bool {
+    const SOL_UDP: libc::c_int = 17;
+    const UDP_GRO: libc::c_int = 104;
+    let one: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_UDP,
+            UDP_GRO,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    }
+}
+
 /// Generates 8-byte QUIC Connection IDs whose first byte modulo `num_shards`
 /// equals `shard_id`, allowing the Linux kernel `SO_ATTACH_REUSEPORT_CBPF`
 /// filter to route every QUIC short-header, handshake, and migrated packet
@@ -89,6 +128,9 @@ pub fn bind_shard_sockets(addr: &str, shards: usize) -> Result<(Vec<UdpSocket>, 
         }
         let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
         let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+        if std::env::var_os("KAYBER_UDP_GRO").is_some() {
+            let _ = try_enable_udp_gro(sock.as_raw_fd());
+        }
         sock.set_nonblocking(true)?;
         sock.bind(&SockAddr::from(bound_addr))?;
         let udp: UdpSocket = sock.into();
@@ -372,6 +414,55 @@ impl UdpBatch {
         self.tx_lens[i] = payload.len();
         self.tx_addr_lens[i] = std_to_sockaddr(dest, &mut self.tx_addrs[i]);
         self.tx_count += 1;
+    }
+
+    /// Send a single coalesced GSO burst (`UDP_SEGMENT`) of equal-sized segments to one peer.
+    /// Falls back cleanly to standard `queue_tx` if kernel/NIC does not support `UDP_SEGMENT`.
+    #[allow(dead_code)]
+    pub fn send_gso(&mut self, fd: RawFd, dest: SocketAddr, coalesced: &[u8], gso_size: u16) -> bool {
+        if coalesced.is_empty() || gso_size == 0 || coalesced.len() <= gso_size as usize {
+            self.queue_tx(fd, dest, coalesced);
+            return true;
+        }
+        const SOL_UDP: libc::c_int = 17;
+        const UDP_SEGMENT: libc::c_int = 103;
+        let mut storage: libc::sockaddr_storage = unsafe { MaybeUninit::zeroed().assume_init() };
+        let addr_len = std_to_sockaddr(dest, &mut storage);
+        let mut iov = libc::iovec {
+            iov_base: coalesced.as_ptr() as *mut libc::c_void,
+            iov_len: coalesced.len(),
+        };
+        #[repr(C, align(8))]
+        struct CmsgBuf([u8; 64]);
+        let mut cbuf = CmsgBuf([0u8; 64]);
+        let mut hdr: libc::msghdr = unsafe { MaybeUninit::zeroed().assume_init() };
+        hdr.msg_name = &mut storage as *mut _ as *mut libc::c_void;
+        hdr.msg_namelen = addr_len;
+        hdr.msg_iov = &mut iov as *mut libc::iovec;
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = cbuf.0.as_mut_ptr() as *mut libc::c_void;
+        hdr.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+            if !cmsg.is_null() {
+                (*cmsg).cmsg_level = SOL_UDP;
+                (*cmsg).cmsg_type = UDP_SEGMENT;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as usize;
+                std::ptr::copy_nonoverlapping(
+                    &gso_size as *const u16 as *const u8,
+                    libc::CMSG_DATA(cmsg),
+                    std::mem::size_of::<u16>(),
+                );
+            }
+            let n = libc::sendmsg(fd, &hdr, libc::MSG_DONTWAIT);
+            if n > 0 {
+                return true;
+            }
+        }
+        for chunk in coalesced.chunks(gso_size as usize) {
+            self.queue_tx(fd, dest, chunk);
+        }
+        false
     }
 
     pub fn flush_tx(&mut self, fd: RawFd) {

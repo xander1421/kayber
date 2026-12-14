@@ -1,8 +1,11 @@
+mod cluster;
 mod engine;
 mod event;
 mod h3;
 mod net;
+mod slim_quic;
 mod tls;
+mod uring;
 mod wss;
 
 #[cfg(test)]
@@ -207,6 +210,38 @@ fn main() -> Result<()> {
         .filter(|s| !s.is_empty());
 
     let live_streams: LiveStreamMap = Arc::new(Mutex::new(FxHashMap::default()));
+
+    // Optional Lever 6: 1-KiB regional histogram fanout coordinator / edge relay.
+    let cluster_psk = cluster::cluster_key_from_env();
+    let _coord = if let Ok(bind) = env::var("KAYBER_CLUSTER_COORD") {
+        if !bind.is_empty() {
+            let h = cluster::ClusterCoordinator::start(&bind, cluster_psk.clone())?;
+            println!("Cluster coordinator listening on {}", h.local_addr());
+            Some(h)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let _edge = if let (Ok(upstream), Some(ev)) =
+        (env::var("KAYBER_CLUSTER_UPSTREAM"), scheduled.as_ref())
+    {
+        if !upstream.is_empty() {
+            let region_id: u16 = env::var("KAYBER_REGION_ID")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let addr: std::net::SocketAddr = upstream.parse()?;
+            let h = cluster::ClusterEdgeClient::start(addr, region_id, ev.clone(), cluster_psk)?;
+            println!("Cluster edge region {region_id} synced to {addr}");
+            Some(h)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // Start ultra-compact extracted-AEAD TLS 1.3 WebSocket server on TCP 4433 alongside
     // HTTP/3 WebTransport on UDP 4433 (sharing the exact same cert, Event & live streams).
