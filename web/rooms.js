@@ -71,9 +71,12 @@
       );
       await session.ready;
       const control = await session.createBidirectionalStream();
+      if (this.readyState === 3) return;
       this.control = control.writable.getWriter();
       this.progress = session.datagrams.writable.getWriter();
+      this.helloStarted = true;
       await this.control.write(Uint8Array.of(2));
+      if (this.readyState === 3) return;
       this.readyState = 1;
       this.readProgress(session.datagrams.readable.getReader()).catch(() =>
         this.close(),
@@ -408,7 +411,7 @@
   }
 
   window.addEventListener("pagehide", clearBoard);
-  function connect(id) {
+  function connect(id, retried = false) {
     clearBoard();
     const previous = socket;
     socket = quic ? new QuicRoom(id) : new WebSocket(endpoint + id);
@@ -441,6 +444,10 @@
     };
     ws.onclose = (e) => {
       if (ws !== socket || (snapshot?.crowd && snapshot.ended)) return;
+      // Once the hello write starts the server may already have assigned
+      // a permanent race slot, even if the browser never sees its reply.
+      if (quic && id.startsWith("event/") && !retried && !ws.helloStarted)
+        return connect(id, true);
       status =
         e.reason ||
         "Room unavailable or daily limit reached. Leave to race offline.";

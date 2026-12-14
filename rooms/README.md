@@ -50,9 +50,9 @@ The client opens one bidirectional stream and writes a version byte. Version 1 r
 | Per player | ID (u8), position (u8), finish milliseconds (u32) |
 | Passage | Remaining UTF-8 bytes, omitted when reusing the same round |
 | Audience progress | Sequence (u16), position (u8) |
-| Audience standings | Tagged tick (u16), position (u8), leader position (u8), low rank (u16), low attendance (u16) |
+| Audience standings | Tagged serial (u16), position (u8), leader position (u8), low rank (u16), low attendance (u16) |
 
-Bit 0 of the flags marks the end. Bit 1 indicates audience fields. The tagged tick uses its low 14 bits for the tick, bit 14 for the high rank bit and bit 15 for the high attendance bit. This accommodates the configured 100,000-player ceiling. The finish command stays on the reliable stream with opcode 3, round, sequence and position. The browser passes live progress to WebAssembly as bytes. It still uses local JSON for control snapshots and the stream overlay uses JavaScript objects.
+Bit 0 of the flags marks the end. Bit 1 indicates audience fields. The tagged serial uses its low 14 bits for the per-player message sequence, bit 14 for the high rank bit and bit 15 for the high attendance bit. This accommodates the configured 100,000-player ceiling. The finish command stays on the reliable stream with opcode 3, round, sequence and position. The browser passes live progress to WebAssembly as bytes. It still uses local JSON for control snapshots and the stream overlay uses JavaScript objects.
 
 Use `node --test rooms/binary.test.cjs` to exercise fragmented frames, stale serials, ranks above 65,535 and passage reuse.
 
@@ -68,17 +68,17 @@ cargo run --release --locked --manifest-path rooms/quic/Cargo.toml
 
 Share the same event URL with everyone on a configured host. Entries open five minutes before the start and close at the start. KAYBER_MAX_CONNECTIONS defaults to 128 with a maximum setting of 100000. Each admission consumes one event slot, including a disconnect. Reconnecting does not recover a slot. Unfinished entries retain their last position. No automatic scaling, persistence or cross-host coordination is provided.
 
-One atomic byte stores each racer's position. The lobby refreshes changed attendance at five-second intervals and the browser runs the countdown. Once per second during a race, a single scan records positions, the leader and the number ahead at each position. On valid input the server sends any pending result from that frozen snapshot immediately. This gives QUIC the opportunity to include the result with its acknowledgement. A scheduled pass covers idle players and late inputs. Both paths check the last successful send under the same lock, so the second path skips a result already queued for that tick.
+The server tracks how many racers occupy each of the 255 possible nonzero positions. Each accepted input moves a single racer between counts. The racer’s provisional rank is one plus the number strictly ahead. The server can return that rank and the current leader with the new position immediately, without waiting for a periodic snapshot. Different racers can see standings at different instants. Only the reliable finish fixes a final place.
 
-Fallback groups run 10 ms apart for up to 790 ms per snapshot. Each player has a regular group. When the next input is expected later in the same window, the server can defer the fallback to the first group at least 1,050 ms after the last input. This allows 50 ms of jitter. A group stops accepting deferred players once it reaches twice the normal group size. Players still receive the same snapshot regardless of group. If position, rank, leader and attendance are unchanged, the server skips repeat datagrams for up to two ticks. It refreshes on the third tick to recover from lost updates. The reliable finish bypasses this filter.
+The browser sends at most one progress update per second plus a reliable finish. The server checks idle players in groups spaced 10 ms apart. It skips fallback sends for 1,050 ms after a successful send and suppresses unchanged standings for 3 seconds to limit traffic. A player’s serial advances only when a datagram is queued. Lobby attendance changes are batched every five seconds.
 
-Equal progress shares a provisional rank. Finish order uses an atomic counter. Player updates are throttled to once per second plus the reliable finish message. Each racer sees personal rank and the leader. There is no broadcast of a complete player list.
+Equal progress shares a provisional rank. Finish order uses an atomic counter. Each racer sees personal rank and the leader. There is no broadcast of a complete player list.
 
 ```sh
 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml -- --nocapture
 ```
 
-The audience_capacity test covers 50,000 and 100,000 players in memory. Each of 180 ticks updates positions, ranks the field and schedules fallback groups. It checks one scheduled entry per player and decodes the compact rank and attendance for each entry. It excludes QUIC, encryption, handshakes, sockets and bandwidth. Measure those on a provisioned host before increasing capacity. At 100000 active racers, one 8-byte version 2 update per second for 180 seconds is 144 MB outbound payload before lobby traffic and protocol overhead. Cloudflare billing policies do not cap a separately hosted Rust process.
+The audience_capacity test covers 50,000 and 100,000 players in memory. Each of 180 passes moves every player, constructs a live reply for each input and checks ranks and attendance across all fallback groups. It excludes QUIC, encryption, handshakes, sockets and bandwidth. Measure those on a provisioned host before increasing capacity. At 100000 active racers, one 8-byte version 2 update per second for 180 seconds is 144 MB outbound payload before lobby traffic and protocol overhead. Cloudflare billing policies do not cap a separately hosted Rust process.
 
 For the ten-browser room check, start both local servers in private-room mode. With Playwright installed and Chromium available, run `KAYBER_PIN='[...printed bytes...]' node rooms/test-quic.cjs` from the repository root. Set CHROMIUM to use a system browser. This exercises the web transport adapter, ten joins, overflow rejection, timing, the host scoreboard, CSV and animated SVG exports, host transfer, rematch and pairing.
 
@@ -86,7 +86,7 @@ For the ten-browser room check, start both local servers in private-room mode. W
 
 Run `RACERS=1000 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture` on a development host. Start with 128 on a smaller machine. The test binds both endpoints to ephemeral IPv4 loopback ports, pins a new certificate, and exercises the production session handler and scheduled audience protocol. It requires no credentials or remote deployment.
 
-The harness permits 1–100,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. A separate process drives simulated clients. Each client sends one new position per second for eight seconds by default. Set `RACE_UPDATES=60` for a minute of progress. Values from 8 to 90 keep every simulated position short of the finish line. All clients attempt a reliable finish two seconds after the progress interval. The test requires every participant admitted and active through the progress interval, every finish acknowledged with a distinct place from 1 through N, and at least 99% of intermediate positions observed. A missing progress datagram can be superseded by the next update. A missing finish fails the run. The harness rejects duplicate standings ticks per player while allowing reordered ticks. Mean echo time runs from a position’s scheduled send time to its first appearance in a received snapshot. This includes client scheduling and the wait for the next ranking. Missing positions are counted separately.
+The harness permits 1–100,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. A separate process drives simulated clients. Each client sends one new position per second for eight seconds by default. Set `RACE_UPDATES=60` for a minute of progress. Values from 8 to 90 keep every simulated position short of the finish line. All clients attempt a reliable finish two seconds after the progress interval. The test requires every participant admitted and active through the progress interval, every finish acknowledged with a distinct place from 1 through N, and at least 99% of intermediate positions observed. A missing progress datagram can be superseded by the next update. A missing finish fails the run. The harness rejects duplicate standings serials per player while allowing reordering. Mean echo time runs from a position’s scheduled send time to its first appearance in a received snapshot. This includes client scheduling. Missing positions are counted separately.
 
 Linux reports server peak resident memory through completion and server CPU seconds separately for the last ten lobby seconds (when available) and the chosen progress interval. Divide by the length of each sample to get average cores. The join percentile includes time spent waiting for the handshake gate.
 
@@ -120,7 +120,7 @@ Run the sustained test from the repository root.
 RACERS=20000 RACE_UPDATES=60 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture
 ```
 
-For capacity testing on a provisioned host, replace `RACERS=20000` with `RACERS=50000` or `RACERS=100000`. The child process also needs RAM and CPU. It opens one UDP endpoint per 64 clients, so 100,000 clients require 1,563 sockets plus file descriptor headroom. The admission windows are 106 and 206 seconds respectively. Test each size separately and check the 99% position and unique finish gates. The largest verified encrypted run is 20,000 concurrent players. Raising the test ceiling does not change the default server limit.
+For capacity testing on a provisioned host, replace `RACERS=20000` with `RACERS=50000` or `RACERS=100000`. The child process also needs RAM and CPU. It opens one UDP endpoint per 64 clients, so 100,000 clients require 1,563 sockets plus file descriptor headroom. The admission windows are 106 and 206 seconds respectively. Test each size separately and check the 99% position and unique finish gates. The largest passing encrypted loopback run is 50,000 concurrent players. Raising the test ceiling does not change the default server limit.
 
 A 5,000-client comparison isolated the server TLS change by reusing the previous release's client binary. Time to admit 95% of clients fell from 5.08 s to 2.45 s. Changing both ends to AWS-LC produced 2.01 s. Client crypto and certificate selection affect these figures. Browser connection times on the public internet remain unmeasured.
 
@@ -135,7 +135,7 @@ Compared with the one-worker version 1 run, version 2 joined faster and used mor
 
 #### Adaptive audience delivery
 
-The current server uses two Tokio workers plus the UDP receive thread. The ranking task sends scheduled results directly, so a tick no longer wakes every session to poll its reliable stream. A weak connection reference lets the roster outlive a disconnect. The reliable finish and the round deadline work independently of standings delivery.
+The earlier adaptive snapshot implementation (ec87fc7) used two Tokio workers plus the UDP receive thread. The ranking task sends scheduled results directly, so a tick no longer wakes every session to poll its reliable stream. A weak connection reference lets the roster outlive a disconnect. The reliable finish and the round deadline work independently of standings delivery.
 
 The sustained command above ran on the same host with 20,000 encrypted loopback clients and 60 seconds of active racing. CPU seconds cover only the server during that interval. All rows confirmed 20,000 unique finishes. The original and single-worker adaptive rows failed the 99% position check. The first row predates the echo timer. The control row runs the original delivery code on the single-worker Tokio multithread runtime.
 
@@ -149,3 +149,18 @@ The sustained command above ran on the same host with 20,000 encrypted loopback 
 | Adaptive fallback, two workers, run 2 | 38.35 | 5.43 s | 1,515 MiB | 1,200,000 | 995 ms |
 
 Across the last two runs, active server CPU averaged 0.634 cores and p95 join averaged 5.41 seconds. Peak RSS increased by 23–31 MiB over the original run. Mean echo grew by about 24 ms relative to the control. Simulated clients send regularly once per second, which favors adaptive scheduling. Real typing pauses, network jitter and host contention may change the results. Neither run establishes a production capacity limit.
+
+#### Live ranks on input
+
+The browser retries an event connection once if it fails before starting the client hello. Once the write begins, a slot might already be reserved. The browser cannot safely replay it. The load harness makes no retry and fails a missing admission or finish.
+
+The following runs used the same 60-second input pattern and a separate local process for encrypted clients. Mean echo is measured from scheduled send to first matching position among received results. It excludes time waiting for the browser to submit a new position, internet latency and rendering. The server CPU sample excludes lobby, synchronized finish and client costs.
+
+| Clients | Workers | CPU seconds | p95 join | Mean echo | Positions observed | Confirmed finishes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,000 | 2 | 36.23 | 5.63 s | 1.19 ms | 1,200,000 / 1,200,000 | 20,000 |
+| 50,000 | 2 | 107.25 | 14.41 s | 337.47 ms | 2,998,159 / 3,000,000 | 50,000 |
+| 50,000 | 4 | 104.72 | 13.52 s | 8.80 ms | 2,999,940 / 3,000,000 | 49,999 |
+| 50,000 | 4 | 107.05 | 10.95 s | 12.35 ms | 2,991,963 / 3,000,000 | 49,999 |
+
+Both four-worker trials failed the admission gate with one peer close (HTTP/3 error 261) before admission. The underlying cause is unresolved. The selected configuration keeps two workers. Its 50,000-client run recorded 2,685 server socket drops and 3,855,168 KiB peak server RSS. The host was swapping during testing. One passing run does not establish reliable public capacity. The 100,000-player result covers ranking in memory only.

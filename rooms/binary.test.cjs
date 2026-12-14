@@ -91,3 +91,30 @@ test("hosted rooms still send text commands and receive JSON", () => {
   room("progress", 1);
   assert.deepEqual(sent, ["3:1"]);
 });
+
+test("event retries once before hello and never replays a possible admission", async () => {
+  for (const failBefore of [0, 1, 2]) {
+    let attempts = 0, writes = 0;
+    class WebTransport {
+      closed = new Promise(() => {});
+      datagrams = { writable: new WritableStream() };
+      constructor() {
+        if (++attempts <= failBefore) this.ready = Promise.reject(Error("handshake"));
+      }
+      createBidirectionalStream() {
+        return { writable: new WritableStream({ write() { writes++; throw Error("lost"); } }) };
+      }
+      close() {}
+    }
+    const window = { addEventListener() {} };
+    vm.runInNewContext(fs.readFileSync(__dirname + "/../web/rooms.js", "utf8"), {
+      window, WebTransport, TextDecoder, Uint8Array,
+      location: { hostname: "localhost", hash: "#event=1234567890" },
+      document: { documentElement: { dataset: { racePin: "[42]" } } },
+    });
+    await tick();
+    assert.equal(attempts, failBefore ? 2 : 1);
+    assert.equal(writes, failBefore === 2 ? 0 : 1);
+    assert.match(JSON.parse(window.kayberRoom("pollBinary")).status, /unavailable/);
+  }
+});

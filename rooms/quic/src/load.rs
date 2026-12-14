@@ -192,7 +192,7 @@ async fn audience_clients() -> Result<()> {
             drop(permit);
             let send_at = start + Duration::from_millis(200 + (i % 500) as u64);
             let mut seen = [false; 90];
-            let mut ticks = [false; 486];
+            let mut serials = [0u64; 32];
             let mut response = Duration::ZERO;
             let mut sent = 0;
             let mut received = 0;
@@ -211,11 +211,14 @@ async fn audience_clients() -> Result<()> {
                   msg=conn.receive_datagram()=>{
                      let bytes=msg?;
                      ensure!(bytes.len()==8);
-                     // Scheduled and early delivery must never emit the same tick twice.
+                     // Immediate replies and idle refreshes share a per-player serial.
                      // Allow out-of-order datagrams.
-                     let tick = (u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3fff) as usize;
-                     ensure!((1..ticks.len()).contains(&tick) && !ticks[tick]);
-                     ticks[tick] = true;
+                     let serial = (u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3fff) as usize;
+                     ensure!((1..serials.len() * 64).contains(&serial));
+                     let word = &mut serials[serial / 64];
+                     let bit = 1u64 << (serial % 64);
+                     ensure!(*word & bit == 0);
+                     *word |= bit;
                      let pos = bytes[2] as usize;
                      if (1..=updates).contains(&pos) && !seen[pos-1] {
                          seen[pos-1] = true;
