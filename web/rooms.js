@@ -756,16 +756,19 @@
     const previous = socket;
     const useWss =
       wssBase && (id.startsWith("event/") || id.startsWith("stream/"));
+    const isWorkerStream = !useWss && !quic && id.startsWith("stream/");
     const isWorkerPrivate =
       !useWss && !quic && id !== "match" && !id.startsWith("event/") && !id.startsWith("stream/");
+    const isWorkerV2 = isWorkerPrivate || isWorkerStream;
     socket = useWss
       ? new WssRoom(id, password)
       : quic
         ? new QuicRoom(id, password)
-        : new WebSocket(endpoint + id + (isWorkerPrivate ? "?v=2" : ""));
+        : new WebSocket(endpoint + id + (isWorkerV2 ? "?v=2" : ""));
     previous?.close();
     const ws = socket;
-    if (isWorkerPrivate) {
+    if (isWorkerStream) ws.isStream = true;
+    if (isWorkerV2) {
       ws.onopen = () => {
         if (ws !== socket) return;
         ws.send(JSON.stringify({ join: true, cid: clientIdHex(), pw: password || "" }));
@@ -846,7 +849,7 @@
         board.update(state);
       } else if (state.crowd && state.me === 3) {
         board ??= new StreamBoard();
-        board.updateCrowd(state, board.telemetry);
+        board.updateCrowd(state, state.telemetry || board.telemetry);
       }
     };
     ws.onclose = (e) => {
@@ -867,7 +870,7 @@
   }
   window.kayberRoom = (action, pos) => {
     if (action === "timing") return socket?.timing ?? "";
-    if (action === "hasH3") return nativeRace ? "1" : "";
+    if (action === "hasH3") return "1";
     if (action === "poll" || action === "pollBinary") {
       if (!pending) return action === "poll" ? "" : null;
       const data = action === "pollBinary" && pendingDelta ? pendingDelta : JSON.stringify(pending);
@@ -884,14 +887,16 @@
     }
     if (action === "match") connect("match");
     if (action === "hostStream") {
+      const pw = typeof pos === "string" ? pos : "";
+      if (utf8Bytes(pw).length > 64) {
+        pending = { status: "Password must be 64 bytes or fewer." };
+        return "";
+      }
       if (!nativeRace) {
-        pending = { status: "Stream races require a Kayber race server." };
+        const sid = randomHex32().slice(0, 16);
+        history.replaceState(null, "", "#stream=" + sid);
+        connect("stream/" + sid, false, pw);
       } else {
-        const pw = typeof pos === "string" ? pos : "";
-        if (utf8Bytes(pw).length > 64) {
-          pending = { status: "Password must be 64 bytes or fewer." };
-          return "";
-        }
         const key = sessionStorage.getItem("kayber-stream-key");
         connect(key ? "stream/host?key=" + encodeURIComponent(key) : "stream/host", false, pw);
       }
@@ -981,9 +986,7 @@
       else
         pending = { status: "This host does not have an HTTP/3 event server." };
     } else if (streamInvite()) {
-      if (nativeRace) connect("stream/" + streamInvite());
-      else
-        pending = { status: "This host does not have an HTTP/3 stream server." };
+      connect("stream/" + streamInvite());
     } else if (invite()) connect(invite());
     else if (location.hash === "#race") pending = { open: true };
   }

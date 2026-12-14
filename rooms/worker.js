@@ -1,5 +1,6 @@
 // One transient coordinator per invitation. No account, keystrokes or profile data.
 const capacity = 10;
+const streamCapacity = 2000;
 const origins = new Set([
   "https://www.alexpruteanu.cloud",
   "https://kayber.vercel.app",
@@ -63,7 +64,7 @@ export default {
       !["localhost", "127.0.0.1"].includes(url.hostname)
     )
       return new Response(null, { status: 403 });
-    if (!/^\/(match|[a-f0-9]{32}|tetris\/[a-f0-9]{32})$/.test(url.pathname))
+    if (!/^\/(match|[a-f0-9]{32}|tetris\/[a-f0-9]{32}|stream\/[a-f0-9]{16}|tetris-stream\/[a-f0-9]{16})$/.test(url.pathname))
       return new Response(null, { status: 404 });
     // Gate before creating a room. Both matchmaking and room sockets use a slot.
     const permit = await env.ROOMS.getByName("daily-budget").fetch(
@@ -93,6 +94,10 @@ export class RaceRoom {
   }
   players = new Map();
   isTetris = false;
+  isStream = false;
+  streamId = "";
+  streamer = null;
+  lastChatAtkAt = 0;
   round = 0;
   start = 0;
   text = "";
@@ -128,7 +133,12 @@ export class RaceRoom {
   fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === "/admit") return this.admit();
-    if (url.pathname.startsWith("/tetris/")) this.isTetris = true;
+    if (url.pathname.startsWith("/tetris/") || url.pathname.startsWith("/tetris-stream/"))
+      this.isTetris = true;
+    if (url.pathname.startsWith("/stream/") || url.pathname.startsWith("/tetris-stream/")) {
+      this.isStream = true;
+      this.streamId = url.pathname.split("/")[2] || "";
+    }
     const [client, socket] = Object.values(new WebSocketPair());
     socket.accept();
     const response = new Response(null, { status: 101, webSocket: client });
@@ -169,12 +179,21 @@ export class RaceRoom {
       clearTimeout(expire);
       clearTimeout(joinTimeout);
       if (!this.players.delete(socket)) return;
+      if (this.streamer === socket) {
+        this.streamer = this.players.keys().next().value || null;
+        if (this.streamer) {
+          const nextHost = this.players.get(this.streamer);
+          if (nextHost) nextHost.id = 3;
+        }
+      }
       if (!this.players.size) {
         clearTimeout(this.deadline);
         this.start = 0;
         this.round = 0;
         this.ended = false;
         this.text = "";
+        this.streamer = null;
+        this.lastChatAtkAt = 0;
         this.passwordSalt = null;
         this.passwordHash = null;
         this.bans = [];
@@ -236,7 +255,8 @@ export class RaceRoom {
       if (this.isBanned(cid, ip)) {
         return this.reject(socket, 3, "You are banned from this room.", 4006);
       }
-      if (this.players.size >= capacity || (this.start && !this.ended)) {
+      const cap = this.isStream ? streamCapacity : capacity;
+      if (this.players.size >= cap || (this.start && !this.ended)) {
         return this.reject(
           socket,
           6,
@@ -244,9 +264,19 @@ export class RaceRoom {
           4001,
         );
       }
-      const id = Array.from({ length: capacity }, (_, i) => i + 1).find(
-        (n) => ![...this.players.values()].some((p) => p.id === n),
-      );
+      let id;
+      if (this.isStream) {
+        if (!this.streamer) {
+          this.streamer = socket;
+          id = 3;
+        } else {
+          id = 1;
+        }
+      } else {
+        id = Array.from({ length: capacity }, (_, i) => i + 1).find(
+          (n) => ![...this.players.values()].some((p) => p.id === n),
+        );
+      }
       player = { id, pos: 0, finish: 0, cid, ip };
       joined = true;
       this.players.set(socket, player);
@@ -280,9 +310,11 @@ export class RaceRoom {
         return;
       }
       if (!this.players.has(socket)) return;
-      const isHost = socket === this.players.keys().next().value;
+      const isHost = this.isStream
+        ? socket === this.streamer
+        : socket === this.players.keys().next().value;
       if (data === "start") {
-        if (!isHost || this.players.size < 2 || (this.start && !this.ended))
+        if (!isHost || (!this.isStream && this.players.size < 2) || (this.start && !this.ended))
           return;
         this.round++;
         this.ended = false;
@@ -310,6 +342,20 @@ export class RaceRoom {
           return;
         const lines = Number(data.slice(4));
         if (!Number.isInteger(lines) || lines < 1 || lines > 4) return;
+        if (this.isStream) {
+          if (socket === this.streamer) {
+            const payload = JSON.stringify({ attack: lines, from: "Streamer" });
+            for (const [sock, p] of this.players) {
+              if (sock !== socket && !p.finish && sock.readyState === 1) {
+                sock.send(payload);
+              }
+            }
+          } else if (now - this.lastChatAtkAt >= 1200 && this.streamer?.readyState === 1) {
+            this.lastChatAtkAt = now;
+            this.streamer.send(JSON.stringify({ attack: 1, from: "Chat" }));
+          }
+          return;
+        }
         const payload = JSON.stringify({ attack: lines, from: player.id });
         for (const [sock, p] of this.players) {
           if (sock !== socket && !p.finish && sock.readyState === 1) {
@@ -392,7 +438,12 @@ export class RaceRoom {
           const salt = new Uint8Array(16);
           crypto.getRandomValues(salt);
           const hash = await hashPassword(salt, nextPw);
-          if (!this.players.has(socket) || socket !== this.players.keys().next().value)
+          if (
+            !this.players.has(socket) ||
+            (this.isStream
+              ? socket !== this.streamer
+              : socket !== this.players.keys().next().value)
+          )
             return;
           this.passwordSalt = salt;
           this.passwordHash = hash;
@@ -449,6 +500,7 @@ export class RaceRoom {
   }
 
   broadcast() {
+    if (this.isStream) return this.broadcastStream();
     const players = [...this.players.values()].map(({ id, pos, finish }) => ({
       id,
       pos,
@@ -479,6 +531,108 @@ export class RaceRoom {
             : { ...state, me: p.id };
         socket.send(JSON.stringify(payload));
       }
+    }
+  }
+
+  broadcastStream() {
+    const all = [...this.players.entries()];
+    const crowd = all.length;
+    if (!crowd) return;
+    let finished = 0;
+    let leaderPos = 0;
+    let leaderFinish = 0;
+    const streamerP = this.streamer ? this.players.get(this.streamer) : null;
+    const streamerPos = streamerP?.pos || 0;
+    const streamerFinish = streamerP?.finish || 0;
+    const positions = [];
+    for (const [, p] of all) {
+      if (p.finish) finished++;
+      if (
+        p.pos > leaderPos ||
+        (p.pos === leaderPos && p.finish && (!leaderFinish || p.finish < leaderFinish))
+      ) {
+        leaderPos = p.pos;
+        leaderFinish = p.finish;
+      }
+      positions.push(p.pos);
+    }
+    const done = this.isTetris
+      ? crowd > 1
+        ? crowd - finished <= 1
+        : finished === crowd
+      : finished === crowd;
+    if (this.start && done) {
+      this.ended = true;
+      clearTimeout(this.deadline);
+    }
+
+    // Build 32-bucket crowd wave histogram and Beat-the-Streamer count for OBS overlay
+    const maxPos = Math.max(1, this.isTetris ? Math.max(leaderPos, 20) : this.text.length || 1);
+    const counts = new Array(32).fill(0);
+    let beatingStreamer = 0;
+    for (const [sock, p] of all) {
+      const b = Math.min(31, Math.floor((p.pos / maxPos) * 31));
+      counts[b]++;
+      if (sock !== this.streamer) {
+        const ahead = this.isTetris
+          ? p.pos > streamerPos || (!p.finish && streamerFinish > 0)
+          : (p.finish > 0 && (!streamerFinish || p.finish < streamerFinish)) ||
+            (!p.finish && !streamerFinish && p.pos > streamerPos);
+        if (ahead) beatingStreamer++;
+      }
+    }
+    const maxBucket = Math.max(1, ...counts);
+    const wave = counts.map((n) => Math.round((n / maxBucket) * 255));
+    positions.sort((a, b) => a - b);
+    const median = positions[Math.floor(positions.length / 2)] || 0;
+    const telemetry = {
+      ended: this.ended,
+      streamerFinished: streamerFinish > 0,
+      crowd,
+      finished,
+      beatingStreamer,
+      leader: leaderPos,
+      median,
+      wave,
+    };
+
+    const elapsed = this.start ? Date.now() - this.start : 0;
+    const text = this.round === 0 ? this.streamId : this.text;
+    const locked = !!this.passwordHash;
+    for (const [socket, p] of all) {
+      if (socket.readyState !== 1) continue;
+      let ahead = 0;
+      for (const [, other] of all) {
+        const better = this.isTetris
+          ? other.pos > p.pos || (!other.finish && p.finish > 0)
+          : (other.finish > 0 && (!p.finish || other.finish < p.finish)) ||
+            (!other.finish && !p.finish && other.pos > p.pos);
+        if (better) ahead++;
+      }
+      const isMeStreamer = socket === this.streamer;
+      const players = isMeStreamer
+        ? [
+            { id: 3, pos: p.pos, finish: p.finish },
+            { id: 2, pos: leaderPos, finish: leaderFinish },
+          ]
+        : [
+            { id: 1, pos: p.pos, finish: p.finish },
+            { id: 2, pos: leaderPos, finish: leaderFinish },
+            { id: 3, pos: streamerPos, finish: streamerFinish },
+          ];
+      const payload = {
+        players,
+        crowd,
+        place: ahead + 1,
+        round: this.round,
+        text,
+        elapsed,
+        ended: this.ended,
+        locked,
+        me: isMeStreamer ? 3 : 1,
+      };
+      if (isMeStreamer) payload.telemetry = telemetry;
+      socket.send(JSON.stringify(payload));
     }
   }
 }

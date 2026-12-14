@@ -426,3 +426,110 @@ test("Cloudflare Worker RaceRoom enforces password, kick, ban, IP ban and unban"
   g1Unbanned.close();
   g2.close();
 });
+
+test("Cloudflare Worker RaceRoom runs Stream PvP and Tetris Battle Royale with OBS telemetry", async () => {
+  class MockSocket {
+    readyState = 1;
+    sent = [];
+    closed = null;
+    listeners = { message: [], close: [], error: [] };
+    accept() {}
+    addEventListener(type, fn) {
+      this.listeners[type]?.push(fn);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close(code, reason) {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.closed = { code, reason };
+      for (const fn of this.listeners.close) fn({ code, reason });
+    }
+    emitMessage(data) {
+      for (const fn of this.listeners.message) fn({ data });
+    }
+  }
+  const source = fs
+    .readFileSync(__dirname + "/worker.js", "utf8")
+    .replace(/^import texts from "\.\/passages\.json";/m, `const texts = ${fs.readFileSync(__dirname + "/passages.json", "utf8")};`)
+    .replace(/export default \{[\s\S]*?\n\};\n/, "")
+    .replace(/export class RaceRoom/, "class RaceRoom") + "\nmodule.exports = { RaceRoom };";
+  const mod = { exports: {} };
+  let lastSocket;
+  vm.runInNewContext(source, {
+    module: mod,
+    URL,
+    Response: class { constructor(_, init) { this.init = init; } },
+    WebSocketPair: class {
+      constructor() {
+        const s = new MockSocket();
+        lastSocket = s;
+        this[0] = s;
+        this[1] = s;
+      }
+    },
+    crypto: require("node:crypto").webcrypto,
+    TextEncoder,
+    Uint8Array,
+    setTimeout,
+    clearTimeout,
+  });
+
+  const room = new mod.exports.RaceRoom({ storage: {} }, { DAILY_CONNECTIONS: "64" });
+  const sid = "0123456789abcdef";
+  const connect = (ip) => {
+    room.fetch({
+      url: `https://example.test/tetris-stream/${sid}?v=2`,
+      headers: { get: (k) => (k === "CF-Connecting-IP" ? ip : null) },
+    });
+    return lastSocket;
+  };
+  const wait = () => new Promise((r) => setTimeout(r, 15));
+
+  const streamer = connect("198.51.100.1");
+  streamer.emitMessage(JSON.stringify({ join: true, cid: "1".repeat(32), pw: "streamkey" }));
+  await wait();
+  const s0 = streamer.sent.at(-1);
+  assert.equal(s0.me, 3);
+  assert.equal(s0.crowd, 1);
+  assert.equal(s0.locked, true);
+  assert.equal(s0.text, sid);
+  assert.equal(s0.telemetry.crowd, 1);
+  assert.equal(s0.telemetry.wave.length, 32);
+
+  // Viewer without password rejected
+  const vBad = connect("198.51.100.2");
+  vBad.emitMessage(JSON.stringify({ join: true, cid: "2".repeat(32), pw: "" }));
+  await wait();
+  assert.equal(vBad.sent.at(-1).error, 1);
+
+  // Viewer joins with password
+  const viewer = connect("198.51.100.2");
+  viewer.emitMessage(JSON.stringify({ join: true, cid: "2".repeat(32), pw: "streamkey" }));
+  await wait();
+  assert.equal(viewer.sent.at(-1).me, 1);
+  assert.equal(viewer.sent.at(-1).crowd, 2);
+  assert.equal(streamer.sent.at(-1).crowd, 2);
+
+  // Streamer starts round 1 (synced 7-bag 16-hex seed)
+  streamer.emitMessage("start");
+  await wait();
+  assert.equal(streamer.sent.at(-1).round, 1);
+  assert.match(streamer.sent.at(-1).text, /^[a-f0-9]{16}$/);
+  assert.equal(viewer.sent.at(-1).text, streamer.sent.at(-1).text);
+
+  // Fast-forward past countdown and test live garbage attack + progress
+  room.start = Date.now() - 500;
+  streamer.emitMessage("atk:3");
+  await wait();
+  assert.deepEqual(viewer.sent.at(-1), { attack: 3, from: "Streamer" });
+
+  viewer.emitMessage("1:12");
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(streamer.sent.at(-1).telemetry.beatingStreamer, 1);
+  assert.equal(streamer.sent.at(-1).telemetry.leader, 12);
+
+  streamer.close();
+  viewer.close();
+});
