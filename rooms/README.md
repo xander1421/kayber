@@ -41,7 +41,7 @@ For a public deployment, supply KAYBER_CERT and KAYBER_KEY as PEM paths for a tr
 
 ### Binary protocol
 
-The client opens one bidirectional stream and writes a version byte. Version 1 receives newline-delimited JSON snapshots. Version 2 uses little-endian integers and the following layout.
+The client opens one bidirectional stream and writes a version byte. Version 1 receives newline-delimited JSON snapshots. Private rooms use version 2. Scheduled events use version 3. Both use little-endian integers. Upgrade the server first so cached versions 1 and 2 can continue to join.
 
 | Message | Fields in order |
 | --- | --- |
@@ -49,10 +49,12 @@ The client opens one bidirectional stream and writes a version byte. Version 1 r
 | Optional audience fields | Attendance (u32), place (u32) |
 | Per player | ID (u8), position (u8), finish milliseconds (u32) |
 | Passage | Remaining UTF-8 bytes, omitted when reusing the same round |
-| Audience progress | Sequence (u16), position (u8) |
+| Version 2 audience datagram | Sequence (u16), position (u8) |
+| Version 3 audience stream input | Position (u8). The passage length completes the race. |
+| Version 3 progress reply | Length (u16, always 8), then audience standings |
 | Audience standings | Tagged serial (u16), position (u8), leader position (u8), low rank (u16), low attendance (u16) |
 
-Bit 0 of the flags marks the end. Bit 1 indicates audience fields. The tagged serial uses its low 14 bits for the per-player message sequence, bit 14 for the high rank bit and bit 15 for the high attendance bit. This accommodates the configured 100,000-player ceiling. The finish command stays on the reliable stream with opcode 3, round, sequence and position. The browser passes live progress to WebAssembly as bytes. It still uses local JSON for control snapshots and the stream overlay uses JavaScript objects.
+Bit 0 of the flags marks the end. Bit 1 indicates audience fields. The tagged serial uses its low 14 bits for the per-player message sequence, bit 14 for the high rank bit and bit 15 for the high attendance bit. This accommodates the configured 100,000-player ceiling. Version 1 and 2 finish commands use opcode 3, round, sequence and position. Version 3 uses the same stream for every submitted position, including the finish. The server replies to each accepted intermediate position with a framed result. Idle standings refreshes remain optional datagrams. A disconnect or deadline can still interrupt the stream. The browser passes live progress to WebAssembly as bytes. It still uses local JSON for control snapshots and the stream overlay uses JavaScript objects.
 
 Use `node --test rooms/binary.test.cjs` to exercise fragmented frames, stale serials, ranks above 65,535 and passage reuse.
 
@@ -86,7 +88,7 @@ For the ten-browser room check, start both local servers in private-room mode. W
 
 Run `RACERS=1000 cargo test --release --locked --manifest-path rooms/quic/Cargo.toml loopback_audience -- --ignored --nocapture` on a development host. Start with 128 on a smaller machine. The test binds both endpoints to ephemeral IPv4 loopback ports, pins a new certificate, and exercises the production session handler and scheduled audience protocol. It requires no credentials or remote deployment.
 
-The harness permits 1–100,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. A separate process drives simulated clients. Each client sends one new position per second for eight seconds by default. Set `RACE_UPDATES=60` for a minute of progress. Values from 8 to 90 keep every simulated position short of the finish line. All clients attempt a reliable finish two seconds after the progress interval. The test requires every participant admitted and active through the progress interval, every finish acknowledged with a distinct place from 1 through N, and at least 99% of intermediate positions observed. A missing progress datagram can be superseded by the next update. A missing finish fails the run. The harness rejects duplicate standings serials per player while allowing reordering. Mean echo time runs from a position’s scheduled send time to its first appearance in a received snapshot. This includes client scheduling. Missing positions are counted separately.
+The harness permits 1–100,000 racers, limits concurrent handshakes to 32 and uses one UDP client endpoint per 64 connections. A separate process drives simulated clients. Each client sends one new position per second for eight seconds by default. Set `RACE_UPDATES=60` for a minute of progress. Values from 8 to 90 keep every simulated position short of the finish line. All clients attempt a reliable finish two seconds after the progress interval. The test requires every participant admitted and active through the progress interval, every finish acknowledged with a distinct place from 1 through N, and 100% of submitted positions echoed in order on the reliable stream. Idle datagrams do not count. A missing, duplicate or out-of-order reply fails the run. Mean echo time starts at a position’s scheduled send time, including client scheduling. Older measurements below used a 99% intermediate position threshold and datagrams.
 
 Linux reports server peak resident memory through completion and server CPU seconds separately for the last ten lobby seconds (when available) and the chosen progress interval. Divide by the length of each sample to get average cores. The join percentile includes time spent waiting for the handshake gate.
 
@@ -154,7 +156,7 @@ Across the last two runs, active server CPU averaged 0.634 cores and p95 join av
 
 The browser retries an event connection once if it fails before starting the client hello. Once the write begins, a slot might already be reserved. The browser cannot safely replay it. The load harness makes no retry and fails a missing admission or finish.
 
-The following runs used the same 60-second input pattern and a separate local process for encrypted clients. Mean echo is measured from scheduled send to first matching position among received results. It excludes time waiting for the browser to submit a new position, internet latency and rendering. The server CPU sample excludes lobby, synchronized finish and client costs.
+The following version 2 runs used the same 60-second input pattern and a separate local process for encrypted clients. Mean echo is measured from scheduled send to first matching position among received results. It excludes time waiting for the browser to submit a new position, internet latency and rendering. The server CPU sample excludes lobby, synchronized finish and client costs.
 
 | Clients | Workers | CPU seconds | p95 join | Mean echo | Positions observed | Confirmed finishes |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -164,3 +166,16 @@ The following runs used the same 60-second input pattern and a separate local pr
 | 50,000 | 4 | 107.05 | 10.95 s | 12.35 ms | 2,991,963 / 3,000,000 | 49,999 |
 
 Both four-worker trials failed the admission gate with one peer close (HTTP/3 error 261) before admission. The underlying cause is unresolved. The selected configuration keeps two workers. Its 50,000-client run recorded 2,685 server socket drops and 3,855,168 KiB peak server RSS. The host was swapping during testing. One passing run does not establish reliable public capacity. The 100,000-player result covers ranking in memory only.
+
+#### Reliable progress (version 3)
+
+The new client sends one byte for each submitted position. A reliable reply costs ten application bytes including framing. This is still eleven application bytes per pair, the same as version 2. QUIC supplies ordering and retransmission over the existing connection. A lost packet may delay later positions. Only accepted progress and finishes travel reliably. Idle standings datagrams may be superseded, and a disconnected participant cannot recover their slot.
+
+The 50,000-client run used two game workers and a dedicated UDP thread. The shared host ran both the server and simulated clients. Results cover one minute of active racing and a simultaneous finish. The 20,000-client run preceded the change to disable QUIC segmentation offload. Both passed the stricter ordered echo check.
+
+| Clients | Active server CPU | Peak server RSS | Mean echo | p95 join | Ordered replies | Unique finishes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,000 | 31.86 CPU s | 1,512 MiB | 1.55 ms | 5.70 s | 1,200,000 / 1,200,000 | 20,000 |
+| 50,000 | 72.48 CPU s | 3,536 MiB | 21.78 ms | 13.32 s | 3,000,000 / 3,000,000 | 50,000 |
+
+A heap sample showed allocations in WebTransport drivers, QUIC connection state and packet buffers. Disabling segmentation offload avoids reserving a multi-packet buffer for small messages on every connection. With 50,000 clients, peak server memory was about 72 KiB per racer. Client memory is separate. The previous 50,000-client two-worker run experienced swapping and receive drops, so these runs cannot isolate how much latency improvement came from each change. Neither run predicts internet latency or guarantees future delivery.

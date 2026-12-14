@@ -199,7 +199,9 @@ impl Event {
 
     pub async fn join(&self, conn: Connection) -> Result<()> {
         let (mut tx, mut rx) = timeout(Duration::from_secs(8), conn.accept_bi()).await??;
-        let binary = binary_client(&mut rx).await?;
+        let version = client_version(&mut rx, true).await?;
+        let binary = version >= BINARY;
+        let stream = version == STREAM_EVENT;
         let now = Instant::now();
         if now >= self.start || self.start - now > WINDOW {
             conn.close(
@@ -285,23 +287,30 @@ impl Event {
                     publish = true;
                     continue;
                 }
-                d = conn.receive_datagram() => {
-                    let d=d?;
+                d = conn.receive_datagram(), if !stream => {
+                    let d = d?;
                     if binary {
-                        let [lo,hi,pos] = <[u8;3]>::try_from(&d[..])?;
-                        ([1,lo,hi,pos],false)
+                        let [lo, hi, pos] = <[u8; 3]>::try_from(&d[..])?;
+                        ([1, lo, hi, pos], false)
                     } else {
-                        (<[u8;4]>::try_from(&d[..])?,false)
+                        (<[u8; 4]>::try_from(&d[..])?, false)
                     }
                 }
                 op = rx.read_u8() => {
-                    ensure!(op? == 3);
-                    let mut packet = [0; 4];
-                    match tokio::time::timeout_at(deadline, rx.read_exact(&mut packet)).await {
-                        Ok(result) => { result?; }
-                        Err(_) => { publish = true; continue; }
+                    let op = op?;
+                    if stream {
+                        // A scheduled event has one round. QUIC provides ordering.
+                        let [lo, hi] = (seq + 1u16).to_le_bytes();
+                        ([1, lo, hi, op], true)
+                    } else {
+                        ensure!(op == 3);
+                        let mut packet = [0; 4];
+                        match tokio::time::timeout_at(deadline, rx.read_exact(&mut packet)).await {
+                            Ok(result) => { result?; }
+                            Err(_) => { publish = true; continue; }
+                        }
+                        (packet, true)
                     }
-                    (packet, true)
                 }
             };
             if window.elapsed().as_secs() > 0 {
@@ -332,16 +341,32 @@ impl Event {
                 publish = true;
             }
             seq = serial;
-            let mut broadcast = self.broadcast.lock().unwrap();
-            broadcast.board.update(slot.swap(pos, Relaxed), pos);
-            if !reliable {
-                broadcast.send(
-                    index,
-                    pos,
-                    self.joined.load(Relaxed),
-                    elapsed.as_millis() as u32,
-                    false,
-                );
+            let reply = {
+                let mut broadcast = self.broadcast.lock().unwrap();
+                broadcast.board.update(slot.swap(pos, Relaxed), pos);
+                let crowd = self.joined.load(Relaxed);
+                let ms = elapsed.as_millis() as u32;
+                if stream && !publish {
+                    let next = broadcast.recipients[index].serial + 1;
+                    let packet = broadcast.board.packet(pos, crowd, next);
+                    let r = &mut broadcast.recipients[index];
+                    r.serial = next;
+                    r.sent_ms = Some(ms);
+                    r.last = packet;
+                    let mut frame = [0; 10];
+                    frame[0] = 8;
+                    frame[2..].copy_from_slice(&compact(&packet));
+                    Some(frame)
+                } else {
+                    if !reliable {
+                        broadcast.send(index, pos, crowd, ms, false);
+                    }
+                    None
+                }
+            };
+            // Never hold the shared ranking lock while waiting on a slow peer.
+            if let Some(frame) = reply {
+                tokio::time::timeout_at(deadline, tx.write_all(&frame)).await??;
             }
         }
     }

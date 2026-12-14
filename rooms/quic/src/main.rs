@@ -1,5 +1,5 @@
 mod event;
-// One CONNECT per player. Reliable stream for lobby/start/finish, datagrams for progress.
+// One CONNECT per player. Audience v3 sends progress on the existing reliable stream.
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::{
@@ -44,10 +44,11 @@ struct Snapshot<'a> {
 
 // Client hello 1 keeps existing clients working during a server-first rollout.
 const BINARY: u8 = 2;
-async fn binary_client(rx: &mut wtransport::RecvStream) -> Result<bool> {
+const STREAM_EVENT: u8 = 3;
+async fn client_version(rx: &mut wtransport::RecvStream, event: bool) -> Result<u8> {
     let hello = timeout(Duration::from_secs(5), rx.read_u8()).await??;
-    ensure!(matches!(hello, 1 | BINARY));
-    Ok(hello == BINARY)
+    ensure!(matches!(hello, 1 | BINARY) || (event && hello == STREAM_EVENT));
+    Ok(hello)
 }
 
 impl Snapshot<'_> {
@@ -293,7 +294,7 @@ async fn play(
         return timeout(Duration::from_secs(500), event.join(conn)).await?;
     }
     let (mut tx, mut rx) = timeout(Duration::from_secs(10), conn.accept_bi()).await??;
-    let binary = binary_client(&mut rx).await?;
+    let binary = client_version(&mut rx, false).await? == BINARY;
     let (out, mut events) = mpsc::channel(16);
     let (room, id) = {
         let mut lobby = shared.lock().unwrap();
@@ -401,6 +402,8 @@ fn race_config(socket: std::net::UdpSocket, identity: Identity) -> ServerConfig 
         .send_window(65_536)
         .datagram_receive_buffer_size(Some(4096))
         .datagram_send_buffer_size(4096)
+        // Tiny race frames never need a multi-segment send buffer per connection.
+        .enable_segmentation_offload(false)
         .mtu_discovery_config(None);
     ServerConfig::builder()
         .with_bind_socket(socket)

@@ -48,7 +48,7 @@ async fn loopback_audience() -> Result<()> {
         }
     });
     // Use a different process so client CPU and allocations stay out of server metrics.
-    eprintln!("binary v{BINARY}: {updates} updates per player");
+    eprintln!("binary v{STREAM_EVENT}: {updates} updates per player");
     let mut child = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--ignored",
@@ -180,9 +180,9 @@ async fn audience_clients() -> Result<()> {
             let options = ConnectOptions::builder(&uri)
                 .add_header("origin", "http://localhost:18793")
                 .build();
-            let conn = endpoint.connect(options).await?;
+            let conn = Box::pin(endpoint.connect(options)).await?;
             let (mut tx, mut rx) = conn.open_bi().await?.await?;
-            tx.write_all(&[BINARY]).await?;
+            tx.write_all(&[STREAM_EVENT]).await?;
             let initial = read_state(&mut rx).await?;
             ensure!(initial[1] == 2 && initial[10..14] != [0; 4]);
             let finish = (initial.len() - 30) as u8;
@@ -191,11 +191,12 @@ async fn audience_clients() -> Result<()> {
             let joined = began.elapsed();
             drop(permit);
             let send_at = start + Duration::from_millis(200 + (i % 500) as u64);
-            let mut seen = [false; 90];
-            let mut serials = [0u64; 32];
             let mut response = Duration::ZERO;
             let mut sent = 0;
             let mut received = 0;
+            let mut previous = 0;
+            let mut frame = [0; 10];
+            let mut filled = 0;
             loop {
                 let deadline = if sent < updates {
                     send_at + Duration::from_secs(sent as u64)
@@ -203,61 +204,54 @@ async fn audience_clients() -> Result<()> {
                     start + Duration::from_secs(updates as u64 + 2)
                 };
                 tokio::select! {
-                  _ = tokio::time::sleep_until(deadline.into())=>{
-                     if sent==updates {break}
-                     sent+=1;
-                     conn.send_datagram([sent as u8,0,sent as u8])?;
-                  }
-                  msg=conn.receive_datagram()=>{
-                     let bytes=msg?;
-                     ensure!(bytes.len()==8);
-                     // Immediate replies and idle refreshes share a per-player serial.
-                     // Allow out-of-order datagrams.
-                     let serial = (u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3fff) as usize;
-                     ensure!((1..serials.len() * 64).contains(&serial));
-                     let word = &mut serials[serial / 64];
-                     let bit = 1u64 << (serial % 64);
-                     ensure!(*word & bit == 0);
-                     *word |= bit;
-                     let pos = bytes[2] as usize;
-                     if (1..=updates).contains(&pos) && !seen[pos-1] {
-                         seen[pos-1] = true;
-                         response += (send_at + Duration::from_secs((pos-1) as u64)).elapsed();
-                     }
-                     if pos>0 {received+=1;}
-                  }
+                    _ = tokio::time::sleep_until(deadline.into()) => {
+                        if sent == updates { break }
+                        sent += 1;
+                        tx.write_all(&[sent as u8]).await?;
+                    }
+                    // read() is cancellation safe even when a send timer wins.
+                    result = AsyncReadExt::read(&mut rx, &mut frame[filled..]) => {
+                        let size = result?;
+                        ensure!(size != 0);
+                        filled += size;
+                        if filled != frame.len() { continue; }
+                        filled = 0;
+                        let serial = u16::from_le_bytes([frame[2], frame[3]]) & 0x3fff;
+                        ensure!(frame[..2] == [8,0] && serial > previous);
+                        previous = serial;
+                        ensure!(received < sent && frame[4] as usize == received + 1);
+                        response += (send_at + Duration::from_secs(received as u64)).elapsed();
+                        received += 1;
+                    }
+                    msg = conn.receive_datagram() => {
+                        // Idle refreshes must never count as reliable echoes.
+                        ensure!(msg?.len() == 8);
+                    }
                 }
             }
+            ensure!(received == updates && filled == 0);
             // All clients cross the line together on the reliable control stream.
-            tx.write_all(&[3, 1, updates as u8 + 1, 0, finish]).await?;
+            tx.write_all(&[finish]).await?;
             let result = read_state(&mut rx).await?;
             ensure!(result.len() == 30 && result[1] == 3 && result[19] == finish);
             let place = u32::from_le_bytes(result[14..18].try_into()?) as usize;
             ensure!((1..=n).contains(&place));
-            Ok::<_, anyhow::Error>((
-                joined,
-                seen.into_iter().filter(|p| *p).count(),
-                received,
-                response,
-                place,
-            ))
+            Ok::<_, anyhow::Error>((joined, received, response, place))
         });
     }
     tokio::time::sleep_until((start + Duration::from_secs(updates as u64)).into()).await;
     let mut places = vec![false; n];
     let mut times = Vec::new();
-    let mut distinct = 0;
     let mut response = Duration::ZERO;
     let mut received = 0;
     let mut failures = 0;
     timeout(Duration::from_secs(12), async {
         while let Some(job) = jobs.join_next().await {
             match job {
-                Ok(Ok((time, seen, packets, latency, place))) => {
+                Ok(Ok((time, packets, latency, place))) => {
                     assert!(!places[place - 1], "duplicate place {place}");
                     places[place - 1] = true;
                     times.push(time);
-                    distinct += seen;
                     response += latency;
                     received += packets;
                 }
@@ -274,14 +268,14 @@ async fn audience_clients() -> Result<()> {
     times.sort_unstable();
     eprintln!(
         "mean scheduled position to first echo: {:?}",
-        response.checked_div(distinct as u32)
+        response.checked_div(received as u32)
     );
     eprintln!(
-        "requested={n} confirmed_finishes={} failures={failures} echoed_positions={distinct}/{} datagrams_received={received} p95_join_from_launch={:?}",
+        "requested={n} confirmed_finishes={} failures={failures} ordered_echoes={received}/{} p95_join_from_launch={:?}",
         times.len(),
         updates * n,
         times.get(times.len() * 95 / 100),
     );
-    ensure!(times.len() == n && distinct * 100 >= n * updates * 99);
+    ensure!(times.len() == n && received == n * updates);
     Ok(())
 }

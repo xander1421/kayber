@@ -27,7 +27,7 @@ test("binary event frames survive fragmentation, coalescing and stale datagrams"
   });
   await tick();
   const room = window.kayberRoom;
-  assert.deepEqual(sent, [[2]]);
+  assert.deepEqual(sent, [[3]]);
   const frame = Buffer.from([
     33,0, 1,2,1,2, 0,0, 24,252,255,255, 160,134,1,0, 0,0,0,0,
     1,0,0,0,0,0, 2,0,0,0,0,0, 97,98,99,
@@ -50,13 +50,14 @@ test("binary event frames survive fragmentation, coalescing and stale datagrams"
   await tick();
   assert.equal(room("pollBinary"), null);
   const next = Uint8Array.of(230,129,1,2,1,0,160,134);
-  progress.enqueue(next);
+  control.enqueue(Uint8Array.of(8));
+  control.enqueue(Uint8Array.of(0, ...next));
   await tick();
   assert.deepEqual(room("pollBinary"), next);
   room("progress", 2);
   room("progress", 3);
   await tick();
-  assert.deepEqual(sent.slice(1), [[1,0,2],[3,1,2,0,3]]);
+  assert.deepEqual(sent.slice(1), [[2],[3]]);
   const end = Buffer.from(frame.subarray(0,32));
   end[0] = 30;
   end[3] = 3;

@@ -75,7 +75,7 @@
       this.control = control.writable.getWriter();
       this.progress = session.datagrams.writable.getWriter();
       this.helloStarted = true;
-      await this.control.write(Uint8Array.of(2));
+      await this.control.write(Uint8Array.of(id.startsWith("event/") ? 3 : 2));
       if (this.readyState === 3) return;
       this.readyState = 1;
       this.readProgress(session.datagrams.readable.getReader()).catch(() =>
@@ -94,8 +94,14 @@
         }
         while (data.length >= 2) {
           const size = data[0] + 256 * data[1];
-          if (size < 10 || size > 512) throw Error("Invalid race frame length");
+          const echo = size === 8 && this.state?.crowd;
+          if (!echo && (size < 10 || size > 512)) throw Error("Invalid race frame length");
           if (data.length < size + 2) break;
+          if (echo) {
+            this.applyProgress(data.subarray(2, 10));
+            data = data.subarray(10);
+            continue;
+          }
           this.at = performance.now();
           this.state = decodeState(data.subarray(2, size + 2), this.state);
           this.onmessage({ data: this.state });
@@ -109,37 +115,40 @@
       while (true) {
         const { value, done } = await reader.read();
         if (done) return;
-        const state = this.state;
-        if (!state || state.ended) continue;
-        const event = !!state.crowd;
-        if (event ? value.length !== 8 : value.length !== 13 || value[0] !== state.round)
-          continue;
-        const serial = event ? value[0] | ((value[1] & 63) << 8) : value[1] | (value[2] << 8);
-        if (serial <= state.serial) continue;
-        state.serial = serial;
-        if (event) {
-          state.place = value[4] | (value[5] << 8) | ((value[1] & 64) << 10);
-          state.crowd = value[6] | (value[7] << 8) | ((value[1] & 128) << 9);
-        }
-        for (const p of state.players)
-          if (!p.finish) p.pos = value[p.id + (event ? 1 : 2)];
-        this.onmessage({
-          data: { ...state, elapsed: state.elapsed + performance.now() - this.at },
-          delta: value,
-        });
+        this.applyProgress(value);
       }
+    }
+    applyProgress(value) {
+      const state = this.state;
+      if (!state || state.ended) return;
+      const event = !!state.crowd;
+      if (event ? value.length !== 8 : value.length !== 13 || value[0] !== state.round)
+        return;
+      const serial = event ? value[0] | ((value[1] & 63) << 8) : value[1] | (value[2] << 8);
+      if (serial <= state.serial) return;
+      state.serial = serial;
+      if (event) {
+        state.place = value[4] | (value[5] << 8) | ((value[1] & 64) << 10);
+        state.crowd = value[6] | (value[7] << 8) | ((value[1] & 128) << 9);
+      }
+      for (const p of state.players)
+        if (!p.finish) p.pos = value[p.id + (event ? 1 : 2)];
+      this.onmessage({
+        data: { ...state, elapsed: state.elapsed + performance.now() - this.at },
+        delta: value,
+      });
     }
     send(msg, pos) {
       let write;
       if (msg === "start") write = this.control.write(Uint8Array.of(2));
-      else {
+      else if (this.state.crowd) {
+        // Single scheduled round. The passage length marks the finish.
+        write = this.control.write(Uint8Array.of(pos));
+      } else {
         const seq = ++this.sequence;
         if (pos === this.state.text.length)
           write = this.control.write(Uint8Array.of(3, msg, seq, seq >> 8, pos));
-        else
-          write = this.progress.write(this.state.crowd
-            ? Uint8Array.of(seq, seq >> 8, pos)
-            : Uint8Array.of(msg, seq, seq >> 8, pos));
+        else write = this.progress.write(Uint8Array.of(msg, seq, seq >> 8, pos));
       }
       write.catch(() => this.close());
     }
