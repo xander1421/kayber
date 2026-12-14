@@ -76,6 +76,7 @@ export async function prepareAccount() {
       failed = false;
       $("historyButton").classList.remove("failed");
       if (!uid) setStatus("Saved here");
+      window.dispatchEvent(new CustomEvent("kayber:profile-saved", { detail: { key, json } }));
     } catch {
       failed = true;
       $("historyButton").classList.add("failed");

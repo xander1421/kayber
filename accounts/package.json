@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@noble/post-quantum": "^0.8.0",
     "@simplewebauthn/server": "^14.2.0",
     "dodopayments": "2.66.0"
   }

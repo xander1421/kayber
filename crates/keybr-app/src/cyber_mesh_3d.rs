@@ -13,8 +13,15 @@
 //! 7. `AliceErgo`    — Angled gull-wing ergonomic unibody with split alpha clusters & LED spine
 //! 8. `Dactyl2077`   — 3D tented concave curved keywell cyberdeck with sculpted suspended thumb pods
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Active Post-Quantum Vault Mega Skin shader ID (`0 = Default`, `1..=8 = Mega Skins`).
+pub static ACTIVE_MEGA_SKIN: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_active_mega_skin(skin_id: u32) {
+    ACTIVE_MEGA_SKIN.store(skin_id.min(8), Ordering::Relaxed);
+}
 
 use glow::HasContext;
 use keybr_engine::keyboard::{Finger, KeyboardLayout, PhysicalKey, RowZone};
@@ -1037,6 +1044,7 @@ pub struct CyberMesh3DRenderer {
     u_key_depth: Option<glow::UniformLocation>,
     u_key_glow: Option<glow::UniformLocation>,
     u_key_tint: Option<glow::UniformLocation>,
+    u_skin: Option<glow::UniformLocation>,
 }
 
 const MESH_VERT_BODY: &str = r#"
@@ -1085,6 +1093,7 @@ uniform vec3 u_dyn_light_col;
 uniform vec4 u_shockwave;
 uniform float u_key_glow[MAX_KEYS];
 uniform vec4 u_key_tint[MAX_KEYS];
+uniform float u_skin;
 
 float ggx_spec(vec3 N, vec3 V, vec3 L, float rough) {
     vec3 H = normalize(L + V);
@@ -1180,6 +1189,77 @@ void main() {
             metallic = 0.22;
             rough = 0.54;
             emissive += ktint * (kglow * 0.18 * fx);
+        }
+    }
+
+    // Live Post-Quantum Vault Mega Skin PBR transformation on chassis & keycaps (`u_skin = 1..8`)
+    int sk = int(floor(u_skin + 0.5));
+    if (sk > 0 && kid != -6) {
+        float is_key = (kid >= 0) ? 1.0 : 0.0;
+        float keep = mix(0.14, 0.42, is_key);
+        float rim_fres = pow(1.0 - NoV, 2.7);
+        vec3 wp = v_world_pos;
+        if (sk == 1) {
+            float facet = 0.5 + 0.5 * sin(wp.x * 4.5 + wp.z * 5.2 - wp.y * 6.0);
+            vec3 ice = mix(vec3(0.16, 0.56, 0.78), vec3(0.76, 0.96, 1.0), facet * 0.65);
+            albedo = mix(ice, albedo * vec3(0.75, 1.06, 1.18), keep);
+            metallic = max(metallic, 0.56);
+            rough = min(rough, 0.18);
+            emissive += vec3(0.22, 0.80, 1.0) * rim_fres * 0.42;
+        } else if (sk == 2) {
+            vec2 cg = abs(fract(wp.xz * 1.45 + wp.y * 0.7) - 0.5);
+            float bus = smoothstep(0.42, 0.49, max(cg.x, cg.y));
+            float scan = 0.55 + 0.45 * sin(wp.x * 1.8 - u_time * 3.0 + wp.z * 1.8);
+            albedo = mix(vec3(0.05, 0.16, 0.11), albedo * vec3(0.55, 1.15, 0.78), keep);
+            metallic = max(metallic, 0.48);
+            rough = 0.26;
+            emissive += vec3(0.08, 0.94, 0.56) * (bus * 0.52 * scan + rim_fres * 0.34);
+        } else if (sk == 3) {
+            vec3 R = reflect(-V, N);
+            float horiz = smoothstep(-0.35, 0.45, R.y + 0.12 * sin(u_time * 0.9 + wp.x * 0.5));
+            vec3 chrome = mix(vec3(0.98, 0.20, 0.58), vec3(0.14, 0.88, 0.98), horiz);
+            albedo = mix(chrome, albedo * 0.9 + chrome * 0.35, keep);
+            metallic = 0.94;
+            rough = 0.12;
+            emissive += chrome * rim_fres * 0.40;
+        } else if (sk == 4) {
+            float wv = sin(wp.x * 6.5 + wp.z * 5.2 + sin(wp.z * 4.8 - wp.x * 3.2) * 2.2);
+            float band = smoothstep(-0.2, 0.65, wv);
+            vec3 steel = mix(vec3(0.15, 0.17, 0.36), vec3(0.86, 0.64, 0.28), band * 0.72);
+            albedo = mix(steel, albedo * 0.8 + steel * 0.38, keep);
+            metallic = 0.88;
+            rough = mix(0.28, 0.14, band);
+            emissive += vec3(0.52, 0.56, 0.98) * rim_fres * 0.30;
+        } else if (sk == 5) {
+            float n1 = sin(wp.x * 3.2 + sin(wp.z * 2.8 + wp.y * 2.4) * 1.8);
+            float n2 = cos(wp.z * 3.8 - sin(wp.x * 3.1 - wp.y * 2.2) * 1.6);
+            float crack = 1.0 - smoothstep(0.0, 0.24, abs(n1 + n2 * 0.7));
+            float pulse_m = 0.72 + 0.28 * sin(u_time * 2.4 + wp.x * 1.4);
+            albedo = mix(vec3(0.07, 0.06, 0.07), albedo * vec3(1.12, 0.62, 0.46), keep);
+            metallic = 0.34;
+            rough = 0.40;
+            emissive += mix(vec3(1.15, 0.24, 0.04), vec3(1.35, 0.78, 0.12), crack) * (crack * 1.05 * pulse_m + rim_fres * 0.34);
+        } else if (sk == 6) {
+            float brush = 0.92 + 0.08 * sin(wp.x * 46.0 + wp.z * 14.0);
+            vec3 gold = vec3(1.00, 0.78, 0.24) * brush;
+            albedo = mix(gold, albedo * vec3(1.15, 0.96, 0.55), keep * 0.85);
+            metallic = 0.96;
+            rough = 0.14;
+            emissive += vec3(1.0, 0.76, 0.22) * rim_fres * 0.32;
+        } else if (sk == 7) {
+            float phase = NoV * 1.25 + dot(wp, vec3(0.14, 0.20, 0.16)) - u_time * 0.22;
+            vec3 irid = 0.55 + 0.45 * cos(6.28318 * (phase + vec3(0.0, 0.33, 0.67)));
+            albedo = mix(irid, albedo * 0.65 + irid * 0.55, keep);
+            metallic = 0.92;
+            rough = 0.11;
+            emissive += irid * (0.16 + rim_fres * 0.66);
+        } else if (sk == 8) {
+            float doppler = smoothstep(-0.7, 0.7, N.x + 0.25 * sin(u_time * 1.2));
+            vec3 photon = mix(vec3(1.18, 0.64, 0.22), vec3(0.28, 0.86, 0.90), doppler);
+            albedo = mix(vec3(0.025, 0.028, 0.038), albedo * 0.48, keep);
+            metallic = 0.84;
+            rough = 0.12;
+            emissive += photon * (pow(1.0 - NoV, 2.1) * 1.15 + 0.07);
         }
     }
 
@@ -1298,6 +1378,7 @@ impl CyberMesh3DRenderer {
                 u_key_depth: gl.get_uniform_location(program, "u_key_depth"),
                 u_key_glow: gl.get_uniform_location(program, "u_key_glow"),
                 u_key_tint: gl.get_uniform_location(program, "u_key_tint"),
+                u_skin: gl.get_uniform_location(program, "u_skin"),
                 program,
                 vao,
                 vbo,
@@ -1381,6 +1462,9 @@ impl CyberMesh3DRenderer {
             }
             if let Some(loc) = &self.u_key_tint {
                 gl.uniform_4_f32_slice(Some(loc), u.key_tint.as_flattened());
+            }
+            if let Some(loc) = &self.u_skin {
+                gl.uniform_1_f32(Some(loc), ACTIVE_MEGA_SKIN.load(Ordering::Relaxed) as f32);
             }
 
             gl.bind_vertex_array(Some(self.vao));

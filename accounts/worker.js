@@ -7,6 +7,23 @@ import {
   verifyAuthenticationResponse,
 } from "@simplewebauthn/server";
 import { providers, authorize, identify } from "./oauth.js";
+import {
+  VAULT_DOMAIN_PREFIX,
+  VAULT_GAMES,
+  MEGA_SKINS,
+  SKIN_BY_SLUG,
+  CHEST_TIERS,
+  computePointsForRun,
+  rollSkinForChest,
+  b64urlEncode,
+  b64urlDecode,
+  hexBytes,
+  buildCanonicalNftPayload,
+  derivePqKeypairFromSeed,
+  signCanonicalPayloadHybrid,
+  validateWalletAddress,
+  renderNftCardSvg,
+} from "./vault.js";
 
 const hex = (bytes) =>
   Array.from(new Uint8Array(bytes), (b) =>
@@ -86,7 +103,57 @@ export class Directory extends DurableObject {
         PRIMARY KEY (game, uid)
       );
       CREATE INDEX IF NOT EXISTS arcade_rank ON arcade_scores(game, score DESC, metric DESC, updated ASC);
+      CREATE TABLE IF NOT EXISTS vault_wallets (
+        uid TEXT PRIMARY KEY,
+        points INTEGER NOT NULL DEFAULT 0,
+        lifetime_points INTEGER NOT NULL DEFAULT 0,
+        equipped_skin TEXT NOT NULL DEFAULT 'default',
+        chests_opened INTEGER NOT NULL DEFAULT 0,
+        guest_merged INTEGER NOT NULL DEFAULT 0,
+        updated INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS vault_awards (
+        award_id TEXT PRIMARY KEY,
+        uid TEXT NOT NULL,
+        game TEXT NOT NULL,
+        points INTEGER NOT NULL,
+        score INTEGER NOT NULL,
+        metric INTEGER NOT NULL,
+        created INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS vault_awards_uid_time ON vault_awards(uid, created);
+      CREATE TABLE IF NOT EXISTS vault_editions (
+        skin_slug TEXT PRIMARY KEY,
+        minted INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS vault_seq (
+        k TEXT PRIMARY KEY,
+        n INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS vault_nfts (
+        token_id TEXT PRIMARY KEY,
+        skin_slug TEXT NOT NULL,
+        edition INTEGER NOT NULL,
+        max_supply INTEGER NOT NULL,
+        rarity TEXT NOT NULL,
+        chest_tier TEXT NOT NULL,
+        owner_uid TEXT NOT NULL,
+        owner_handle TEXT NOT NULL,
+        minted_at INTEGER NOT NULL,
+        metadata_json TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL,
+        signature_b64 TEXT NOT NULL,
+        pq_sig_b64 TEXT NOT NULL DEFAULT '',
+        claimed_wallet TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS vault_nfts_owner ON vault_nfts(owner_uid, minted_at DESC);
     `);
+    try {
+      this.sql.exec("ALTER TABLE vault_nfts ADD COLUMN pq_sig_b64 TEXT NOT NULL DEFAULT ''");
+    } catch {
+      // Column already exists
+    }
+    this._vaultKeysPromise = null;
   }
   begin(token, flow) {
     this.sql.exec("DELETE FROM flows WHERE expires < ?", Date.now());
@@ -171,7 +238,497 @@ export class Directory extends DurableObject {
       this.sql.exec("DELETE FROM users WHERE uid=?", uid);
       this.sql.exec("DELETE FROM arcade_handles WHERE uid=?", uid);
       this.sql.exec("DELETE FROM arcade_scores WHERE uid=?", uid);
+      this.sql.exec("DELETE FROM vault_wallets WHERE uid=?", uid);
+      this.sql.exec("DELETE FROM vault_awards WHERE uid=?", uid);
+      this.sql.exec("DELETE FROM vault_nfts WHERE owner_uid=?", uid);
     });
+  }
+  async ensureVaultKeys() {
+    if (!this._vaultKeysPromise) {
+      this._vaultKeysPromise = (async () => {
+        let stored = await this.ctx.storage.get("vault_pq_hybrid_keys_v1");
+        if (!stored) {
+          const kp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+          const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
+          const pubJwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
+          const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+
+          const pqSeed = crypto.getRandomValues(new Uint8Array(32));
+          const pqKp = derivePqKeypairFromSeed(pqSeed);
+          const pqPubSha = hexBytes(await crypto.subtle.digest("SHA-256", pqKp.publicKey));
+
+          stored = {
+            privJwk,
+            pubJwk,
+            pubRawB64: b64urlEncode(pubRaw),
+            pubHex: hexBytes(pubRaw),
+            pqSeedB64: b64urlEncode(pqSeed),
+            pqPubB64: b64urlEncode(pqKp.publicKey),
+            pqPubSha256: pqPubSha,
+            createdAt: Date.now(),
+          };
+          await this.ctx.storage.put("vault_pq_hybrid_keys_v1", stored);
+        }
+        const edPrivateKey = await crypto.subtle.importKey(
+          "jwk",
+          stored.privJwk,
+          { name: "Ed25519" },
+          false,
+          ["sign"],
+        );
+        const edPublicKey = await crypto.subtle.importKey(
+          "jwk",
+          stored.pubJwk,
+          { name: "Ed25519" },
+          true,
+          ["verify"],
+        );
+        const pqKp = derivePqKeypairFromSeed(b64urlDecode(stored.pqSeedB64));
+        return {
+          edPrivateKey,
+          edPublicKey,
+          pqSecretKey: pqKp.secretKey,
+          pqPublicKey: pqKp.publicKey,
+          pubJwk: stored.pubJwk,
+          pubRawB64: stored.pubRawB64,
+          pubHex: stored.pubHex,
+          pqPubB64: stored.pqPubB64,
+          pqPubSha256: stored.pqPubSha256,
+          createdAt: stored.createdAt,
+        };
+      })().catch((err) => {
+        this._vaultKeysPromise = null;
+        throw err;
+      });
+    }
+    return this._vaultKeysPromise;
+  }
+  async vaultPublicKey(origin) {
+    const keys = await this.ensureVaultKeys();
+    return {
+      scheme: "PQ-Hybrid-ML-DSA-65+Ed25519-v1",
+      issuer: origin,
+      domain_prefix: VAULT_DOMAIN_PREFIX,
+      ml_dsa65: {
+        standard: "NIST FIPS 204 (ML-DSA-65 / Dilithium3)",
+        security_level: "NIST Level 3 (192-bit Post-Quantum)",
+        pubkey_bytes: keys.pqPublicKey.length,
+        sig_bytes: 3309,
+        raw_b64url: keys.pqPubB64,
+        sha256_fingerprint: keys.pqPubSha256,
+      },
+      ed25519: {
+        standard: "RFC 8032 (Ed25519)",
+        pubkey_bytes: 32,
+        sig_bytes: 64,
+        jwk: keys.pubJwk,
+        raw_b64url: keys.pubRawB64,
+        raw_hex: keys.pubHex,
+      },
+      created_at: new Date(keys.createdAt).toISOString(),
+    };
+  }
+  vaultCatalog() {
+    const rows = this.sql.exec("SELECT skin_slug, minted FROM vault_editions").toArray();
+    const mintedMap = {};
+    for (const r of rows) mintedMap[r.skin_slug] = r.minted;
+    return {
+      skins: MEGA_SKINS.map((s) => ({
+        ...s,
+        minted: mintedMap[s.slug] || 0,
+      })),
+      chests: Object.values(CHEST_TIERS),
+    };
+  }
+  _ensureWalletRow(uid, now) {
+    this.sql.exec(
+      "INSERT OR IGNORE INTO vault_wallets(uid, points, lifetime_points, equipped_skin, chests_opened, guest_merged, updated) VALUES(?,0,0,'default',0,0,?)",
+      uid,
+      now,
+    );
+    return this.sql
+      .exec(
+        "SELECT points, lifetime_points, equipped_skin, chests_opened, guest_merged FROM vault_wallets WHERE uid=?",
+        uid,
+      )
+      .toArray()[0];
+  }
+  vaultState(uid) {
+    const now = Date.now();
+    const wallet = this._ensureWalletRow(uid, now);
+    const handleRow = this.sql
+      .exec("SELECT handle FROM arcade_handles WHERE uid=?", uid)
+      .toArray()[0];
+    const nfts = this.sql
+      .exec(
+        "SELECT token_id, skin_slug, edition, max_supply, rarity, chest_tier, owner_handle, minted_at, metadata_json, payload_sha256, signature_b64, pq_sig_b64, claimed_wallet FROM vault_nfts WHERE owner_uid=? ORDER BY minted_at DESC",
+        uid,
+      )
+      .toArray()
+      .map((r) => ({
+        token_id: r.token_id,
+        skin_slug: r.skin_slug,
+        skin_id: SKIN_BY_SLUG.get(r.skin_slug)?.id || 0,
+        edition: r.edition,
+        max_supply: r.max_supply,
+        rarity: r.rarity,
+        chest_tier: r.chest_tier,
+        owner_handle: r.owner_handle,
+        minted_at: r.minted_at,
+        payload_sha256: r.payload_sha256,
+        signature_b64: r.signature_b64,
+        pq_sig_b64: r.pq_sig_b64 || "",
+        claimed_wallet: r.claimed_wallet || "",
+        canonical_json: r.metadata_json,
+        metadata: JSON.parse(r.metadata_json),
+      }));
+    const catalog = this.vaultCatalog();
+    return {
+      handle: handleRow?.handle || "",
+      points: wallet.points,
+      lifetimePoints: wallet.lifetime_points,
+      equippedSkin: wallet.equipped_skin,
+      equippedSkinId: SKIN_BY_SLUG.get(wallet.equipped_skin)?.id || 0,
+      chestsOpened: wallet.chests_opened,
+      guestMerged: Boolean(wallet.guest_merged),
+      nfts,
+      ...catalog,
+    };
+  }
+  vaultAward(uid, game, rawRunId, score, metric) {
+    if (!VAULT_GAMES.has(game)) return { ok: false, error: "Invalid game" };
+    const runId = cleanHandle(rawRunId).replace(/[^a-zA-Z0-9._:-]/g, "");
+    if (!runId || runId.length < 4) return { ok: false, error: "Invalid runId" };
+    const earned = computePointsForRun(game, score, metric);
+    if (earned <= 0) return { ok: true, awarded: 0, duplicate: false };
+    const now = Date.now();
+    const awardId = uid + ":" + game + ":" + runId;
+    return this.ctx.storage.transactionSync(() => {
+      const wallet = this._ensureWalletRow(uid, now);
+      const exists = this.sql
+        .exec("SELECT points FROM vault_awards WHERE award_id=?", awardId)
+        .toArray()[0];
+      if (exists) {
+        return {
+          ok: true,
+          awarded: 0,
+          duplicate: true,
+          points: wallet.points,
+          lifetimePoints: wallet.lifetime_points,
+        };
+      }
+      // Rolling 60-second anti-abuse cap (max 8 runs / 1200 pts per minute per account)
+      const recent = this.sql
+        .exec(
+          "SELECT count(*) AS cnt, coalesce(sum(points),0) AS pts FROM vault_awards WHERE uid=? AND created>?",
+          uid,
+          now - 60000,
+        )
+        .one();
+      if (recent.cnt >= 8 || recent.pts >= 1200) {
+        return {
+          ok: true,
+          awarded: 0,
+          throttled: true,
+          points: wallet.points,
+          lifetimePoints: wallet.lifetime_points,
+        };
+      }
+      const grant = Math.min(earned, 1200 - recent.pts);
+      this.sql.exec(
+        "INSERT INTO vault_awards(award_id, uid, game, points, score, metric, created) VALUES(?,?,?,?,?,?,?)",
+        awardId,
+        uid,
+        game,
+        grant,
+        Math.max(0, Math.floor(Number(score) || 0)),
+        Math.max(0, Math.floor(Number(metric) || 0)),
+        now,
+      );
+      this.sql.exec(
+        "UPDATE vault_wallets SET points=points+?, lifetime_points=lifetime_points+?, updated=? WHERE uid=?",
+        grant,
+        grant,
+        now,
+        uid,
+      );
+      const updated = this.sql
+        .exec("SELECT points, lifetime_points FROM vault_wallets WHERE uid=?", uid)
+        .toArray()[0];
+      return {
+        ok: true,
+        awarded: grant,
+        duplicate: false,
+        points: updated.points,
+        lifetimePoints: updated.lifetime_points,
+      };
+    });
+  }
+  vaultMergeGuest(uid, rawGuestPoints) {
+    const pts = Math.max(0, Math.min(3000, Math.floor(Number(rawGuestPoints) || 0)));
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => {
+      const wallet = this._ensureWalletRow(uid, now);
+      if (wallet.guest_merged || pts <= 0) {
+        return {
+          ok: true,
+          merged: 0,
+          points: wallet.points,
+          lifetimePoints: wallet.lifetime_points,
+        };
+      }
+      this.sql.exec(
+        "UPDATE vault_wallets SET points=points+?, lifetime_points=lifetime_points+?, guest_merged=1, updated=? WHERE uid=?",
+        pts,
+        pts,
+        now,
+        uid,
+      );
+      const updated = this.sql
+        .exec("SELECT points, lifetime_points FROM vault_wallets WHERE uid=?", uid)
+        .toArray()[0];
+      return {
+        ok: true,
+        merged: pts,
+        points: updated.points,
+        lifetimePoints: updated.lifetime_points,
+      };
+    });
+  }
+  async vaultOpenChest(uid, chestId, origin) {
+    const chest = CHEST_TIERS[chestId];
+    if (!chest) return { ok: false, status: 400, error: "Unknown chest tier" };
+    const keys = await this.ensureVaultKeys();
+    const now = Date.now();
+
+    // Atomic deduction + global edition & token sequence reservation
+    const reserved = this.ctx.storage.transactionSync(() => {
+      const wallet = this._ensureWalletRow(uid, now);
+      if (wallet.points < chest.cost) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Need ${chest.cost} pts (you have ${wallet.points})`,
+          points: wallet.points,
+        };
+      }
+      const edRows = this.sql.exec("SELECT skin_slug, minted FROM vault_editions").toArray();
+      const mintedBySlug = {};
+      for (const r of edRows) mintedBySlug[r.skin_slug] = r.minted;
+
+      const skin = rollSkinForChest(chestId, mintedBySlug);
+      const nextEdition = (mintedBySlug[skin.slug] || 0) + 1;
+      this.sql.exec(
+        "INSERT INTO vault_editions(skin_slug, minted) VALUES(?,1) ON CONFLICT(skin_slug) DO UPDATE SET minted=minted+1",
+        skin.slug,
+      );
+
+      this.sql.exec(
+        "INSERT INTO vault_seq(k, n) VALUES('nft',1) ON CONFLICT(k) DO UPDATE SET n=n+1",
+      );
+      const seq = this.sql.exec("SELECT n FROM vault_seq WHERE k='nft'").one().n;
+      const suffix = hex(crypto.getRandomValues(new Uint8Array(2)));
+      const tokenId = `KBR-${String(seq).padStart(6, "0")}-${suffix}`;
+
+      const ownedBefore =
+        this.sql
+          .exec(
+            "SELECT count(*) AS n FROM vault_nfts WHERE owner_uid=? AND skin_slug=?",
+            uid,
+            skin.slug,
+          )
+          .one().n > 0;
+      const bonusPoints = ownedBefore ? Math.round(chest.cost * 0.25) : 0;
+
+      const handle =
+        this.sql
+          .exec("SELECT handle FROM arcade_handles WHERE uid=?", uid)
+          .toArray()[0]?.handle || "Player-" + uid.slice(0, 6);
+
+      const payload = buildCanonicalNftPayload({
+        tokenId,
+        skin,
+        edition: nextEdition,
+        chestTier: chestId,
+        ownerHandle: handle,
+        mintedAt: now,
+        origin,
+      });
+      const canonicalJson = JSON.stringify(payload);
+
+      this.sql.exec(
+        "UPDATE vault_wallets SET points=points-?+?, chests_opened=chests_opened+1, updated=? WHERE uid=?",
+        chest.cost,
+        bonusPoints,
+        now,
+        uid,
+      );
+      this.sql.exec(
+        "INSERT INTO vault_nfts(token_id, skin_slug, edition, max_supply, rarity, chest_tier, owner_uid, owner_handle, minted_at, metadata_json, payload_sha256, signature_b64, pq_sig_b64, claimed_wallet) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        tokenId,
+        skin.slug,
+        nextEdition,
+        skin.maxSupply,
+        skin.rarity,
+        chestId,
+        uid,
+        handle,
+        now,
+        canonicalJson,
+        "",
+        "",
+        "",
+        "",
+      );
+      const updated = this.sql
+        .exec(
+          "SELECT points, lifetime_points, equipped_skin, chests_opened FROM vault_wallets WHERE uid=?",
+          uid,
+        )
+        .toArray()[0];
+
+      return {
+        ok: true,
+        tokenId,
+        skin,
+        edition: nextEdition,
+        handle,
+        canonicalJson,
+        payload,
+        duplicate: ownedBefore,
+        bonusPoints,
+        wallet: updated,
+      };
+    });
+
+    if (!reserved.ok) return reserved;
+
+    // Sign canonical ERC-721 metadata payload with Hybrid Post-Quantum ML-DSA-65 + Ed25519
+    const { payloadSha256, signatureB64, pqSigB64 } = await signCanonicalPayloadHybrid(
+      keys.edPrivateKey,
+      keys.pqSecretKey,
+      reserved.canonicalJson,
+    );
+    this.sql.exec(
+      "UPDATE vault_nfts SET payload_sha256=?, signature_b64=?, pq_sig_b64=? WHERE token_id=?",
+      payloadSha256,
+      signatureB64,
+      pqSigB64,
+      reserved.tokenId,
+    );
+
+    return {
+      ok: true,
+      duplicate: reserved.duplicate,
+      bonusPoints: reserved.bonusPoints,
+      points: reserved.wallet.points,
+      lifetimePoints: reserved.wallet.lifetime_points,
+      chestsOpened: reserved.wallet.chests_opened,
+      equippedSkin: reserved.wallet.equipped_skin,
+      nft: {
+        token_id: reserved.tokenId,
+        skin_slug: reserved.skin.slug,
+        skin_id: reserved.skin.id,
+        edition: reserved.edition,
+        max_supply: reserved.skin.maxSupply,
+        rarity: reserved.skin.rarity,
+        chest_tier: chestId,
+        owner_handle: reserved.handle,
+        minted_at: now,
+        payload_sha256: payloadSha256,
+        signature_b64: signatureB64,
+        pq_sig_b64: pqSigB64,
+        claimed_wallet: "",
+        canonical_json: reserved.canonicalJson,
+        metadata: reserved.payload,
+      },
+    };
+  }
+  vaultEquip(uid, skinSlug) {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => {
+      this._ensureWalletRow(uid, now);
+      if (skinSlug !== "default") {
+        if (!SKIN_BY_SLUG.has(skinSlug)) return { ok: false, status: 400, error: "Unknown skin" };
+        const owns =
+          this.sql
+            .exec(
+              "SELECT count(*) AS n FROM vault_nfts WHERE owner_uid=? AND skin_slug=?",
+              uid,
+              skinSlug,
+            )
+            .one().n > 0;
+        if (!owns) return { ok: false, status: 403, error: "Skin not owned yet" };
+      }
+      this.sql.exec(
+        "UPDATE vault_wallets SET equipped_skin=?, updated=? WHERE uid=?",
+        skinSlug,
+        now,
+        uid,
+      );
+      return {
+        ok: true,
+        equippedSkin: skinSlug,
+        equippedSkinId: SKIN_BY_SLUG.get(skinSlug)?.id || 0,
+      };
+    });
+  }
+  vaultClaimWallet(uid, tokenId, rawWallet) {
+    const walletAddr = validateWalletAddress(rawWallet);
+    if (!walletAddr) {
+      return { ok: false, status: 400, error: "Enter valid EVM (0x...) or Solana wallet address" };
+    }
+    const row = this.sql
+      .exec("SELECT owner_uid FROM vault_nfts WHERE token_id=?", tokenId)
+      .toArray()[0];
+    if (!row || row.owner_uid !== uid) {
+      return { ok: false, status: 404, error: "NFT not found in your vault" };
+    }
+    this.sql.exec(
+      "UPDATE vault_nfts SET claimed_wallet=? WHERE token_id=? AND owner_uid=?",
+      walletAddr,
+      tokenId,
+      uid,
+    );
+    return { ok: true, token_id: tokenId, claimed_wallet: walletAddr };
+  }
+  async vaultGetNft(tokenId, origin) {
+    const row = this.sql
+      .exec(
+        "SELECT token_id, skin_slug, edition, max_supply, rarity, chest_tier, owner_handle, minted_at, metadata_json, payload_sha256, signature_b64, pq_sig_b64, claimed_wallet FROM vault_nfts WHERE token_id=?",
+        tokenId,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    const keys = await this.ensureVaultKeys();
+    const metadata = JSON.parse(row.metadata_json);
+    return {
+      ...metadata,
+      vault: {
+        token_id: row.token_id,
+        issuer: origin,
+        scheme: "PQ-Hybrid-ML-DSA-65+Ed25519-v1",
+        domain_prefix: VAULT_DOMAIN_PREFIX,
+        public_key_url: `${origin}/kayber/api/nft/public-key`,
+        ml_dsa65_pubkey_sha256: keys.pqPubSha256,
+        ed25519_pubkey_hex: keys.pubHex,
+        payload_sha256: row.payload_sha256,
+        signature_ml_dsa65: row.pq_sig_b64 || null,
+        signature_ed25519: row.signature_b64,
+        claimed_wallet: row.claimed_wallet || null,
+      },
+      canonical_json: row.metadata_json,
+    };
+  }
+  vaultGetNftRecord(tokenId) {
+    return (
+      this.sql
+        .exec(
+          "SELECT token_id, skin_slug, edition, max_supply, rarity, chest_tier, owner_handle, minted_at, payload_sha256, signature_b64, pq_sig_b64 FROM vault_nfts WHERE token_id=?",
+          tokenId,
+        )
+        .toArray()[0] || null
+    );
   }
   arcadeProfile(uid) {
     const h = this.sql
@@ -413,6 +970,52 @@ async function handle(req, env) {
       headers: { "Cache-Control": "public, max-age=5" },
     });
   }
+  if (action === "vault/catalog" && req.method === "GET") {
+    return Response.json(await directory.vaultCatalog(), {
+      status: 200,
+      headers: {
+        "Cache-Control": "public, max-age=10",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  }
+  if (action === "nft/public-key" && req.method === "GET") {
+    return Response.json(await directory.vaultPublicKey(origin), {
+      status: 200,
+      headers: {
+        "Cache-Control": "public, max-age=300",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  }
+  if (action.startsWith("nft/") && req.method === "GET") {
+    const rest = action.slice(4);
+    if (rest.endsWith("/image.svg")) {
+      const tokenId = decodeURIComponent(rest.slice(0, -10));
+      if (!/^KBR-[0-9]{6}-[a-f0-9]{4}$/.test(tokenId)) return json({ error: "Invalid token ID" }, 400);
+      const rec = await directory.vaultGetNftRecord(tokenId);
+      if (!rec) return json({ error: "NFT not found" }, 404);
+      return new Response(renderNftCardSvg(rec), {
+        status: 200,
+        headers: {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+          "Access-Control-Allow-Origin": "*",
+        },
+      });
+    }
+    const tokenId = decodeURIComponent(rest);
+    if (!/^KBR-[0-9]{6}-[a-f0-9]{4}$/.test(tokenId)) return json({ error: "Invalid token ID" }, 400);
+    const nft = await directory.vaultGetNft(tokenId, origin);
+    if (!nft) return json({ error: "NFT not found" }, 404);
+    return Response.json(nft, {
+      status: 200,
+      headers: {
+        "Cache-Control": "public, max-age=30",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  }
   const callback = action.startsWith("callback/");
   if (
     !callback &&
@@ -463,6 +1066,44 @@ async function handle(req, env) {
         level,
       ),
     );
+  }
+  if (action === "vault/state") {
+    if (!account) {
+      const catalog = await directory.vaultCatalog();
+      return json({ account: null, ...catalog });
+    }
+    const st = await directory.vaultState(account.uid);
+    return json({ account: { ...account, handle: st.handle }, ...st });
+  }
+  if (action === "vault/award") {
+    if (!account) return json({ error: "Sign in required" }, 401);
+    const game = typeof body?.game === "string" ? body.game.toLowerCase() : "";
+    const runId = typeof body?.runId === "string" ? body.runId : "";
+    const res = await directory.vaultAward(account.uid, game, runId, body?.score, body?.metric);
+    return json(res, res.ok ? 200 : 400);
+  }
+  if (action === "vault/merge-guest") {
+    if (!account) return json({ error: "Sign in required" }, 401);
+    return json(await directory.vaultMergeGuest(account.uid, body?.guestPoints));
+  }
+  if (action === "vault/open-chest") {
+    if (!account) return json({ error: "Sign in required" }, 401);
+    const chest = typeof body?.chest === "string" ? body.chest.toLowerCase() : "";
+    const res = await directory.vaultOpenChest(account.uid, chest, origin);
+    return json(res, res.ok ? 200 : res.status || 400);
+  }
+  if (action === "vault/equip") {
+    if (!account) return json({ error: "Sign in required" }, 401);
+    const skin = typeof body?.skin === "string" ? body.skin.toLowerCase() : "default";
+    const res = await directory.vaultEquip(account.uid, skin);
+    return json(res, res.ok ? 200 : res.status || 400);
+  }
+  if (action === "vault/claim-wallet") {
+    if (!account) return json({ error: "Sign in required" }, 401);
+    const tokenId = typeof body?.tokenId === "string" ? body.tokenId.trim() : "";
+    const wallet = typeof body?.wallet === "string" ? body.wallet.trim() : "";
+    const res = await directory.vaultClaimWallet(account.uid, tokenId, wallet);
+    return json(res, res.ok ? 200 : res.status || 400);
   }
   if (action === "logout") {
     if (session) await directory.logout(session);

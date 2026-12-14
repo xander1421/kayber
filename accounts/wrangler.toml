@@ -6,7 +6,7 @@ workers_dev = false
 preview_urls = false
 routes = [{ pattern = "www.alexpruteanu.cloud/kayber/api/*", zone_name = "alexpruteanu.cloud" }]
 [limits]
-cpu_ms = 30
+cpu_ms = 50
 [vars]
 ORIGIN = "https://www.alexpruteanu.cloud"
 DODO_PAYMENTS_ENVIRONMENT = "live_mode"

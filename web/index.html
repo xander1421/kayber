@@ -120,6 +120,20 @@
       font-weight: 700;
     }
 
+    .studio-tab--vault {
+      margin-left: auto;
+      color: #fbbf24;
+      border-color: rgba(251, 191, 36, 0.38);
+      background: rgba(251, 191, 36, 0.08);
+      font-weight: 600;
+    }
+
+    .studio-tab--vault:hover {
+      color: #fef08a;
+      border-color: rgba(251, 191, 36, 0.72);
+      background: rgba(251, 191, 36, 0.16);
+    }
+
     #ad-slot-top-wrap {
       display: flex;
       justify-content: center;
@@ -343,6 +357,7 @@
         <a href="/snake" class="studio-tab">Snake</a>
         <a href="/bowling" class="studio-tab">Bowling</a>
         <a href="/benchmarks" class="studio-tab">AI Bench</a>
+        <a href="/vault" class="studio-tab studio-tab--vault" id="vault-pill" title="Open Mega Skin NFT Chests &amp; Vault">⬡ Vault</a>
       </nav>
     </header>
     <!-- Optional 970x90 top ad slot (disabled by default; controlled via Settings on Web) -->
@@ -477,6 +492,51 @@
         overlayEl.classList.add("done");
         setTimeout(() => overlayEl.remove(), 260);
         canvas.focus();
+
+        // Wire Post-Quantum Mega Skin Vault (applies equipped 3D skin + awards points per typing lesson)
+        import("/brick/vault-client.js").then(async (vault) => {
+          const pill = document.getElementById("vault-pill");
+          const syncSkin = (st) => {
+            if (typeof handle.set_mega_skin === "function") {
+              handle.set_mega_skin(st?.equippedSkinId || 0);
+            }
+            vault.updateVaultPill(pill, st);
+          };
+          const initSt = await vault.initVault();
+          syncSkin(initSt);
+          vault.onVaultChange(syncSkin);
+
+          // Track highest seen lesson timestamp so only newly completed lessons award points
+          let maxSeenTs = 0;
+          try {
+            const existing = JSON.parse(handle.progress() || "[]");
+            for (const r of existing) {
+              if (r?.timestamp_ms > maxSeenTs) maxSeenTs = r.timestamp_ms;
+            }
+          } catch {}
+
+          window.addEventListener("kayber:profile-saved", async (ev) => {
+            try {
+              const parsed = JSON.parse(ev.detail?.json || "{}");
+              const results = Array.isArray(parsed.results) ? parsed.results : [];
+              const fresh = results.filter((r) => r && r.timestamp_ms > maxSeenTs && (r.length || 0) >= 15);
+              for (const r of fresh) {
+                if (r.timestamp_ms > maxSeenTs) maxSeenTs = r.timestamp_ms;
+                const wpm = Math.round((Number(r.speed_cpm) || 0) / 5);
+                const accPct = Math.round((Number(r.accuracy) || 0) * 100);
+                if (wpm >= 5) {
+                  await vault.awardPoints({
+                    game: "kayber",
+                    runId: "lesson-" + r.timestamp_ms,
+                    score: wpm,
+                    metric: accPct,
+                    label: `${wpm} WPM · ${accPct}%`,
+                  });
+                }
+              }
+            } catch {}
+          });
+        }).catch(() => {});
 
         // Capture before egui translates keypad digits into ordinary digits.
         window.addEventListener("keydown", (ev) => {

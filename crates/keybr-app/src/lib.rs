@@ -105,6 +105,10 @@ mod web {
             Ok(added)
         }
 
+        pub fn set_mega_skin(&self, skin_id: u32) {
+            crate::cyber_mesh_3d::set_active_mega_skin(skin_id);
+        }
+
         pub fn destroy(&self) {
             self.runner.destroy();
         }
