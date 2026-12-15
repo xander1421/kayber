@@ -525,6 +525,9 @@ pub struct CyberFxSettings {
     /// Fade legends on mastered keys into stealth blank caps (snaps back on error).
     #[serde(default)]
     pub mastery_blank_caps: bool,
+    /// Active 3D Mega Skin shader ID (`0 = Default`, `1..=11 = 4-layer PBR Mega Skins`).
+    #[serde(default)]
+    pub mega_skin: u32,
 }
 
 fn default_deck_model() -> DeckModelId {
@@ -568,8 +571,170 @@ impl Default for CyberFxSettings {
             post_lesson_rest: false,
             adaptive_scaffolding: true,
             mastery_blank_caps: false,
+            mega_skin: 0,
         }
     }
+}
+
+/// Catalog entry for the 11 architectural 4-layer PBR Mega Skin shaders (synced with `accounts/vault.js`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MegaSkinMeta {
+    pub id: u32,
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub rarity: &'static str,
+    pub max_supply: u32,
+    pub source: &'static str,
+    pub tagline: &'static str,
+    pub accent_rgb: [u8; 3],
+    pub secondary_rgb: [u8; 3],
+}
+
+pub const MEGA_SKINS: [MegaSkinMeta; 12] = [
+    MegaSkinMeta {
+        id: 0,
+        slug: "default",
+        name: "Studio Default",
+        rarity: "Standard",
+        max_supply: 0,
+        source: "default",
+        tagline: "Standard anodized chassis & custom keycap colorway studio.",
+        accent_rgb: [249, 115, 22],
+        secondary_rgb: [56, 189, 248],
+    },
+    MegaSkinMeta {
+        id: 1,
+        slug: "cryo-glacier",
+        name: "Cryo Glacier",
+        rarity: "Rare",
+        max_supply: 0,
+        source: "chest",
+        tagline: "Bead-blasted arctic sapphire aluminum with translucent glacier-cut facets.",
+        accent_rgb: [56, 189, 248],
+        secondary_rgb: [165, 243, 252],
+    },
+    MegaSkinMeta {
+        id: 2,
+        slug: "emerald-matrix",
+        name: "Emerald Circuit",
+        rarity: "Rare",
+        max_supply: 0,
+        source: "chest",
+        tagline: "Stealth anodized carbon hardware with surgical emerald bevel inlays.",
+        accent_rgb: [16, 185, 129],
+        secondary_rgb: [110, 231, 183],
+    },
+    MegaSkinMeta {
+        id: 3,
+        slug: "synth-chrome",
+        name: "Synthwave Chrome",
+        rarity: "Epic",
+        max_supply: 2500,
+        source: "chest",
+        tagline: "Mirror-grade dark PVD vapor titanium reflecting a rose-cyan studio horizon.",
+        accent_rgb: [244, 63, 142],
+        secondary_rgb: [34, 211, 238],
+    },
+    MegaSkinMeta {
+        id: 4,
+        slug: "damascus-titanium",
+        name: "Royal Damascus",
+        rarity: "Epic",
+        max_supply: 2500,
+        source: "chest",
+        tagline: "Acid-etched blued Swedish Damasteel billet paired with champagne-gold chamfers.",
+        accent_rgb: [212, 162, 76],
+        secondary_rgb: [129, 140, 248],
+    },
+    MegaSkinMeta {
+        id: 5,
+        slug: "obsidian-magma",
+        name: "Obsidian Magma",
+        rarity: "Legendary",
+        max_supply: 500,
+        source: "chest",
+        tagline: "Bead-blasted volcanic basalt with recessed hairline ember seams.",
+        accent_rgb: [255, 77, 28],
+        secondary_rgb: [255, 176, 32],
+    },
+    MegaSkinMeta {
+        id: 6,
+        slug: "solar-gold",
+        name: "24K Sovereign Gold",
+        rarity: "Legendary",
+        max_supply: 500,
+        source: "chest",
+        tagline: "Satin-brushed 24-karat bullion chassis set against deep obsidian negative space.",
+        accent_rgb: [251, 191, 36],
+        secondary_rgb: [254, 240, 138],
+    },
+    MegaSkinMeta {
+        id: 7,
+        slug: "prismatic-holo",
+        name: "Prismatic Holo Diamond",
+        rarity: "Mythic",
+        max_supply: 100,
+        source: "chest",
+        tagline: "Optical anti-reflective coated titanium with razor thin-film spectral dispersion.",
+        accent_rgb: [232, 121, 249],
+        secondary_rgb: [56, 189, 248],
+    },
+    MegaSkinMeta {
+        id: 8,
+        slug: "event-horizon",
+        name: "Event Horizon Singularity",
+        rarity: "Mythic",
+        max_supply: 100,
+        source: "chest",
+        tagline: "Absorptive Vantablack titanium edged by amber-to-teal Doppler photon fire.",
+        accent_rgb: [255, 170, 92],
+        secondary_rgb: [114, 190, 192],
+    },
+    MegaSkinMeta {
+        id: 9,
+        slug: "crystal-glass",
+        name: "Crystal Glass",
+        rarity: "Exclusive",
+        max_supply: 0,
+        source: "achievements",
+        tagline: "Optical refractive crystal glass — unlock any 3 achievements across all 5 games.",
+        accent_rgb: [186, 230, 253],
+        secondary_rgb: [240, 249, 255],
+    },
+    MegaSkinMeta {
+        id: 10,
+        slug: "genesis-patron",
+        name: "Genesis Patron (1/1)",
+        rarity: "One-of-One",
+        max_supply: 1,
+        source: "first_subscription",
+        tagline: "One-of-one brushed 950 imperial platinum framed with 24K crown-gold bevels.",
+        accent_rgb: [253, 224, 71],
+        secondary_rgb: [248, 250, 252],
+    },
+    MegaSkinMeta {
+        id: 11,
+        slug: "eternal-founder",
+        name: "Eternal Founder",
+        rarity: "Founder",
+        max_supply: 0,
+        source: "lifetime_license",
+        tagline: "Forged midnight-sapphire titanium inlaid with aventurine gold starlight glints.",
+        accent_rgb: [96, 165, 250],
+        secondary_rgb: [251, 191, 36],
+    },
+];
+
+pub fn mega_skin_by_id(id: u32) -> &'static MegaSkinMeta {
+    MEGA_SKINS.get(id as usize).unwrap_or(&MEGA_SKINS[0])
+}
+
+pub fn mega_skin_by_slug(slug: &str) -> &'static MegaSkinMeta {
+    let norm = slug.trim().to_ascii_lowercase();
+    MEGA_SKINS
+        .iter()
+        .find(|s| s.slug == norm)
+        .unwrap_or(&MEGA_SKINS[0])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

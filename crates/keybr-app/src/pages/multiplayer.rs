@@ -17,12 +17,9 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     let total_cars = app.race.cars.len();
 
     centered_column(ui, SHELL_MAX_W, |ui| {
-        #[cfg(target_arch = "wasm32")]
         if crate::rooms::header(app, ui, palette) {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        ui.hyperlink_to("Race online with friends", "https://www.alexpruteanu.cloud/kayber/#race");
         if !app.online() {
             card_frame(ui, palette.hud_frame(), |ui| {
                 responsive_bar_with(

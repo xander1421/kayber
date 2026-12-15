@@ -239,6 +239,17 @@ export class Directory extends DurableObject {
         .toArray()[0] || null
     );
   }
+  issueSession(uid, session) {
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM sessions WHERE expires < ?", Date.now());
+      this.sql.exec(
+        "INSERT INTO sessions VALUES(?,?,?)",
+        session,
+        uid,
+        Date.now() + ttl * 1000,
+      );
+    });
+  }
   logout(token) {
     this.sql.exec("DELETE FROM sessions WHERE token=?", token);
   }
@@ -1305,21 +1316,45 @@ async function handle(req, env) {
     });
   }
   const callback = action.startsWith("callback/");
+  const authHeader = req.headers.get("Authorization") || "";
+  const bearerMatch = /^Bearer ([a-f0-9]{64})$/.exec(authHeader);
+  const bearerToken = bearerMatch ? bearerMatch[1] : null;
+  const contentType = (req.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
   if (
     !callback &&
     (req.method !== "POST" ||
-      req.headers.get("Origin") !== origin ||
-      req.headers.get("Content-Type") !== "application/json")
+      contentType !== "application/json" ||
+      (!bearerToken && req.headers.get("Origin") !== origin))
+  )
+    return json({}, 403);
+  if (
+    bearerToken &&
+    (callback ||
+      action === "begin" ||
+      action === "finish" ||
+      action === "desktop/issue" ||
+      action === "delete")
   )
     return json({}, 403);
   if (Number(req.headers.get("Content-Length") || 0) > 600000)
     return json({}, 413);
   const body = callback ? {} : await req.json();
-  const token = readCookie("session");
+  const token = bearerToken || readCookie("session");
   const session = token ? await hash(token) : null;
   const account = session ? await directory.session(session) : null;
   const enabled = providers(env);
   if (action === "session") return json({ account, providers: enabled });
+  if (action === "desktop/issue") {
+    if (!account) return json({ error: "Sign in required" }, 401);
+    const desktopSecret = random();
+    await directory.issueSession(account.uid, await hash(desktopSecret));
+    return json({
+      token: desktopSecret,
+      uid: account.uid,
+      provider: account.provider,
+      expiresInDays: 30,
+    });
+  }
   if (action === "arcade/profile") {
     if (!account) return json({ account: null, bests: {} });
     const prof = await directory.arcadeProfile(account.uid);

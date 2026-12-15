@@ -9,8 +9,11 @@ use keybr_engine::{
     text_input::{InputConfig, TextInput},
 };
 use serde::Deserialize;
+
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_name = kayberRoom)]
@@ -18,7 +21,45 @@ extern "C" {
     #[wasm_bindgen(js_name = kayberRoom)]
     fn room_str(action: &str, value: &str) -> String;
     #[wasm_bindgen(js_name = kayberRoom)]
-    fn poll_room(action: &str) -> JsValue;
+    fn poll_room_js(action: &str) -> JsValue;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn room(action: &str, position: usize) -> String {
+    crate::rooms_native::room(action, position)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn room_str(action: &str, value: &str) -> String {
+    crate::rooms_native::room_str(action, value)
+}
+
+enum RoomPoll {
+    Empty,
+    Json(String),
+    Binary(Vec<u8>),
+}
+
+fn poll_room_event() -> RoomPoll {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ev = poll_room_js("pollBinary");
+        if let Some(bytes) = ev.dyn_ref::<js_sys::Uint8Array>() {
+            return RoomPoll::Binary(bytes.to_vec());
+        }
+        if let Some(json) = ev.as_string() {
+            return RoomPoll::Json(json);
+        }
+        RoomPoll::Empty
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match crate::rooms_native::poll_room() {
+            crate::rooms_native::PollEvent::Empty => RoomPoll::Empty,
+            crate::rooms_native::PollEvent::Json(j) => RoomPoll::Json(j),
+            crate::rooms_native::PollEvent::Binary(b) => RoomPoll::Binary(b),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -59,9 +100,9 @@ pub struct Room {
 }
 
 impl Room {
-    // The browser filters stale rounds and serials before handing off a packet.
-    fn progress(&mut self, bytes: &js_sys::Uint8Array) {
-        let len = bytes.length() as usize;
+    // The transport filters stale rounds and serials before handing off a packet.
+    fn progress(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
         let valid = if self.crowd == 0 {
             len == 13
         } else {
@@ -71,7 +112,7 @@ impl Room {
             return;
         }
         let mut packet = [0u8; 13];
-        bytes.copy_to(&mut packet[..len]);
+        packet[..len].copy_from_slice(bytes);
         if self.crowd == 0 {
             for player in &mut self.players {
                 if player.finish == 0
@@ -112,43 +153,48 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
         leave(app);
         return;
     }
-    let event = poll_room("pollBinary");
+    let event = poll_room_event();
+    let had_event = !matches!(event, RoomPoll::Empty);
     let now = app.monotonic_ms();
     let mut rebuild = false;
-    if let Some(bytes) = event.dyn_ref::<js_sys::Uint8Array>() {
-        if let Some(state) = app.room.as_mut() {
-            state.progress(bytes);
+    match event {
+        RoomPoll::Binary(bytes) => {
+            if let Some(state) = app.room.as_mut() {
+                state.progress(&bytes);
+            }
         }
-    } else if let Some(json) = event.as_string()
-        && let Ok(mut next) = serde_json::from_str::<Room>(&json)
-    {
-        app.page = Page::Multiplayer;
-        if next.open {
-            return;
+        RoomPoll::Json(json) => {
+            if let Ok(mut next) = serde_json::from_str::<Room>(&json) {
+                app.page = Page::Multiplayer;
+                if next.open {
+                    return;
+                }
+                if (next.crowd == 0 || next.me == 3) && (next.round == 0 || next.ended) {
+                    next.invite = room("link", 0);
+                }
+                next.started = now - next.elapsed;
+                if next.round > 0 && app.room.as_ref().map(|r| r.round) != Some(next.round) {
+                    app.race_input = TextInput::new(
+                        &next.text,
+                        InputConfig {
+                            stop_on_error: true,
+                            forgive_errors: false,
+                            space_skips_words: false,
+                        },
+                    );
+                    app.race.text = next.text.clone();
+                    app.race.recorded_frames.clear();
+                    app.race_recorded = false;
+                    app.race_was_pb = false;
+                }
+                app.room = Some(next);
+                rebuild = true;
+            }
         }
-        if (next.crowd == 0 || next.me == 3) && (next.round == 0 || next.ended) {
-            next.invite = room("link", 0);
-        }
-        next.started = now - next.elapsed;
-        if next.round > 0 && app.room.as_ref().map(|r| r.round) != Some(next.round) {
-            app.race_input = TextInput::new(
-                &next.text,
-                InputConfig {
-                    stop_on_error: true,
-                    forgive_errors: false,
-                    space_skips_words: false,
-                },
-            );
-            app.race.text = next.text.clone();
-            app.race.recorded_frames.clear();
-            app.race_recorded = false;
-            app.race_was_pb = false;
-        }
-        app.room = Some(next);
-        rebuild = true;
+        RoomPoll::Empty => {}
     }
     let Some(state) = &mut app.room else { return };
-    if state.crowd > 0 && !event.is_null() {
+    if state.crowd > 0 && had_event {
         state.timing = room("timing", 0);
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -210,7 +256,7 @@ pub fn poll(app: &mut KeybrApp, ctx: &egui::Context) {
             })
             .collect();
     }
-    if !rebuild && !event.is_null() {
+    if !rebuild && had_event {
         let order = std::iter::once(me).chain(state.players.iter().filter(|p| p.id != state.me));
         for (car, player) in app.race.cars.iter_mut().zip(order) {
             car.progress = player.pos as f32 / len;
@@ -750,6 +796,55 @@ pub fn header(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) -> b
                 pw_changed |= resp.changed();
             });
             ui.add_space(4.0);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let join_id = ui.scope_id().with("kayber_join_invite_draft");
+                let join_err_id = ui.scope_id().with("kayber_join_invite_err");
+                let mut join_draft = ui
+                    .data(|d| d.get_temp::<String>(join_id))
+                    .unwrap_or_default();
+                let mut join_err = ui
+                    .data(|d| d.get_temp::<String>(join_err_id))
+                    .unwrap_or_default();
+                let mut join_changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut join_draft)
+                            .desired_width(360.0)
+                            .margin(Margin::symmetric(8, 5))
+                            .hint_text("Paste invite link (#room=... / #stream=...) or room ID"),
+                    );
+                    join_changed |= resp.changed();
+                    let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || ui
+                            .add_enabled(
+                                !join_draft.trim().is_empty(),
+                                egui::Button::new(RichText::new("Join invite").font(ui_medium(12.0)))
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked();
+                    if submit && !join_draft.trim().is_empty() {
+                        let err = room_str("join", &join_draft);
+                        if err.is_empty() {
+                            join_draft.clear();
+                            join_err.clear();
+                        } else {
+                            join_err = err;
+                        }
+                        join_changed = true;
+                    }
+                });
+                if !join_err.is_empty() {
+                    ui.label(RichText::new(&join_err).font(ui_font(11.2)).color(palette.danger));
+                }
+                if join_changed {
+                    ui.data_mut(|d| {
+                        d.insert_temp(join_id, join_draft);
+                        d.insert_temp(join_err_id, join_err);
+                    });
+                }
+                ui.add_space(2.0);
+            }
             ui.label(
                 RichText::new(
                     "Private rooms seat up to 10 friends with shareable invite links, optional password lock, kick/ban/unban, Twitch Nightbot !race, and OBS scoreboards.",

@@ -3,13 +3,16 @@
 pub mod app;
 pub mod audio;
 pub mod charts;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cloud;
 pub mod cyber_mesh_3d;
 pub mod cyber_shader;
 mod detection;
 pub mod keyboard_3d;
 pub mod pages;
-#[cfg(target_arch = "wasm32")]
 mod rooms;
+#[cfg(not(target_arch = "wasm32"))]
+mod rooms_native;
 pub mod theme;
 pub mod zmk_transport;
 
@@ -107,6 +110,9 @@ mod web {
 
         pub fn set_mega_skin(&self, skin_id: u32) {
             crate::cyber_mesh_3d::set_active_mega_skin(skin_id);
+            if let Some(mut app) = self.runner.app_mut::<KeybrApp>() {
+                app.profile.settings.cyber_fx.mega_skin = skin_id.min(11);
+            }
         }
 
         pub fn destroy(&self) {

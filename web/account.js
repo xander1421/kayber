@@ -11,6 +11,15 @@ const official =
   location.hostname === "localhost";
 const guestKey = "keybr_rs_profile_v1";
 const marker = "kayber_account";
+const desktopAuthKey = "kayber_desktop_auth";
+
+function parseDesktopAuthHash(hash) {
+  const m = /^#desktop-auth=(\d{4,5}):([a-f0-9]{16,64})$/.exec(hash || "");
+  if (!m) return null;
+  const port = Number(m[1]);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
+  return { port, state: m[2] };
+}
 async function api(action, data = {}) {
   const r = await fetch(base + action, {
     method: "POST",
@@ -49,8 +58,19 @@ export async function prepareAccount() {
   let account,
     offline = false;
   if (official) {
+    const hashDesktop = parseDesktopAuthHash(location.hash);
+    if (hashDesktop) {
+      try {
+        sessionStorage.setItem(desktopAuthKey, JSON.stringify(hashDesktop));
+      } catch {}
+    }
     try {
-      if (localStorage.getItem(marker) || location.hash === "#account") {
+      if (
+        localStorage.getItem(marker) ||
+        location.hash === "#account" ||
+        hashDesktop ||
+        sessionStorage.getItem(desktopAuthKey)
+      ) {
         const state = await api("session");
         account = state.account;
         if (account) localStorage.setItem(marker, "yes");
@@ -234,6 +254,24 @@ export async function prepareAccount() {
         }, 1400);
       };
       $("sync").onclick = sync;
+      const copyDesktopBtn = $("copyDesktopToken");
+      if (copyDesktopBtn) {
+        copyDesktopBtn.onclick = async () => {
+          status.textContent = "Issuing 30-day desktop sync token…";
+          try {
+            const issued = await api("desktop/issue", {});
+            if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(issued.token);
+              status.textContent =
+                "Desktop sync token copied to clipboard. Paste it in Kayber Desktop -> Vault or Settings -> Cloud Sync.";
+            } else {
+              status.textContent = "Desktop sync token: " + issued.token;
+            }
+          } catch (error) {
+            status.textContent = explain(error);
+          }
+        };
+      }
       $("importGuest").onclick = () => {
         try {
           const guest =
@@ -353,7 +391,54 @@ export async function prepareAccount() {
       }
     }
     $("accountButton").onclick = openAccount;
+    const completeDesktopHandoff = async () => {
+      if (!uid) return false;
+      let pendingAuth = null;
+      try {
+        pendingAuth = JSON.parse(sessionStorage.getItem(desktopAuthKey) || "null");
+      } catch {}
+      if (!pendingAuth) return false;
+      const port = Number(pendingAuth.port);
+      const st = typeof pendingAuth.state === "string" ? pendingAuth.state : "";
+      sessionStorage.removeItem(desktopAuthKey);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{16,64}$/.test(st)) {
+        return false;
+      }
+      status.textContent = "Linking Kayber desktop app…";
+      try {
+        const issued = await api("desktop/issue", {});
+        const cb = `http://127.0.0.1:${port}/callback?token=${encodeURIComponent(issued.token)}&state=${encodeURIComponent(st)}`;
+        history.replaceState(history.state, "", location.pathname + location.search);
+        location.assign(cb);
+        return true;
+      } catch (error) {
+        status.textContent = explain(error);
+        return false;
+      }
+    };
     const route = () => {
+      const desktopAuth = parseDesktopAuthHash(location.hash);
+      if (desktopAuth) {
+        try {
+          sessionStorage.setItem(desktopAuthKey, JSON.stringify(desktopAuth));
+        } catch {}
+        history.replaceState(
+          history.state,
+          "",
+          location.pathname + location.search,
+        );
+        if (uid) {
+          completeDesktopHandoff();
+        } else {
+          status.textContent = "Sign in below to link Kayber Desktop automatically.";
+          openAccount();
+        }
+        return;
+      }
+      if (uid && sessionStorage.getItem(desktopAuthKey)) {
+        completeDesktopHandoff();
+        return;
+      }
       if (["#account", "#login-error"].includes(location.hash)) {
         if (location.hash === "#login-error")
           status.textContent = "Sign-in failed. Please try again.";

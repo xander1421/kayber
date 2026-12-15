@@ -77,13 +77,53 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
     if play {
         app.play_sound_preview();
     }
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("3D Mega Skin (PBR)").strong());
+        if ui.small_button("Open Vault Armory ->").clicked() {
+            app.page = crate::app::Page::Vault;
+        }
+    });
+    ui.add_space(4.0);
+    let active_skin = app.profile.settings.cyber_fx.mega_skin;
+    let mut picked_skin = None;
+    ui.horizontal_wrapped(|ui| {
+        for skin in keybr_engine::settings::MEGA_SKINS {
+            let accent = egui::Color32::from_rgb(
+                skin.accent_rgb[0],
+                skin.accent_rgb[1],
+                skin.accent_rgb[2],
+            );
+            let label = if skin.id == 0 { "Default" } else { skin.name };
+            if ui
+                .selectable_label(
+                    active_skin == skin.id,
+                    egui::RichText::new(label)
+                        .size(11.5)
+                        .color(if active_skin == skin.id {
+                            accent
+                        } else {
+                            palette.text_secondary
+                        }),
+                )
+                .on_hover_text(skin.tagline)
+                .clicked()
+            {
+                picked_skin = Some(skin.id);
+            }
+        }
+    });
+    if let Some(id) = picked_skin {
+        app.set_mega_skin(id, true);
+    }
+    ui.add_space(6.0);
     #[cfg(target_arch = "wasm32")]
     if ui.link("Support Kayber").clicked() {
         support(true);
     }
     #[cfg(not(target_arch = "wasm32"))]
     ui.hyperlink_to(
-        "Support Kayber",
-        "https://www.alexpruteanu.cloud/kayber/#support",
+        "Support Kayber / Pro",
+        "https://www.alexpruteanu.cloud/pro/",
     );
 }

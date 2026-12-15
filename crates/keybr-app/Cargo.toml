@@ -26,6 +26,9 @@ web-time = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tinyaudio = "2"
 eframe = { workspace = true, features = ["accesskit", "links"] }
+ureq = { version = "3", features = ["json"] }
+tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+getrandom = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = "0.9"

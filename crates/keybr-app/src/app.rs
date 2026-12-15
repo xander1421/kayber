@@ -58,6 +58,7 @@ pub enum Page {
     Layouts,
     Studio,
     Multiplayer,
+    Vault,
     HighScores,
     Help,
     Account,
@@ -72,8 +73,9 @@ impl Page {
         Self::Layouts,
     ];
 
-    pub const SECONDARY: [Self; 4] = [
+    pub const SECONDARY: [Self; 5] = [
         Self::Multiplayer,
+        Self::Vault,
         Self::HighScores,
         Self::Help,
         Self::Account,
@@ -87,6 +89,7 @@ impl Page {
             Self::Layouts => "Layouts",
             Self::Studio => "Studio",
             Self::Multiplayer => "Race",
+            Self::Vault => "Vault",
             Self::HighScores => "Scores",
             Self::Help => "Help",
             Self::Account => "Settings",
@@ -95,11 +98,11 @@ impl Page {
 }
 
 // Fit complete tabs before reserving an overflow button, which can be wider than the last tab.
-fn nav_fit(
+fn nav_fit<const N: usize>(
     available: f32,
     primary: f32,
     primary_gaps: f32,
-    secondary: [f32; Page::SECONDARY.len()],
+    secondary: [f32; N],
     more: f32,
 ) -> (usize, f32) {
     let full = primary + secondary.iter().sum::<f32>();
@@ -246,12 +249,19 @@ pub struct KeybrApp {
 
     // Cyber-Race state
     pub race: CyberRace,
-    #[cfg(target_arch = "wasm32")]
     pub room: Option<crate::rooms::Room>,
     pub race_input: TextInput,
     pub race_ribbon_cache: pages::practice::RibbonRenderCache,
     pub(crate) race_recorded: bool,
     pub race_was_pb: bool,
+
+    // Native Desktop Cloud Account Sync & Post-Quantum Mega Skin Vault
+    #[cfg(not(target_arch = "wasm32"))]
+    pub cloud: crate::cloud::CloudState,
+    #[cfg(not(target_arch = "wasm32"))]
+    cloud_max_seen_ts: i64,
+    #[cfg(not(target_arch = "wasm32"))]
+    cloud_initial_sync_done: bool,
 
     // Profile / Layouts / High Scores / Help / Account UI state
     pub profile_selected_cp: Option<u32>,
@@ -459,6 +469,14 @@ impl KeybrApp {
             profile.results.last().map_or(0, |r| r.timestamp_ms),
         );
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let init_cloud_max_ts = profile
+            .results
+            .iter()
+            .map(|r| r.timestamp_ms)
+            .max()
+            .unwrap_or(0);
+
         let mut app = Self {
             page: Page::Practice,
             layout_preview_id: profile.settings.lesson.layout,
@@ -511,12 +529,17 @@ impl KeybrApp {
             replay_last_step_idx: 0,
             replay_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             race,
-            #[cfg(target_arch = "wasm32")]
             room: None,
             race_input,
             race_ribbon_cache: pages::practice::RibbonRenderCache::default(),
             race_recorded: false,
             race_was_pb: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            cloud: crate::cloud::CloudState::start(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cloud_max_seen_ts: init_cloud_max_ts,
+            #[cfg(not(target_arch = "wasm32"))]
+            cloud_initial_sync_done: false,
             profile_selected_cp: None,
             layout_compare_text: String::new(),
             keymap_layer_override: None,
@@ -564,9 +587,118 @@ impl KeybrApp {
         };
         app.profile.book_word_cursor = book_cursor;
         app.profile.custom_word_cursor = custom_cursor;
+        crate::cyber_mesh_3d::set_active_mega_skin(app.profile.settings.cyber_fx.mega_skin);
         #[cfg(target_arch = "wasm32")]
         app.sync_web_ads_bridge();
         app
+    }
+
+    pub fn set_mega_skin(&mut self, skin_id: u32, sync_cloud: bool) {
+        let clamped = skin_id.min(11);
+        self.profile.settings.cyber_fx.mega_skin = clamped;
+        crate::cyber_mesh_3d::set_active_mega_skin(clamped);
+        #[cfg(not(target_arch = "wasm32"))]
+        if sync_cloud && self.cloud.signed_in {
+            let slug = keybr_engine::settings::mega_skin_by_id(clamped).slug.to_string();
+            self.cloud.send(crate::cloud::CloudCmd::EquipSkin(slug));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = sync_cloud;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_cloud_events(&mut self, ctx: &egui::Context) {
+        use crate::cloud::{CloudCmd, CloudEvent};
+        let events = self.cloud.drain();
+        if let Some(url) = self.cloud.pending_open_url.take() {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if !events.is_empty() {
+            ctx.request_repaint();
+        }
+        for ev in events {
+            match ev {
+                CloudEvent::VaultUpdated(snap) => {
+                    if snap.account.is_some() && !self.cloud_initial_sync_done {
+                        self.cloud_initial_sync_done = true;
+                        self.cloud
+                            .send(CloudCmd::SyncLessons(self.profile.results.clone()));
+                    }
+                    if !snap.equipped_skin.is_empty()
+                        && snap.equipped_skin != "default"
+                        && self.profile.settings.cyber_fx.mega_skin == 0
+                    {
+                        let id = keybr_engine::settings::mega_skin_by_slug(&snap.equipped_skin).id;
+                        if id > 0 {
+                            self.set_mega_skin(id, false);
+                        }
+                    }
+                }
+                CloudEvent::MergedResults { results, .. } => {
+                    if !results.is_empty() {
+                        let added = merge_synced_results(&mut self.profile.results, results);
+                        if added > 0 {
+                            self.cloud_max_seen_ts = self
+                                .profile
+                                .results
+                                .iter()
+                                .map(|r| r.timestamp_ms)
+                                .max()
+                                .unwrap_or(self.cloud_max_seen_ts);
+                            self.recompute_curriculum();
+                            if self.practice_input.pos() == 0 {
+                                self.regenerate_practice_lesson();
+                            }
+                        }
+                    }
+                }
+                CloudEvent::ChestOpened { skin_slug, .. } => {
+                    let id = keybr_engine::settings::mega_skin_by_slug(&skin_slug).id;
+                    if id > 0 {
+                        self.set_mega_skin(id, false);
+                    }
+                }
+                CloudEvent::SignedOut => {
+                    self.cloud_initial_sync_done = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_desktop_results_added(&mut self) {
+        use crate::cloud::CloudCmd;
+        let fresh: Vec<(i64, u32, u32)> = self
+            .profile
+            .results
+            .iter()
+            .filter(|r| r.timestamp_ms > self.cloud_max_seen_ts && r.length >= 15)
+            .map(|r| {
+                let wpm = (r.speed_cpm / 5.0).round().max(0.0) as u32;
+                let acc = (r.accuracy * 100.0).round().clamp(0.0, 100.0) as u32;
+                (r.timestamp_ms, wpm, acc)
+            })
+            .collect();
+        if let Some(max_ts) = self.profile.results.iter().map(|r| r.timestamp_ms).max() {
+            if max_ts > self.cloud_max_seen_ts {
+                self.cloud_max_seen_ts = max_ts;
+            }
+        }
+        if !self.cloud.signed_in {
+            return;
+        }
+        for (ts, wpm, acc) in fresh {
+            if wpm >= 5 {
+                self.cloud.send(CloudCmd::AwardLesson {
+                    run_id: format!("lesson-{ts}"),
+                    wpm,
+                    accuracy_pct: acc,
+                });
+            }
+        }
+        self.cloud
+            .send(CloudCmd::SyncLessons(self.profile.results.clone()));
     }
 
     pub fn monotonic_ms(&self) -> f64 {
@@ -788,10 +920,7 @@ impl KeybrApp {
     }
 
     pub fn online(&self) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        return self.room.is_some();
-        #[cfg(not(target_arch = "wasm32"))]
-        false
+        self.room.is_some()
     }
 
     pub fn start_new_race(&mut self) {
@@ -1548,7 +1677,6 @@ impl eframe::App for KeybrApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        #[cfg(target_arch = "wasm32")]
         let previous_count = self.profile.results.len();
         let frame_start = Instant::now();
         // Finalize real Key -> Display-Present turnaround measured across `SwapBuffers`!
@@ -1592,12 +1720,12 @@ impl eframe::App for KeybrApp {
             }
         }
 
-        #[cfg(target_arch = "wasm32")]
         crate::rooms::poll(self, ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_cloud_events(ui.ctx());
         self.key_event_this_frame = false;
         self.detector.update(&mut self.profile.settings.cyber_fx);
         self.process_raw_typing_events(ui.ctx(), palette);
-        #[cfg(target_arch = "wasm32")]
         crate::rooms::submit_progress(self);
         if self.key_event_this_frame {
             self.pending_key_present_start = Some(frame_start);
@@ -1983,6 +2111,7 @@ impl eframe::App for KeybrApp {
                     Page::Profile => pages::profile::show(self, ui, palette),
                     Page::Layouts => pages::layouts::show(self, ui, palette),
                     Page::Studio => pages::studio::show(self, ui, palette),
+                    Page::Vault => pages::vault::show(self, ui, palette),
                     Page::HighScores => pages::high_scores::show(self, ui, palette),
                     Page::Help => pages::help::show(self, ui, palette),
                     Page::Account => pages::account::show(self, ui, palette),
@@ -2066,6 +2195,10 @@ impl eframe::App for KeybrApp {
         if self.profile.results.len() != previous_count {
             self.persist_web();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.profile.results.len() > previous_count {
+            self.on_desktop_results_added();
+        }
 
         // Smart idle-wake pacing: full refresh while animating/typing, clean idle sleep when settled
         // so Wayland compositor frame callback is clear for instant `<1ms` first-keypress wakeup!
@@ -2096,6 +2229,9 @@ impl eframe::App for KeybrApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        if self.room.is_some() {
+            crate::rooms::leave(self);
+        }
         self.studio
             .client
             .send(crate::zmk_transport::StudioCommand::Disconnect);
@@ -2142,6 +2278,27 @@ pub fn format_latency_us(us: f32) -> String {
     } else {
         format!("{:.2}ms", us / 1000.0)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_synced_results(
+    existing: &mut Vec<TypingResult>,
+    incoming: Vec<TypingResult>,
+) -> usize {
+    let before = existing.len();
+    let mut seen: std::collections::HashSet<i64> =
+        existing.iter().map(|r| r.timestamp_ms).collect();
+    for r in incoming {
+        if (0.0..=1.0).contains(&r.accuracy)
+            && r.speed_cpm >= 0.0
+            && (0..=253_402_300_799_999).contains(&r.timestamp_ms)
+            && seen.insert(r.timestamp_ms)
+        {
+            existing.push(r);
+        }
+    }
+    existing.sort_by_key(|r| r.timestamp_ms);
+    existing.len().saturating_sub(before)
 }
 
 const CURSOR_IDLE_HIDE_SEC: f32 = 1.5;

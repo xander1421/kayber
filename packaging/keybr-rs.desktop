@@ -2,10 +2,10 @@
 Type=Application
 Name=Kayber
 GenericName=Adaptive Touch Typing Trainer
-Comment=Cleanroom Rust 3D Cyberpunk adaptive touch-typing trainer (native OpenGL, zero browser overhead)
-Exec=/usr/bin/keybr-rs
+Comment=Native Rust 3D adaptive touch-typing trainer with 100k online rooms, ZMK Studio, and Post-Quantum PBR Mega Skins (OpenGL 3.3)
+Exec=keybr-rs
 Icon=keybr-rs
 Terminal=false
-Categories=Education;
-Keywords=typing;keyboard;keybr;touch-typing;wpm;cyberpunk;
+Categories=Education;Game;
+Keywords=typing;keyboard;keybr;kayber;touch-typing;wpm;multiplayer;zmk;
 StartupWMClass=keybr-rs

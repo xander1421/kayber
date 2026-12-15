@@ -275,6 +275,12 @@ pub fn show(app: &mut KeybrApp, ui: &mut egui::Ui, palette: CyberPalette) {
 
         ui.add_space(12.0);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            super::vault::show_desktop_cloud_card(app, ui, palette);
+            ui.add_space(12.0);
+        }
+
         // Local Data Export / Import (JSON + Compact Binary .kbr Hex) & Full Reset
         card_frame(ui, palette.hud_frame(), |ui| {
             ui.label(

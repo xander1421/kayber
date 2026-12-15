@@ -7,4 +7,5 @@ pub mod practice;
 pub mod profile;
 pub mod studio;
 pub mod typing_test;
+pub mod vault;
 mod collection;
