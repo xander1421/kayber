@@ -87,7 +87,7 @@ export function installSupport(handle, uid) {
     el("forget").hidden = !plan;
     el("backup").hidden = !plan || plan === "colors";
     window.kayberPro = !!plan && plan !== "colors";
-    if (window.kayberPro) window.__keybrSetAdsConfig({enabled:false});
+    if (window.kayberPro) window.__keybrSetAdsConfig?.({enabled:false});
     syncFreeBanner();
   };
   el("enter").onclick = run(async () => {
