@@ -11,7 +11,17 @@
     show_placeholder_in_local_mode: false,
   };
 
+  const OFFICIAL_HOST = "www.alexpruteanu.cloud";
+  const OFFICIAL_CLIENT = "ca-pub-9277515697591580";
+  const OFFICIAL_SLOT = "7225781992";
+  const OFFICIAL_SCRIPT_URL =
+    "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=" + OFFICIAL_CLIENT;
+
   let loadedProviderUrl = "";
+  let officialScriptLoaded = false;
+  let freeBannerMounted = false;
+  let freeBannerUnfilled = false;
+  let freeBannerObserver = null;
 
   function isSafeHttpsUrl(raw) {
     try {
@@ -104,6 +114,79 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   }
+
+  function hideFreeBanner() {
+    if (freeBannerObserver) {
+      freeBannerObserver.disconnect();
+      freeBannerObserver = null;
+    }
+    const wrap = document.getElementById("ad-slot-bottom-wrap");
+    const slot = document.getElementById("ad-slot-bottom");
+    if (slot) slot.replaceChildren();
+    const wasVisible = wrap && !wrap.classList.contains("hidden");
+    if (wrap) wrap.classList.add("hidden");
+    freeBannerMounted = false;
+    if (wasVisible) window.dispatchEvent(new Event("resize"));
+  }
+
+  function setFreeBanner(show) {
+    if (!show || window.kayberPro) {
+      hideFreeBanner();
+      return;
+    }
+    if (freeBannerMounted || freeBannerUnfilled) return;
+    if (location.hostname !== OFFICIAL_HOST) return;
+    const wrap = document.getElementById("ad-slot-bottom-wrap");
+    const slot = document.getElementById("ad-slot-bottom");
+    if (!wrap || !slot) return;
+
+    wrap.classList.remove("hidden");
+    if (slot.clientWidth === 0 || slot.clientHeight === 0) {
+      wrap.classList.add("hidden");
+      return;
+    }
+
+    const ins = document.createElement("ins");
+    ins.className = "adsbygoogle";
+    ins.setAttribute("data-ad-client", OFFICIAL_CLIENT);
+    ins.setAttribute("data-ad-slot", OFFICIAL_SLOT);
+    ins.setAttribute("data-full-width-responsive", "false");
+    slot.replaceChildren(ins);
+    freeBannerMounted = true;
+
+    const collapseUnfilled = () => {
+      freeBannerUnfilled = true;
+      hideFreeBanner();
+    };
+
+    if (typeof MutationObserver === "function") {
+      freeBannerObserver = new MutationObserver(() => {
+        if (ins.getAttribute("data-ad-status") === "unfilled") collapseUnfilled();
+      });
+      freeBannerObserver.observe(ins, { attributes: true, attributeFilter: ["data-ad-status"] });
+    }
+
+    if (!officialScriptLoaded) {
+      officialScriptLoaded = true;
+      const script = document.createElement("script");
+      script.src = OFFICIAL_SCRIPT_URL;
+      script.async = true;
+      script.crossOrigin = "anonymous";
+      script.onerror = collapseUnfilled;
+      document.head.appendChild(script);
+    }
+
+    window.dispatchEvent(new Event("resize"));
+    try {
+      (window.adsbygoogle = window.adsbygoogle || []).push({});
+    } catch (_) {
+      collapseUnfilled();
+    }
+  }
+
+  // Only the pinned AdSense unit above may run on the official billing origin;
+  // user-configured provider_script_url remains blocked by window.kayberBilling.
+  window.__keybrSetFreeBanner = setFreeBanner;
 
   window.__keybrSetAdsConfig = function (jsonStr) {
     try {

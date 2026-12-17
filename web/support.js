@@ -53,6 +53,10 @@ export function installSupport(handle, uid) {
   const el = id => dialog.querySelector("#" + id);
   const status = el("notice");
   let key = "", plan = "", version = null;
+  let entitledKnown = false, purchasePending = false;
+  const syncFreeBanner = () => {
+    window.__keybrSetFreeBanner?.(entitledKnown && !window.kayberPro && !purchasePending);
+  };
   const api = async (action, body = {}) => {
     const linked = uid && action !== "plans";
     const res = await fetch(linked ? "/kayber/api/billing" : endpoint + "/" + action, {method:"POST", headers:{"Content-Type":"application/json"},
@@ -84,6 +88,7 @@ export function installSupport(handle, uid) {
     el("backup").hidden = !plan || plan === "colors";
     window.kayberPro = !!plan && plan !== "colors";
     if (window.kayberPro) window.__keybrSetAdsConfig({enabled:false});
+    syncFreeBanner();
   };
   el("enter").onclick = run(async () => {
     const input = el("license");
@@ -169,12 +174,15 @@ export function installSupport(handle, uid) {
     if (config.test && !staging) return "Test checkout only. No real purchases.";
     if (!uid) return "Sign in to keep purchases across devices. Guests unlock with the key in their receipt.";
     const result = await api("restore");
+    purchasePending = !!result.pending;
+    entitledKnown = true;
     el("retryPurchase").hidden = !result.pending;
     if (result.plan) {
       plan = result.plan;
       display();
       return plans[plan][0] + " active on your account.";
     }
+    syncFreeBanner();
     if (result.pending) return "Payment not confirmed yet. Check again after checkout or restore with your receipt.";
     return result.automatic ? "Your purchase activates here after checkout." : "Link your receipt key once to unlock on all your devices.";
   });
@@ -194,15 +202,26 @@ export function installSupport(handle, uid) {
       status.textContent = "Browser storage unavailable. This choice lasts until reload.";
     }
   };
-  if (uid && endpoint && (hide.checked || location.hash !== "#support")) {
+  const openedSupport = location.hash === "#support";
+  let hadAccount = false;
+  try { hadAccount = Boolean(localStorage.getItem("kayber_account")); } catch {}
+  if (uid && endpoint && (hide.checked || !openedSupport)) {
     run(async () => {
       const result = await api("restore");
-      if (!result.plan) return "";
+      purchasePending = !!result.pending;
+      entitledKnown = true;
+      if (!result.plan) {
+        syncFreeBanner();
+        return "";
+      }
       plan = result.plan;
       el("purchase").hidden = false;
       display();
       return plans[plan][0] + " active on your account.";
     })().then(() => { if (dialog.open && !plan && !catalogChecked) start(); });
+  } else if (!uid && !openedSupport && !hadAccount) {
+    entitledKnown = true;
+    syncFreeBanner();
   }
   function open() {
     if (dialog.open) return;

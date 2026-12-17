@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="Kayber — Precision touch-typing engine with a 3D keyboard built with Rust and WebAssembly." />
   <meta name="theme-color" content="#0c0d10" />
+  <meta name="google-adsense-account" content="ca-pub-9277515697591580" />
   <link rel="icon" href="./keybr-rs.svg" type="image/svg+xml" />
   <title>Kayber — Precision Typing</title>
   <link rel="canonical" href="https://www.alexpruteanu.cloud/kayber/" />
@@ -217,6 +218,56 @@
       opacity: 0.82;
     }
 
+    #ad-slot-bottom-wrap {
+      flex: none;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      column-gap: 10px;
+      row-gap: 2px;
+      width: 100%;
+      padding: 4px 0;
+      overflow: hidden;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+    }
+
+    #ad-slot-bottom-wrap.hidden {
+      display: none;
+    }
+
+    .ad-kicker {
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 9px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      line-height: 1.1;
+    }
+
+    #ad-slot-bottom,
+    #ad-slot-bottom .adsbygoogle {
+      display: inline-block;
+      width: 320px;
+      height: 50px;
+      overflow: hidden;
+    }
+
+    @media (min-width: 800px) and (min-height: 880px) {
+      #ad-slot-bottom,
+      #ad-slot-bottom .adsbygoogle {
+        width: 728px;
+        height: 90px;
+      }
+    }
+
+    @media (max-height: 839px) {
+      #ad-slot-bottom-wrap {
+        display: none;
+      }
+    }
+
     #canvas-host {
       position: relative;
       flex: 1 1 auto;
@@ -280,18 +331,6 @@
       color: var(--muted);
     }
 
-    noscript {
-      position: fixed;
-      inset: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: var(--bg);
-      color: var(--text);
-      padding: 24px;
-      text-align: center;
-      z-index: 30;
-    }
     dialog { color-scheme:dark; background:#181b20; color:#eff1f4; width:min(480px,90vw); max-height:86dvh; border:1px solid #43464a; border-radius:12px; padding:24px; margin:auto; font:15px/1.5 system-ui; overflow:auto; }
     dialog::backdrop {background:#08090bba}
     dialog h2,dialog h3 {font-weight:600;margin:0 0 6px}
@@ -338,9 +377,10 @@
     @media(max-width:420px) {#keyboardShop {display:none}}
     @media(max-width:450px) {footer nav {font-size:12px;padding:0 10px;gap:4px} #keyboardShop small {display:block;margin:0} footer :is(button,a) {padding:6px 0}}
   </style>
+  <noscript><style>#shell{display:none!important}.noscript-gate{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0c0d10;color:#ededef;padding:24px;text-align:center;z-index:30}</style></noscript>
 </head>
 <body>
-  <noscript>Kayber requires JavaScript and WebAssembly with WebGL2 enabled to run.</noscript>
+  <noscript><div class="noscript-gate">Kayber requires JavaScript and WebAssembly with WebGL2 enabled to run.</div></noscript>
 
   <div id="shell">
     <header id="studio-bar">
@@ -385,6 +425,11 @@
         >Kayber requires a browser with HTML5 Canvas and WebGL2 support.</canvas>
       </main>
     </div>
+    <!-- Free-tier AdSense banner (official host only; hidden for Pro/Lifetime and collapsed if unfilled/blocked) -->
+    <aside id="ad-slot-bottom-wrap" class="hidden" aria-label="Advertisement">
+      <span class="ad-kicker">Advertisement</span>
+      <div id="ad-slot-bottom" data-slot="7225781992"></div>
+    </aside>
     <footer>
       <nav aria-label="Kayber services">
         <button id="historyButton" aria-haspopup="dialog"><span id="storageStatus">On this browser</span>Backups</button>
