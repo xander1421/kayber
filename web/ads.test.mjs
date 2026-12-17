@@ -12,6 +12,7 @@ function makeEl(tag, { width = 728, height = 90, hidden = false } = {}) {
     tagName: tag.toUpperCase(),
     dataset: {},
     children: [],
+    parentElement: null,
     clientWidth: width,
     clientHeight: height,
     classList: {
@@ -22,8 +23,17 @@ function makeEl(tag, { width = 728, height = 90, hidden = false } = {}) {
     },
     setAttribute: (k, v) => attrs.set(k, String(v)),
     getAttribute: (k) => attrs.get(k) ?? null,
-    replaceChildren(...kids) { this.children = kids; },
-    appendChild(kid) { this.children.push(kid); return kid; },
+    replaceChildren(...kids) { this.children = kids; for (const k of kids) k.parentElement = this; },
+    appendChild(kid) { kid.parentElement = this; this.children.push(kid); return kid; },
+    querySelector(sel) {
+      const want = sel.toUpperCase();
+      for (const c of this.children) {
+        if (c.tagName === want) return c;
+        const nested = c.querySelector?.(sel);
+        if (nested) return nested;
+      }
+      return null;
+    },
   };
 }
 
@@ -135,4 +145,29 @@ test("skips mount when viewport CSS collapses slot to 0x0", () => {
   env.win.__keybrSetFreeBanner(true);
   assert.equal(env.wrap.classList.contains("hidden"), true);
   assert.equal(env.head.children.length, 0);
+});
+
+test("collapses bare unsized placeholder iframe on filled, keeps real sized ad iframe", () => {
+  const env1 = loadAds();
+  env1.win.__keybrSetFreeBanner(true);
+  const ins1 = env1.slot.children[0];
+  const stub = makeEl("iframe");
+  stub.setAttribute("name", "aswift_1");
+  ins1.appendChild(stub);
+  ins1.setAttribute("data-ad-status", "filled");
+  env1.triggerObserver();
+  assert.equal(env1.wrap.classList.contains("hidden"), true);
+
+  const env2 = loadAds();
+  env2.win.__keybrSetFreeBanner(true);
+  const ins2 = env2.slot.children[0];
+  const real = makeEl("iframe");
+  real.setAttribute("src", "https://googleads.g.doubleclick.net/pagead/ads");
+  real.setAttribute("width", "728");
+  real.setAttribute("height", "90");
+  real.setAttribute("style", "border:0;width:728px;height:90px");
+  ins2.appendChild(real);
+  ins2.setAttribute("data-ad-status", "filled");
+  env2.triggerObserver();
+  assert.equal(env2.wrap.classList.contains("hidden"), false);
 });

@@ -159,9 +159,25 @@
       hideFreeBanner();
     };
 
+    const isBlankPlaceholderFrame = () => {
+      const fr = ins.querySelector?.("iframe");
+      return Boolean(
+        fr &&
+          fr.parentElement === ins &&
+          !fr.getAttribute("src") &&
+          !fr.getAttribute("srcdoc") &&
+          !fr.getAttribute("width") &&
+          !fr.getAttribute("height") &&
+          !fr.getAttribute("style")
+      );
+    };
+
     if (typeof MutationObserver === "function") {
       freeBannerObserver = new MutationObserver(() => {
-        if (ins.getAttribute("data-ad-status") === "unfilled") collapseUnfilled();
+        const st = ins.getAttribute("data-ad-status");
+        if (st === "unfilled" || (st === "filled" && isBlankPlaceholderFrame())) {
+          collapseUnfilled();
+        }
       });
       freeBannerObserver.observe(ins, { attributes: true, attributeFilter: ["data-ad-status"] });
     }
